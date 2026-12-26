@@ -85,6 +85,9 @@ constexpr uint32_t face_row = 16 * es;
 constexpr uint32_t f32_tile = 4096;
 constexpr uint32_t record_bytes = 4 * f32_tile;
 constexpr uint32_t pool_header = ((16 * pool_depth) + 63) & ~63U;
+constexpr uint32_t sem_arrived_base = 2;
+constexpr uint32_t arrived_slots = 6;
+constexpr bool use_push_notify = (slots_per_row <= num_cores) && (top_level * (fan_in - 1) <= arrived_slots);
 constexpr uint32_t row_tiles = seq / 32;
 constexpr uint32_t seq_groups = seq / 4;
 constexpr uint32_t piece_groups = piece / 4;
@@ -92,14 +95,14 @@ constexpr uint32_t picks_bytes = ((picks_width * 4) + 63) & ~63U;
 constexpr uint32_t kMaxSlotsPerRow = pool_depth - 1;
 
 // Scratch offsets (relative to 64-B aligned scr):
-// Role 0: [picks (picks_bytes) | tails (64) | live (64) | bounce (kBounceBytes)]
+// Role 0: [picks (picks_bytes) | tails (64) | live (64) | 2 x bounce (2*kBounceBytes)]
 constexpr uint32_t r0_picks_off = 0;
 constexpr uint32_t r0_tails_off = picks_bytes;
 constexpr uint32_t r0_live_off = r0_tails_off + 64;
 constexpr uint32_t r0_bounce_off = r0_live_off + 64;
-// Role 1: [bounce (kBounceBytes) | stage (kStageBytes) | zero (64)]
+// Role 1: [2 x bounce (2*kBounceBytes) | stage (kStageBytes) | zero (64)]
 constexpr uint32_t r1_bounce_off = 0;
-constexpr uint32_t r1_stage_off = r1_bounce_off + kBounceBytes;
+constexpr uint32_t r1_stage_off = r1_bounce_off + (2u * kBounceBytes);
 constexpr uint32_t r1_zero_off = r1_stage_off + kStageBytes;
 
 static_assert((r0_picks_off & 63U) == 0U);
@@ -170,14 +173,17 @@ void zero_tail_rows(uint32_t dst, uint32_t cnt) {
     }
 }
 
-// Gather one 32-token BFP8_b K or V chunk from up to 8 4-token groups + optional tail (tc in 1..3) into the 8 tiles at
-// dst.
-// Features:
-//   1. Contiguous aligned 8-group tile fast path: zero-copy 8 x 1,088 B direct DRAM -> cb read.
-//   2. Source-tile deduplication across all active slots in the chunk (1..8 unique tiles) with 576 B / 1,088 B slices.
-//   3. Single pipelined DRAM burst across all 8 banks + single noc_async_read_barrier() for the entire chunk.
-//   4. Interleaved local NoC DMA (64-B mantissas) and RV32 exponent copies.
-void gather_group_chunk(
+struct ChunkPlan {
+    uint32_t n_slots;
+    uint32_t cnt;
+    bool identity;
+    uint8_t slot_sub[8];
+    uint8_t slot_nrows[8];
+    uint8_t slot_u[8];
+};
+
+// Stage 1 of pipelined gather: deduplicate source tiles for one 32-token chunk and issue async DRAM reads into bounce.
+void issue_chunk_dram(
     const Banks& bk,
     uint32_t g,
     const volatile tt_l1_ptr uint32_t* grp_ids,
@@ -185,55 +191,50 @@ void gather_group_chunk(
     bool has_tail,
     uint32_t tail_blk,
     uint32_t tail_cnt,
-    uint32_t dst,
     uint32_t bounce,
-    uint32_t rot) {
+    uint32_t rot,
+    ChunkPlan& cp) {
     const uint32_t n_slots = n_full + (has_tail ? 1u : 0u);
-    const uint32_t cnt = (n_full * 4u) + (has_tail ? tail_cnt : 0u);
+    cp.n_slots = n_slots;
+    cp.cnt = (n_full * 4u) + (has_tail ? tail_cnt : 0u);
+    cp.identity = false;
 
     uint32_t slot_tile[8];
-    uint8_t slot_sub[8];
-    uint8_t slot_nrows[8];
     for (uint32_t s = 0; s < n_full; ++s) {
         uint32_t off = 0, sub = 0;
         group_coords(grp_ids[s], g, bk.stride, off, sub);
         slot_tile[s] = off;
-        slot_sub[s] = static_cast<uint8_t>(sub);
-        slot_nrows[s] = 4u;
+        cp.slot_sub[s] = static_cast<uint8_t>(sub);
+        cp.slot_nrows[s] = 4u;
     }
     if (has_tail) {
         uint32_t off = 0, sub = 0;
         group_coords(tail_blk, g, bk.stride, off, sub);
         slot_tile[n_full] = off;
-        slot_sub[n_full] = static_cast<uint8_t>(sub);
-        slot_nrows[n_full] = static_cast<uint8_t>(tail_cnt);
+        cp.slot_sub[n_full] = static_cast<uint8_t>(sub);
+        cp.slot_nrows[n_full] = static_cast<uint8_t>(tail_cnt);
     }
 
-    const bool dst_aligned64 = (dst & 63u) == 0u;
-
-    // Fast path 1: contiguous full aligned 32-token tile -> direct DRAM read straight into dst (zero copy).
-    if (n_full == 8u && !has_tail && dst_aligned64) {
+    if (n_full == 8u && !has_tail && cp.slot_sub[0] == 0u) {
         const uint32_t t0_off = slot_tile[0];
-        bool identity = (slot_sub[0] == 0u);
-        for (uint32_t s = 1; s < 8u && identity; ++s) {
-            if (slot_tile[s] != t0_off || slot_sub[s] != s) {
-                identity = false;
+        bool id = true;
+        for (uint32_t s = 1; s < 8u && id; ++s) {
+            if (slot_tile[s] != t0_off || cp.slot_sub[s] != s) {
+                id = false;
             }
         }
-        if (identity) {
+        if (id) {
+            cp.identity = true;
             for (uint32_t j = 0; j < kDt; ++j) {
                 const uint32_t t = (j + rot) & (kDt - 1u);
-                noc_async_read(bk.addr[t] + t0_off, dst + (t * kv_tile), kv_tile);
+                noc_async_read(bk.addr[t] + t0_off, bounce + (t * kv_tile), kv_tile);
             }
-            noc_async_read_barrier();
             return;
         }
     }
 
-    // Deduplicate unique 32-row source tiles across all active slots in this chunk.
     uint32_t uniq_tile[8];
     uint8_t uniq_hi[8];
-    uint8_t slot_u[8];
     uint32_t n_uniq = 0;
     for (uint32_t s = 0; s < n_slots; ++s) {
         const uint32_t off = slot_tile[s];
@@ -246,14 +247,14 @@ void gather_group_chunk(
         }
         if (found == n_uniq) {
             uniq_tile[n_uniq] = off;
-            uniq_hi[n_uniq] = (slot_sub[s] >= 4u) ? 1u : 0u;
-            slot_u[s] = static_cast<uint8_t>(n_uniq);
+            uniq_hi[n_uniq] = (cp.slot_sub[s] >= 4u) ? 1u : 0u;
+            cp.slot_u[s] = static_cast<uint8_t>(n_uniq);
             ++n_uniq;
         } else {
-            if (slot_sub[s] >= 4u) {
+            if (cp.slot_sub[s] >= 4u) {
                 uniq_hi[found] = 1u;
             }
-            slot_u[s] = static_cast<uint8_t>(found);
+            cp.slot_u[s] = static_cast<uint8_t>(found);
         }
     }
 
@@ -266,11 +267,9 @@ void gather_group_chunk(
         }
     }
 
-    // Single pipelined DRAM burst across all 8 banks (n_uniq <= 8 => <= 69,632 B <= kBounceBytes).
     for (uint32_t j = 0; j < kDt; ++j) {
         const uint32_t t = (j + rot) & (kDt - 1u);
         const uint32_t base = static_cast<uint32_t>(bk.addr[t]);
-
         if (has_lo) {
             noc_async_read_one_packet_set_state(bk.addr[t], 576u);
             for (uint32_t u = 0; u < n_uniq; ++u) {
@@ -288,19 +287,23 @@ void gather_group_chunk(
             }
         }
     }
-    noc_async_read_barrier();
-    invalidate_l1_cache();
+}
 
-    // Interleave local NoC DMA (64-B mantissa copies) with RV32 exponent copies inside the same loop so the
-    // NoC issue queue and RV32 pipeline overlap cleanly without stalling each other.
+// Stage 2 of pipelined gather: issue local NoC mantissa DMAs and RV32 exponent copies from bounce into dst.
+// Caller must issue noc_async_read_barrier() afterwards (allowing overlap with next chunk's DRAM read).
+void issue_chunk_unpack(const ChunkPlan& cp, uint32_t dst, uint32_t bounce) {
+    if (cp.identity) {
+        local_copy(dst, bounce, kDt * kv_tile);
+        return;
+    }
     bool used_local_dma = false;
     const uint64_t self = get_noc_addr(0);
-    for (uint32_t s = 0; s < n_slots; ++s) {
-        const uint32_t sub = slot_sub[s];
-        const uint32_t nrows = slot_nrows[s];
+    for (uint32_t s = 0; s < cp.n_slots; ++s) {
+        const uint32_t sub = cp.slot_sub[s];
+        const uint32_t nrows = cp.slot_nrows[s];
         const uint32_t de0 = bfp8_exp_w0(s);
         const uint32_t se0 = bfp8_exp_w0(sub);
-        const uint32_t b_base = bounce + (static_cast<uint32_t>(slot_u[s]) * kDt * kv_tile);
+        const uint32_t b_base = bounce + (static_cast<uint32_t>(cp.slot_u[s]) * kDt * kv_tile);
         const uint32_t dm0 = bfp8_mant_f0(s);
         const uint32_t dm1 = bfp8_mant_f1(s);
         const uint32_t sm0 = bfp8_mant_f0(sub);
@@ -348,14 +351,69 @@ void gather_group_chunk(
             }
         }
     }
-    if (used_local_dma) {
+}
+
+// Pipelined double-buffered gather of all `chunks` 32-token K or V chunks of one piece into `cb_dst`.
+// Overlaps chunk c's DRAM read (into bounce[c & 1]) with chunk c-1's local NoC unpack (bounce[(c-1) & 1] -> cb_dst).
+void gather_piece_pipelined(
+    const Banks& bk,
+    uint32_t g,
+    const volatile tt_l1_ptr uint32_t* grp_ids,
+    uint32_t n_piece_groups,
+    uint32_t tail_blk,
+    uint32_t tc_piece,
+    uint32_t chunks,
+    uint32_t cb_dst,
+    uint32_t bounce,
+    uint32_t rot_base) {
+    ChunkPlan cp[2];
+    auto issue_c = [&](uint32_t c) {
+        const uint32_t g_off = c * 8u;
+        const uint32_t n_full =
+            (n_piece_groups > g_off) ? ((n_piece_groups - g_off < 8u) ? (n_piece_groups - g_off) : 8u) : 0u;
+        const bool has_tail = (tc_piece > 0u) && (n_full < 8u) && (g_off + n_full == n_piece_groups);
+        issue_chunk_dram(
+            bk,
+            g,
+            grp_ids + g_off,
+            n_full,
+            has_tail,
+            tail_blk,
+            tc_piece,
+            bounce + ((c & 1u) * kBounceBytes),
+            rot_base + c,
+            cp[c & 1u]);
+    };
+
+    issue_c(0u);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+
+    for (uint32_t c = 1u; c < chunks; ++c) {
+        issue_c(c);
+        cb_reserve_back(cb_dst, kDt);
+        const uint32_t dst = get_write_ptr(cb_dst);
+        const uint32_t prev = (c - 1u) & 1u;
+        issue_chunk_unpack(cp[prev], dst, bounce + (prev * kBounceBytes));
         noc_async_read_barrier();
+        invalidate_l1_cache();
+        if (cp[prev].cnt < 32u) {
+            zero_tail_rows(dst, cp[prev].cnt);
+        }
+        asm volatile("" ::: "memory");
+        cb_push_back(cb_dst, kDt);
     }
 
-    if (cnt < 32u) {
-        zero_tail_rows(dst, cnt);
+    const uint32_t last = (chunks - 1u) & 1u;
+    cb_reserve_back(cb_dst, kDt);
+    const uint32_t dst = get_write_ptr(cb_dst);
+    issue_chunk_unpack(cp[last], dst, bounce + (last * kBounceBytes));
+    noc_async_read_barrier();
+    if (cp[last].cnt < 32u) {
+        zero_tail_rows(dst, cp[last].cnt);
     }
     asm volatile("" ::: "memory");
+    cb_push_back(cb_dst, kDt);
 }
 
 template <typename A>
@@ -363,17 +421,36 @@ void gather_q(const A& q, uint32_t r, uint32_t g, uint32_t dst, uint32_t bounce,
     const uint32_t rho = r & 31U;
     const uint32_t row_off = ((2 * (rho / 16)) * 256 * es) + ((rho & 15U) * face_row);
     // For FP32 Q (face_row = 64 B), every face row is 64-B aligned: read 64 B directly into cb_q (8.5x less DRAM
-    // traffic and zero local NoC copy). Iterate heads outer and banks inner (rotated by core) to avoid bank convoying.
+    // traffic and zero local NoC copy). Precompute per-bank base + tile-row stride and use one_packet_set_state.
     if constexpr (q_fp32) {
         if ((dst & 63U) == 0U) {
-            for (uint32_t i = 0; i < 8; ++i) {
-                const uint32_t h = (8 * g) + i;
+            if constexpr (q_args.is_dram) {
+                const Banks qb = banks_of(q);
+                const uint32_t r_tiles = rows / 32U;
+                const uint32_t r_base = r / 32U;
                 for (uint32_t j = 0; j < kDt; ++j) {
                     const uint32_t t = (j + rot) & (kDt - 1U);
-                    const uint64_t a = q.get_noc_addr((((h * (rows / 32)) + (r / 32)) * kDt) + t, row_off);
-                    const uint32_t d = dst + (t * q_tile) + (i * face_row);
-                    noc_async_read(a, d, face_row);
-                    noc_async_read(a + (256 * es), d + (256 * es), face_row);
+                    const uint32_t bank_base = static_cast<uint32_t>(qb.addr[t]) + row_off;
+                    const uint32_t d_tile = dst + (t * q_tile);
+                    noc_async_read_one_packet_set_state(qb.addr[t], face_row);
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        const uint32_t h = (8 * g) + i;
+                        const uint32_t a_off = bank_base + (((h * r_tiles) + r_base) * qb.stride);
+                        const uint32_t d = d_tile + (i * face_row);
+                        noc_async_read_one_packet_with_state(a_off, d);
+                        noc_async_read_one_packet_with_state(a_off + (256 * es), d + (256 * es));
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < 8; ++i) {
+                    const uint32_t h = (8 * g) + i;
+                    for (uint32_t j = 0; j < kDt; ++j) {
+                        const uint32_t t = (j + rot) & (kDt - 1U);
+                        const uint64_t a = q.get_noc_addr((((h * (rows / 32)) + (r / 32)) * kDt) + t, row_off);
+                        const uint32_t d = dst + (t * q_tile) + (i * face_row);
+                        noc_async_read(a, d, face_row);
+                        noc_async_read(a + (256 * es), d + (256 * es), face_row);
+                    }
                 }
             }
             noc_async_read_barrier();
@@ -465,6 +542,7 @@ inline uint32_t pool_record(uint32_t pool, uint32_t q) { return pool + pool_head
 struct Reader {
     uint32_t core, pool, bounce;
     uint32_t writes_issued = 0;
+    uint32_t arrived_need[arrived_slots] = {};
 
     void ctrl(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
         cb_reserve_back(cb_ctrl, 1);
@@ -509,7 +587,10 @@ struct Reader {
         uint32_t dst,
         uint32_t fresh_q1,
         bool first_of_unit,
-        bool last_of_unit) {
+        bool last_of_unit,
+        uint32_t unit_i,
+        uint32_t base_slot,
+        uint32_t units_in_row) {
         const uint32_t cnt = (n_piece_groups * 4u) + tc_piece;
         const uint32_t chunks = (cnt + 31u) / 32u;
         const bool masked = (cnt & 31u) != 0u;
@@ -524,6 +605,9 @@ struct Reader {
         v[4] = n_piece_groups;
         v[5] = tail_blk;
         v[6] = tc_piece;
+        v[7] = unit_i;
+        v[8] = base_slot;
+        v[9] = units_in_row;
         for (uint32_t i = 0; i < n_piece_groups; ++i) {
             v[16 + i] = grp_ids[i];
         }
@@ -537,16 +621,9 @@ struct Reader {
             write_mask(get_write_ptr(cb_mask), cnt & 31u);
             cb_push_back(cb_mask, 1);
         }
-        for (uint32_t c = 0; c < chunks; ++c) {
-            const uint32_t g_off = c * 8u;
-            const uint32_t n_full =
-                (n_piece_groups > g_off) ? ((n_piece_groups - g_off < 8u) ? (n_piece_groups - g_off) : 8u) : 0u;
-            const bool has_tail = (tc_piece > 0u) && (n_full < 8u) && (g_off + n_full == n_piece_groups);
+        {
             DeviceZoneScopedN("gather-k");
-            cb_reserve_back(cb_k, kDt);
-            gather_group_chunk(
-                kb, g, grp_ids + g_off, n_full, has_tail, tail_blk, tc_piece, get_write_ptr(cb_k), bounce, core + c);
-            cb_push_back(cb_k, kDt);
+            gather_piece_pipelined(kb, g, grp_ids, n_piece_groups, tail_blk, tc_piece, chunks, cb_k, bounce, core);
         }
     }
 
@@ -559,18 +636,29 @@ struct Reader {
         cb_push_back(cb, 4);
     }
 
-    void remote_inputs(const uint32_t* from, const uint32_t* rec, const uint32_t* qs, const uint32_t* pub, uint32_t n) {
+    void remote_inputs(
+        const uint32_t* from,
+        const uint32_t* rec,
+        const uint32_t* qs,
+        const uint32_t* pub,
+        const uint32_t* aslot,
+        uint32_t n) {
         for (uint32_t t = 0; t < n; ++t) {
             const Core pc = core_xy(from[t]);
             {
                 DeviceZoneScopedN("poll");
-                const uint64_t at = get_noc_addr(pc.x, pc.y, get_semaphore(sem_published));
-                while (true) {
-                    noc_async_read(at, bounce, 4);
-                    noc_async_read_barrier();
-                    invalidate_l1_cache();
-                    if (*l1(bounce) >= pub[t]) {
-                        break;
+                if constexpr (use_push_notify) {
+                    const uint32_t sl = aslot[t];
+                    noc_semaphore_wait_min(l1(get_semaphore(sem_arrived_base + sl)), ++arrived_need[sl]);
+                } else {
+                    const uint64_t at = get_noc_addr(pc.x, pc.y, get_semaphore(sem_published));
+                    while (true) {
+                        noc_async_read(at, bounce, 4);
+                        noc_async_read_barrier();
+                        invalidate_l1_cache();
+                        if (*l1(bounce) >= pub[t]) {
+                            break;
+                        }
                     }
                 }
             }
@@ -609,8 +697,14 @@ void kernel_main() {
 
     if constexpr (role == 0) {
         uint32_t active_rows = rows;
+        bool prefetched_row0 = false;
         if constexpr (has_live_rows) {
             noc_async_read(live_acc.get_noc_addr(0), scr + r0_live_off, 4);
+            if (core < slots_per_row) {
+                noc_async_read(picks.get_noc_addr(0), scr + r0_picks_off, picks_width * 4u);
+                noc_async_read(tails.get_noc_addr(0), scr + r0_tails_off, 8u);
+                prefetched_row0 = true;
+            }
             noc_async_read_barrier();
             invalidate_l1_cache();
             const uint32_t lr = *l1(scr + r0_live_off);
@@ -633,7 +727,7 @@ void kernel_main() {
             }
 
             // Read picks[r] (2 KB for K=512) and list_tails[r] (8 B) once per active row r.
-            {
+            if (!(r == 0 && prefetched_row0)) {
                 DeviceZoneScopedN("read-picks");
                 noc_async_read(picks.get_noc_addr(r), scr + r0_picks_off, picks_width * 4u);
                 noc_async_read(tails.get_noc_addr(r), scr + r0_tails_off, 8u);
@@ -653,6 +747,7 @@ void kernel_main() {
             const uint32_t units = (m_pieces + unit_pieces - 1u) / unit_pieces;
 
             bool valid[kMaxSlotsPerRow > 0 ? kMaxSlotsPerRow : 1];
+            bool direct_first = false;
             for (uint32_t w = 0; w < count; ++w) {
                 const uint32_t s = core + ((k0 + w) * num_cores);
                 const uint32_t i = (s - base) / 2u, g = (s - base) & 1u;
@@ -665,6 +760,16 @@ void kernel_main() {
                 const uint32_t qslot = (s / num_cores) % pool_depth;
                 const uint32_t pool_rec = pool_record(pool, qslot);
                 const uint32_t j1 = (j0 + unit_pieces < m_pieces ? j0 + unit_pieces : m_pieces) - 1u;
+                // When this core has 1 slot for row r, unit_level == 0, and will fold remote children at level >= 1,
+                // pack cb_part directly into cb_first (eliminates the 16 KB pool -> cb_first local copy).
+                const bool will_remote_combine = (count == 1) && (unit_level == 0) && (units > 1) &&
+                                                 ((i == 0) || (chain_end(i) > 0 && (i + 1u) < units));
+                uint32_t first_dst = pool_rec;
+                if (will_remote_combine) {
+                    cb_reserve_back(cb_first, 4);
+                    first_dst = get_write_ptr(cb_first);
+                    direct_first = true;
+                }
                 for (uint32_t j = j0; j <= j1; ++j) {
                     const uint32_t g0 = j * piece_groups;
                     const uint32_t g1 = g0 + piece_groups;
@@ -672,7 +777,7 @@ void kernel_main() {
                         (n_groups > g0) ? ((n_groups - g0 < piece_groups) ? (n_groups - g0) : piece_groups) : 0u;
                     const uint32_t tc_p = (tail_cnt > 0u && n_groups >= g0 && n_groups < g1) ? tail_cnt : 0u;
                     const bool last = (j == j1);
-                    const uint32_t dst0 = unit_level == 0 ? pool_rec : stack_record(0);
+                    const uint32_t dst0 = unit_level == 0 ? first_dst : stack_record(0);
                     rd.run_piece(
                         kb,
                         r,
@@ -682,9 +787,12 @@ void kernel_main() {
                         tail_blk,
                         tc_p,
                         dst0,
-                        unit_level == 0 ? qslot + 1u : 0u,
+                        (unit_level == 0 && !direct_first) ? qslot + 1u : 0u,
                         j == j0,
-                        last);
+                        last,
+                        i,
+                        base,
+                        units);
                     uint32_t x = dst0;
                     uint32_t idx = j;
                     for (uint32_t l = 1; l <= unit_level; ++l, idx /= fan_in) {
@@ -707,37 +815,50 @@ void kernel_main() {
 
             // Combine levels (uses exact `units` computed from picks + list_tails).
             const auto exists = [&](uint32_t x) { return (x / unit_pieces) < units; };
-            for (uint32_t l = unit_level; l <= (top_level > unit_level ? top_level : unit_level); ++l) {
-                const uint32_t span = power(fan_in, l);
-                for (uint32_t w = 0; w < count; ++w) {
-                    const uint32_t s = core + ((k0 + w) * num_cores);
-                    const uint32_t i = (s - base) / 2u, g = (s - base) & 1u;
-                    const uint32_t qslot = (s / num_cores) % pool_depth;
-                    const uint32_t own = pool_record(pool, qslot);
+            const auto emit_publish = [&](uint32_t qslot, uint32_t real, uint32_t i, uint32_t g, uint32_t e) {
+                if constexpr (use_push_notify) {
+                    if (real != 0) {
+                        const uint32_t step_i = power(fan_in, e - unit_level);
+                        const uint32_t next_step = step_i * fan_in;
+                        const uint32_t parent_i = (i / next_step) * next_step;
+                        const uint32_t t_in_parent = (i / step_i) % fan_in;
+                        const uint32_t parent_core = (base + (2 * parent_i) + g) % num_cores;
+                        const uint32_t aslot = ((e - unit_level) * (fan_in - 1)) + (t_in_parent - 1);
+                        rd.task(kPublish, qslot, 1, parent_core, aslot);
+                    } else {
+                        rd.task(kPublish, qslot, 0, 0, 0);
+                    }
+                } else {
+                    rd.task(kPublish, qslot, real, 0, 0);
+                }
+            };
+            const uint32_t max_l = top_level > unit_level ? top_level : unit_level;
+            if (count == 1) {
+                // Single slot on this core for row r: fuse all combine levels of this core's chain into one kNode
+                // command so compute.cpp folds left-associatively in cb_acc with zero cb_node -> pool -> cb_first
+                // copies between levels (bitwise identical).
+                const uint32_t s = core + (k0 * num_cores);
+                const uint32_t i = (s - base) / 2u, g = (s - base) & 1u;
+                const uint32_t qslot = (s / num_cores) % pool_depth;
+                const uint32_t own = pool_record(pool, qslot);
+                const uint32_t e = i == 0 ? max_l : chain_end(i);
+                if (!valid[0]) {
                     if (i == 0) {
-                        if (!valid[w]) {
-                            if (l == unit_level) {
-                                rd.task(kZero, r, g, 0);
-                            }
-                            continue;
-                        }
-                        if (l > unit_level && !exists(power(fan_in, l - 1))) {
-                            continue;
-                        }
+                        rd.task(kZero, r, g, 0);
+                    } else {
+                        emit_publish(qslot, 0, i, g, e);
                     }
-                    const uint32_t e = i == 0 ? 0 : chain_end(i);
-                    if (i != 0 && (l > e || !valid[w])) {
-                        if (l == e) {
-                            rd.task(kPublish, qslot, 0, 0);
-                        }
-                        continue;
-                    }
-                    const bool finish = i == 0 && !exists(span);
-                    const uint32_t index = (i * unit_pieces) / span;
-                    uint32_t from[16], rec[16], qs[16], pub[16];
+                } else {
+                    uint32_t from[16], rec[16], qs[16], pub[16], aslot[16];
                     uint32_t n = 0;
-                    if (l > unit_level) {
+                    const uint32_t end_l = e < max_l ? e : max_l;
+                    for (uint32_t l = unit_level + 1; l <= end_l; ++l) {
+                        const uint32_t span = power(fan_in, l);
                         const uint32_t child_span = span / fan_in;
+                        if (i == 0 && !exists(child_span)) {
+                            break;
+                        }
+                        const uint32_t index = (i * unit_pieces) / span;
                         for (uint32_t t = 1; t < fan_in; ++t) {
                             const uint32_t c = (index * fan_in) + t;
                             if (!exists(c * child_span)) {
@@ -747,27 +868,108 @@ void kernel_main() {
                             from[n] = sc % num_cores;
                             qs[n] = (sc / num_cores) % pool_depth;
                             rec[n] = pool_record(pool, qs[n]);
-                            pub[n] = publication(sc);
+                            pub[n] = use_push_notify ? 0u : publication(sc);
+                            aslot[n] = ((l - unit_level - 1) * (fan_in - 1)) + (t - 1);
                             ++n;
                         }
                     }
-                    if (n == 0 && finish) {
-                        rd.local_node(own, 0, true);
-                        rd.task(kOut, r, g, 0);
-                    } else if (n > 0 || finish) {
-                        DeviceZoneScopedN("node");
-                        rd.ctrl(kNode, n + 1, finish ? 1 : 0, 0);
-                        rd.input(own, true);
-                        rd.remote_inputs(from, rec, qs, pub, n);
-                        if (finish) {
+                    if (i == 0) {
+                        if (n == 0) {
+                            rd.local_node(own, 0, true);
                             rd.task(kOut, r, g, 0);
                         } else {
-                            rd.task(kStore, own, 0, 0);
+                            DeviceZoneScopedN("node");
+                            rd.ctrl(kNode, n + 1, 1, 0);
+                            if (direct_first) {
+                                noc_semaphore_wait_min(l1(get_semaphore(sem_written)), rd.writes_issued);
+                                cb_push_back(cb_first, 4);
+                            } else {
+                                rd.input(own, true);
+                            }
+                            rd.remote_inputs(from, rec, qs, pub, aslot, n);
+                            rd.task(kOut, r, g, 0);
+                        }
+                    } else {
+                        if (n > 0) {
+                            DeviceZoneScopedN("node");
+                            rd.ctrl(kNode, n + 1, 0, 0);
+                            if (direct_first) {
+                                noc_semaphore_wait_min(l1(get_semaphore(sem_written)), rd.writes_issued);
+                                cb_push_back(cb_first, 4);
+                            } else {
+                                rd.input(own, true);
+                            }
+                            rd.remote_inputs(from, rec, qs, pub, aslot, n);
+                            rd.task(kStore, own, direct_first ? qslot + 1u : 0u, 0);
                             ++rd.writes_issued;
                         }
+                        emit_publish(qslot, 1, i, g, e);
                     }
-                    if (i != 0 && l == e) {
-                        rd.task(kPublish, qslot, 1, 0);
+                }
+            } else {
+                for (uint32_t l = unit_level; l <= max_l; ++l) {
+                    const uint32_t span = power(fan_in, l);
+                    for (uint32_t w = 0; w < count; ++w) {
+                        const uint32_t s = core + ((k0 + w) * num_cores);
+                        const uint32_t i = (s - base) / 2u, g = (s - base) & 1u;
+                        const uint32_t qslot = (s / num_cores) % pool_depth;
+                        const uint32_t own = pool_record(pool, qslot);
+                        if (i == 0) {
+                            if (!valid[w]) {
+                                if (l == unit_level) {
+                                    rd.task(kZero, r, g, 0);
+                                }
+                                continue;
+                            }
+                            if (l > unit_level && !exists(power(fan_in, l - 1))) {
+                                continue;
+                            }
+                        }
+                        const uint32_t e = i == 0 ? 0 : chain_end(i);
+                        if (i != 0 && (l > e || !valid[w])) {
+                            if (l == e) {
+                                emit_publish(qslot, 0, i, g, e);
+                            }
+                            continue;
+                        }
+                        const bool finish = i == 0 && !exists(span);
+                        const uint32_t index = (i * unit_pieces) / span;
+                        uint32_t from[16], rec[16], qs[16], pub[16], aslot[16];
+                        uint32_t n = 0;
+                        if (l > unit_level) {
+                            const uint32_t child_span = span / fan_in;
+                            for (uint32_t t = 1; t < fan_in; ++t) {
+                                const uint32_t c = (index * fan_in) + t;
+                                if (!exists(c * child_span)) {
+                                    break;
+                                }
+                                const uint32_t sc = base + (2 * c * (child_span / unit_pieces)) + g;
+                                from[n] = sc % num_cores;
+                                qs[n] = (sc / num_cores) % pool_depth;
+                                rec[n] = pool_record(pool, qs[n]);
+                                pub[n] = publication(sc);
+                                aslot[n] = 0u;
+                                ++n;
+                            }
+                        }
+                        if (n == 0 && finish) {
+                            rd.local_node(own, 0, true);
+                            rd.task(kOut, r, g, 0);
+                        } else if (n > 0 || finish) {
+                            DeviceZoneScopedN("node");
+                            rd.ctrl(kNode, n + 1, finish ? 1 : 0, 0);
+                            rd.input(own, true);
+                            rd.remote_inputs(from, rec, qs, pub, aslot, n);
+                            if (finish) {
+                                rd.task(kOut, r, g, 0);
+                            } else {
+                                rd.task(kStore, own, 0, 0);
+                                ++rd.writes_issued;
+                            }
+                        }
+                        if (i != 0 && l == e) {
+                            emit_publish(qslot, 1, i, g, e);
+                        }
                     }
                 }
             }
@@ -781,8 +983,12 @@ void kernel_main() {
             l1(pool)[i] = 0;
         }
         cb_reserve_back(cb_scaler, 1);
-        for (uint32_t i = 0; i < 512; ++i) {
-            l1(get_write_ptr(cb_scaler))[i] = 0x3F80'3F80U;
+        volatile tt_l1_ptr uint32_t* sc_ptr = l1(get_write_ptr(cb_scaler));
+        for (uint32_t i = 0; i < 512; i += 4) {
+            sc_ptr[i] = 0x3F80'3F80U;
+            sc_ptr[i + 1] = 0x3F80'3F80U;
+            sc_ptr[i + 2] = 0x3F80'3F80U;
+            sc_ptr[i + 3] = 0x3F80'3F80U;
         }
         cb_push_back(cb_scaler, 1);
         const Banks vb = banks_of(TensorAccessor(v_args, v_addr, kv_tile));
@@ -862,7 +1068,7 @@ void kernel_main() {
             noc_async_writes_flushed();
         };
 
-        uint32_t vjob_c = 0;
+        uint32_t q_ready_need = 0;
         const auto ready = [&](volatile tt_l1_ptr uint32_t* task) {
             switch (task[0]) {
                 case kEnd: return !cb_pages_available_at_front(cb_vjob, 1);
@@ -879,45 +1085,57 @@ void kernel_main() {
                 if (cb_pages_available_at_front(cb_vjob, 1)) {
                     volatile tt_l1_ptr uint32_t* job = l1(get_read_ptr(cb_vjob));
                     const uint32_t r = job[0], g = job[1], cnt = job[2];
-                    if (vjob_c == 0 && job[3] != 0) {
+                    if (job[3] != 0) {
                         if (!cb_pages_reservable_at_back(cb_q, kDt)) {
                             continue;
                         }
                         DeviceZoneScopedN("gather-q");
                         cb_reserve_back(cb_q, kDt);
-                        gather_q(q, r, g, get_write_ptr(cb_q), bounce, core);
+                        const uint32_t q_dst = get_write_ptr(cb_q);
+                        if constexpr (use_push_notify) {
+                            if (r == 0u) {
+                                const uint32_t unit_i = job[7];
+                                const uint32_t base_slot = job[8];
+                                const uint32_t units_in_row = job[9];
+                                if (unit_i == 0u) {
+                                    gather_q(q, r, g, q_dst, bounce, core);
+                                    for (uint32_t pi = 1u; pi < units_in_row; ++pi) {
+                                        const Core pc = core_xy((base_slot + (2u * pi) + g) % num_cores);
+                                        noc_semaphore_inc(get_noc_addr(pc.x, pc.y, get_semaphore(sem_published)), 1);
+                                    }
+                                } else {
+                                    noc_semaphore_wait_min(published, ++q_ready_need);
+                                    const Core rc = core_xy((base_slot + g) % num_cores);
+                                    const uint64_t r_base = get_noc_addr(rc.x, rc.y, 0);
+                                    noc_async_read_one_packet_set_state(r_base, 8u * face_row);
+                                    for (uint32_t t = 0; t < kDt; ++t) {
+                                        const uint32_t off = q_dst + (t * q_tile);
+                                        noc_async_read_one_packet_with_state(off, off);
+                                        noc_async_read_one_packet_with_state(off + (256u * es), off + (256u * es));
+                                    }
+                                    noc_async_read_barrier();
+                                }
+                            } else {
+                                gather_q(q, r, g, q_dst, bounce, core);
+                            }
+                        } else {
+                            gather_q(q, r, g, q_dst, bounce, core);
+                        }
                         cb_push_back(cb_q, kDt);
                         job[3] = 0;
                         continue;
                     }
                     if (cb_pages_reservable_at_back(cb_v, kDt)) {
-                        const uint32_t c = vjob_c;
                         const uint32_t n_pg = job[4];
                         const uint32_t tail_blk = job[5];
                         const uint32_t tc_p = job[6];
-                        const uint32_t g_off = c * 8u;
-                        const uint32_t n_full = (n_pg > g_off) ? ((n_pg - g_off < 8u) ? (n_pg - g_off) : 8u) : 0u;
-                        const bool has_tail = (tc_p > 0u) && (n_full < 8u) && (g_off + n_full == n_pg);
+                        const uint32_t chunks = (cnt + 31u) / 32u;
                         {
                             DeviceZoneScopedN("gather-v");
-                            cb_reserve_back(cb_v, kDt);
-                            gather_group_chunk(
-                                vb,
-                                g,
-                                job + 16 + g_off,
-                                n_full,
-                                has_tail,
-                                tail_blk,
-                                tc_p,
-                                get_write_ptr(cb_v),
-                                bounce,
-                                core + c + 4);
-                            cb_push_back(cb_v, kDt);
+                            gather_piece_pipelined(
+                                vb, g, job + 16, n_pg, tail_blk, tc_p, chunks, cb_v, bounce, core + 4u);
                         }
-                        if (32u * ++vjob_c >= cnt) {
-                            vjob_c = 0;
-                            cb_pop_front(cb_vjob, 1);
-                        }
+                        cb_pop_front(cb_vjob, 1);
                     }
                 }
                 continue;
@@ -932,20 +1150,20 @@ void kernel_main() {
                 const uint32_t dst = task[4], q1 = task[5];
                 fresh(q1);
                 const uint32_t src = get_read_ptr(cb_part);
+                noc_async_read_one_packet_set_state(get_noc_addr(0), 512);
                 for (uint32_t x = 0; x < 2; ++x) {
                     for (uint32_t rep = 0; rep < 4; ++rep) {
-                        local_copy(
-                            dst + (x * f32_tile) + ((rep / 2) * 2048) + ((rep & 1U) * 512), src + (x * f32_tile), 512);
+                        noc_async_read_one_packet_with_state(
+                            src + (x * f32_tile), dst + (x * f32_tile) + ((rep / 2) * 2048) + ((rep & 1U) * 512));
                     }
                 }
                 for (uint32_t t = 0; t < kDt; ++t) {
                     const uint32_t o = dst + ((2 + (t / 4)) * f32_tile);
                     const uint32_t tt = t & 3U;
                     for (uint32_t h = 0; h < 2; ++h) {
-                        local_copy(
-                            o + (((2 * (tt / 2)) + h) * 1024) + ((tt & 1U) * 512),
+                        noc_async_read_one_packet_with_state(
                             src + ((2 + t) * f32_tile) + (h * 1024),
-                            512);
+                            o + (((2 * (tt / 2)) + h) * 1024) + ((tt & 1U) * 512));
                     }
                 }
                 wrote();
@@ -955,6 +1173,7 @@ void kernel_main() {
                 local_copy(task[2], task[1], record_bytes);
                 wrote();
             } else if (type == kStore) {
+                fresh(task[2]);
                 local_copy(task[1], get_read_ptr(cb_node), record_bytes);
                 wrote();
                 cb_pop_front(cb_node, 4);
@@ -968,7 +1187,14 @@ void kernel_main() {
                 if (task[2] != 0) {
                     ++need[task[1]];
                 }
-                noc_semaphore_set(published, ++n_published);
+                if constexpr (use_push_notify) {
+                    if (task[2] != 0) {
+                        const Core pc = core_xy(task[3]);
+                        noc_semaphore_inc(get_noc_addr(pc.x, pc.y, get_semaphore(sem_arrived_base + task[4])), 1);
+                    }
+                } else {
+                    noc_semaphore_set(published, ++n_published);
+                }
             } else if (type == kOut) {
                 DeviceZoneScopedN("write-out");
                 write_out(task[1], task[2], get_read_ptr(cb_out));
@@ -979,5 +1205,6 @@ void kernel_main() {
             cb_pop_front(cb_task, 1);
         }
         noc_async_write_barrier();
+        noc_async_atomic_barrier();
     }
 }

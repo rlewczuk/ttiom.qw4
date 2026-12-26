@@ -1361,7 +1361,7 @@ TEST_SUITE("stage") {
         auto check_fused_4ab_dispatch = [](const OpDispatchLog& log) {
             CHECK(log.count("QsaProjDeviceOperation") == 1U);
             CHECK(log.count("QsaPrepDeviceOperation") == 1U);
-            CHECK(log.count("QsaIndexPrepDeviceOperation") == 1U);
+            CHECK(log.count("QsaIndexPrepDeviceOperation") == 0U);
             CHECK(log.count("BlockNormDeviceOperation") == 0U);
             CHECK(log.count("TileRowWriteDeviceOperation") == 0U);
             CHECK(log.count("RowWriteDeviceOperation") == 0U);

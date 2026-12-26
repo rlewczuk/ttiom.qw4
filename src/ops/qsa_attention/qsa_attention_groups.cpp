@@ -47,7 +47,7 @@ constexpr std::uint32_t kDt = kHeadDim / kTile;
 constexpr std::uint32_t kF32Tile = 4096;
 constexpr std::uint32_t kPartTiles = 10;  // m, l, o 0..7
 constexpr std::uint32_t kRecordBytes = 4 * kF32Tile;
-constexpr std::uint32_t kBounceBytes = 73728;  // 8 unique tile-rows x 8 d-tiles x 1,088 B = 69,632 B
+constexpr std::uint32_t kBounceBytes = 69632;  // 8 unique tile-rows x 8 d-tiles x 1,088 B = 69,632 B (64-B aligned)
 constexpr std::uint32_t kStageBytes = 16384;   // 2 out tiles (bf16 twice for 32-B parity)
 constexpr std::uint32_t kDramBanks = 8;
 
@@ -111,17 +111,18 @@ std::vector<CbSize> cb_sizes(const Plan& p) {
     const std::uint32_t kt = tt::tile_size(F::Bfp8_b);
     const std::uint32_t chunks = p.part.piece_entries / kTile;
     const std::uint32_t q = p.part.pool_depth;
-    // Scratch0 (role 0): [picks_bytes | tails 64 | live 64 | bounce] + 64 alignment
-    const std::uint32_t scr0 = p.picks_bytes + 64 + 64 + kBounceBytes + 64;
-    // Scratch1 (role 1): [bounce | stage | zero 64] + 64 alignment
-    const std::uint32_t scr1 = kBounceBytes + kStageBytes + 64 + 64;
+    const bool u0 = (p.part.unit_level == 0);
+    // Scratch0 (role 0): [picks_bytes | tails 64 | live 64 | 2 x bounce] + 64 alignment
+    const std::uint32_t scr0 = p.picks_bytes + 64 + 64 + (2 * kBounceBytes) + 64;
+    // Scratch1 (role 1): [2 x bounce | stage | zero 64] + 64 alignment
+    const std::uint32_t scr1 = (2 * kBounceBytes) + kStageBytes + 64 + 64;
     return {
         {cb_ctrl, F::UInt32, 64, 32},
         {cb_task, F::UInt32, 64, 32},
         {cb_q, qf, qt, kDt},
         {cb_mask, F::Float32, kF32Tile, 2},
         {cb_k, F::Bfp8_b, kt, std::max<std::uint32_t>(chunks, 2) * kDt},
-        {cb_v, F::Bfp8_b, kt, 2 * std::max<std::uint32_t>(chunks, 2) * kDt},
+        {cb_v, F::Bfp8_b, kt, std::max<std::uint32_t>(chunks, 2) * kDt},
         {cb_scaler, F::Float16_b, tt::tile_size(F::Float16_b), 1},
         {cb_s, F::Float32, kF32Tile, chunks},
         {cb_sr, F::Float32, kF32Tile, chunks},
@@ -129,17 +130,17 @@ std::vector<CbSize> cb_sizes(const Plan& p) {
         {cb_p, qf, qt, chunks},
         {cb_part, F::Float32, kF32Tile, kPartTiles},
         {cb_min, F::Float32, kF32Tile, 8},
-        {cb_acc, F::Float32, kF32Tile, 8},
+        {cb_acc, F::Float32, kF32Tile, 1},
         {cb_node, F::Float32, kF32Tile, 4},
         {cb_out, qf, qt, 2},
         {cb_scratch0, F::UInt32, scr0, 1},
         {cb_scratch1, F::UInt32, scr1, 1},
         {cb_pool, F::UInt32, ceil64(16 * q) + (q * kRecordBytes) + 64, 1},
         {cb_stack, F::UInt32, (std::max<std::uint32_t>(p.part.unit_level, 1) * kRecordBytes) + 64, 1},
-        {cb_first, F::Float32, kF32Tile, 8},
+        {cb_first, F::Float32, kF32Tile, u0 ? 4U : 8U},
         {cb_vjob, F::UInt32, p.task_bytes, 3},
-        {cb_lfirst, F::Float32, kF32Tile, 8},
-        {cb_lmin, F::Float32, kF32Tile, 8},
+        {cb_lfirst, F::Float32, kF32Tile, u0 ? 4U : 8U},
+        {cb_lmin, F::Float32, kF32Tile, u0 ? 1U : 8U},
     };
 }
 
@@ -236,7 +237,7 @@ struct QsaAttentionGroupsDeviceOperation {
                 });
             }
             constexpr std::uint32_t sem_published = 0, sem_written = 1;
-            for (const std::uint32_t id : {sem_published, sem_written}) {
+            for (std::uint32_t id = 0; id < 8; ++id) {
                 desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all, .initial_value = 0});
             }
 

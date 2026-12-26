@@ -22,6 +22,7 @@
 #include <ttnn/tensor/tensor_utils.hpp>
 
 #include "ops/qsa_index_prep/plan.hpp"
+#include "ops/qsa_index_prep/program_helpers.hpp"
 #include "ops/qsa_index_prep/qsa_index_prep_kernel_sources.hpp"
 
 namespace ttiom::ops {
@@ -57,6 +58,391 @@ CoreRangeSet make_crs(std::span<const CoreCoord> cores) {
 }
 
 std::uint32_t align_up(std::uint32_t n, std::uint32_t a) { return (n + a - 1U) & ~(a - 1U); }
+
+}  // namespace
+
+namespace detail {
+
+void append_qsa_index_prep_program(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const QsaIndexPrepPlan& p,
+    const QsaIndexPrepProgramTensors& t,
+    std::uint32_t eps_bits,
+    bool round_mean_bf16) {
+    using namespace tt::tt_metal;
+    const CoreRangeSet q_crs = make_crs(p.q_cores);
+    const CoreRangeSet k_crs(CoreRange(p.k_core, p.k_core));
+    std::array<CoreCoord, kQsaIndexPrepCores> all_cores{
+        p.q_cores[0], p.q_cores[1], p.q_cores[2], p.q_cores[3], p.k_core};
+    const CoreRangeSet all_crs = make_crs(all_cores);
+
+    // Shared CB indices across Q and K cores.
+    constexpr std::uint32_t cb_x = tt::CBIndex::c_0;
+    constexpr std::uint32_t cb_wraw_or_kmean = tt::CBIndex::c_1;
+    constexpr std::uint32_t cb_w = tt::CBIndex::c_2;
+    constexpr std::uint32_t cb_cos_hi = tt::CBIndex::c_3;
+    constexpr std::uint32_t cb_cos_lo = tt::CBIndex::c_4;
+    constexpr std::uint32_t cb_sin_hi = tt::CBIndex::c_5;
+    constexpr std::uint32_t cb_sin_lo = tt::CBIndex::c_6;
+    constexpr std::uint32_t cb_scale = tt::CBIndex::c_7;
+    constexpr std::uint32_t cb_ctrl = tt::CBIndex::c_8;
+    constexpr std::uint32_t cb_out = tt::CBIndex::c_16;
+
+    // Q-only CB indices.
+    constexpr std::uint32_t cb_pos_scratch = tt::CBIndex::c_9;
+    constexpr std::uint32_t cb_rope_raw = tt::CBIndex::c_10;
+    constexpr std::uint32_t cb_live_brisc = tt::CBIndex::c_11;
+
+    // K-only CB indices.
+    constexpr std::uint32_t cb_k_raw_tiles = tt::CBIndex::c_9;
+    constexpr std::uint32_t cb_k_wraw = tt::CBIndex::c_10;
+    constexpr std::uint32_t cb_k_rope_raw = tt::CBIndex::c_11;
+    constexpr std::uint32_t cb_k_meta = tt::CBIndex::c_12;
+    constexpr std::uint32_t cb_k_tail_staging = tt::CBIndex::c_13;
+    constexpr std::uint32_t cb_tail_handoff = tt::CBIndex::c_14;
+    constexpr std::uint32_t cb_pooled_scratch = tt::CBIndex::c_15;
+
+    using Cb = QsaIndexPrepCbBytes;
+
+    auto add_cb = [&](const CoreRangeSet& crs,
+                      std::uint32_t idx,
+                      tt::DataFormat fmt,
+                      std::uint32_t total_bytes,
+                      std::uint32_t page) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = total_bytes,
+            .core_ranges = crs,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<std::uint8_t>(idx),
+                .data_format = fmt,
+                .page_size = page,
+                .tile = std::nullopt,
+                .face_geometry = std::nullopt}}},
+            .remote_format_descriptors = {},
+        });
+    };
+
+    // Common CBs on all 5 cores.
+    add_cb(all_crs, cb_w, tt::DataFormat::Float32, Cb::kW, Cb::kFp32Tile);
+    add_cb(all_crs, cb_cos_hi, tt::DataFormat::Float32, Cb::kCosHi, Cb::kFp32Tile);
+    add_cb(all_crs, cb_cos_lo, tt::DataFormat::Float32, Cb::kCosLo, Cb::kFp32Tile);
+    add_cb(all_crs, cb_sin_hi, tt::DataFormat::Float32, Cb::kSinHi, Cb::kFp32Tile);
+    add_cb(all_crs, cb_sin_lo, tt::DataFormat::Float32, Cb::kSinLo, Cb::kFp32Tile);
+    add_cb(all_crs, cb_scale, tt::DataFormat::Float32, Cb::kScale, Cb::kFp32Tile);
+    add_cb(all_crs, cb_ctrl, tt::DataFormat::RawUInt32, Cb::kCtrl, Cb::kCtrl);
+    add_cb(all_crs, cb_out, tt::DataFormat::Float16_b, Cb::kOut, Cb::kBf16Tile);
+
+    // Q-only CBs.
+    add_cb(q_crs, cb_x, tt::DataFormat::Float32, Cb::kQX, Cb::kFp32Tile);
+    add_cb(q_crs, cb_wraw_or_kmean, tt::DataFormat::Float16_b, Cb::kQWRaw, Cb::kBf16Tile);
+    add_cb(q_crs, cb_pos_scratch, tt::DataFormat::RawUInt32, Cb::kQPosScratch, Cb::kQPosScratch);
+    add_cb(q_crs, cb_rope_raw, tt::DataFormat::RawUInt32, Cb::kQRopeRaw, Cb::kQRopeRaw);
+    if (p.has_live_rows) {
+        add_cb(q_crs, cb_live_brisc, tt::DataFormat::RawUInt32, Cb::kQLiveBrisc, Cb::kQLiveBrisc);
+    }
+
+    // K-only CBs.
+    add_cb(k_crs, cb_x, tt::DataFormat::Float32, Cb::kKX, Cb::kFp32Tile);
+    add_cb(k_crs, cb_wraw_or_kmean, tt::DataFormat::Float32, Cb::kKMean, Cb::kFp32Tile);
+    add_cb(k_crs, cb_k_raw_tiles, tt::DataFormat::Float32, Cb::kKRawTiles, Cb::kFp32Tile);
+    add_cb(k_crs, cb_k_wraw, tt::DataFormat::Float16_b, Cb::kKWRaw, Cb::kBf16Tile);
+    add_cb(k_crs, cb_k_rope_raw, tt::DataFormat::RawUInt32, Cb::kKRopeRaw, Cb::kKRopeRaw);
+    add_cb(k_crs, cb_k_meta, tt::DataFormat::RawUInt32, Cb::kKMeta, Cb::kKMeta);
+    add_cb(k_crs, cb_k_tail_staging, tt::DataFormat::RawUInt32, Cb::kKTailStaging, Cb::kKTailStaging);
+    add_cb(k_crs, cb_tail_handoff, tt::DataFormat::RawUInt32, Cb::kKTailHandoff, Cb::kKTailHandoff);
+    add_cb(k_crs, cb_pooled_scratch, tt::DataFormat::RawUInt32, Cb::kKPooledScratch, Cb::kKPooledScratch);
+
+    const bool live_is_dram = p.has_live_rows && t.live_rows_table->memory_config().buffer_type() == BufferType::DRAM;
+    const Buffer& fallback_buf = *t.ix_qk.buffer();
+    const Buffer& live_buf = p.has_live_rows ? *t.live_rows_table->buffer() : fallback_buf;
+    const std::variant<std::uint32_t, Buffer*> live_arg =
+        p.has_live_rows ? std::variant<std::uint32_t, Buffer*>(t.live_rows_table->buffer())
+                        : std::variant<std::uint32_t, Buffer*>(std::uint32_t{0});
+
+    const std::uint32_t pos_read_bytes = align_up(128U, t.positions.buffer()->alignment());
+    const std::uint32_t pool_pos_read_bytes = align_up(128U, t.pool_positions.buffer()->alignment());
+    const std::uint32_t pooled_rows_read_bytes = align_up(128U, t.pooled_rows.buffer()->alignment());
+    const std::uint32_t tail_rows_read_bytes = align_up(128U, t.tail_rows.buffer()->alignment());
+    const std::uint32_t ps_row_bytes = p.pool_sources_2d ? 16U : 512U;
+    const std::uint32_t ps_read_bytes = align_up(ps_row_bytes, t.pool_sources.buffer()->alignment());
+
+    // Kernel +0: q_reader (NCRISC on q_crs).
+    KernelDescriptor q_reader;
+    q_reader.kernel_source = qsa_index_prep_kernels::q_reader;
+    q_reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    q_reader.core_ranges = q_crs;
+    q_reader.compile_time_args = {
+        cb_x,
+        cb_wraw_or_kmean,
+        cb_w,
+        cb_cos_hi,
+        cb_cos_lo,
+        cb_sin_hi,
+        cb_sin_lo,
+        cb_ctrl,
+        cb_pos_scratch,
+        cb_rope_raw,
+        p.q_norm_width == kQsaIndexPrepQWidth ? 1U : 0U,
+        p.has_live_rows ? 1U : 0U,
+        live_is_dram ? 1U : 0U,
+        pos_read_bytes,
+    };
+    TensorAccessorArgs(*t.ix_qk.buffer()).append_to(q_reader.compile_time_args);
+    TensorAccessorArgs(*t.ix_q_norm.buffer()).append_to(q_reader.compile_time_args);
+    TensorAccessorArgs(*t.cos_hi.buffer()).append_to(q_reader.compile_time_args);
+    TensorAccessorArgs(*t.sin_hi.buffer()).append_to(q_reader.compile_time_args);
+    TensorAccessorArgs(*t.cos_lo.buffer()).append_to(q_reader.compile_time_args);
+    TensorAccessorArgs(*t.sin_lo.buffer()).append_to(q_reader.compile_time_args);
+    TensorAccessorArgs(*t.positions.buffer()).append_to(q_reader.compile_time_args);
+    TensorAccessorArgs(live_buf).append_to(q_reader.compile_time_args);
+    q_reader.config = ReaderConfigDescriptor{};
+
+    // Kernel +1: q_writer (BRISC on q_crs).
+    KernelDescriptor q_writer;
+    q_writer.kernel_source = qsa_index_prep_kernels::q_writer;
+    q_writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    q_writer.core_ranges = q_crs;
+    q_writer.compile_time_args = {
+        cb_out,
+        cb_live_brisc,
+        p.has_live_rows ? 1U : 0U,
+        live_is_dram ? 1U : 0U,
+    };
+    TensorAccessorArgs(*t.ix_q16_out.buffer()).append_to(q_writer.compile_time_args);
+    TensorAccessorArgs(live_buf).append_to(q_writer.compile_time_args);
+    q_writer.config = WriterConfigDescriptor{};
+
+    auto make_compute_cfg = [&](bool is_k) {
+        ComputeConfigDescriptor cc{
+            .math_fidelity = MathFidelity::HiFi4,
+            .fp32_dest_acc_en = true,
+            .unpack_to_dest_mode = {},
+            .math_approx_mode = false,
+        };
+        cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+        cc.unpack_to_dest_mode[cb_x] = UnpackToDestMode::UnpackToDestFp32;
+        if (is_k) {
+            cc.unpack_to_dest_mode[cb_wraw_or_kmean] = UnpackToDestMode::UnpackToDestFp32;
+        }
+        cc.unpack_to_dest_mode[cb_w] = UnpackToDestMode::UnpackToDestFp32;
+        cc.unpack_to_dest_mode[cb_cos_hi] = UnpackToDestMode::UnpackToDestFp32;
+        cc.unpack_to_dest_mode[cb_cos_lo] = UnpackToDestMode::UnpackToDestFp32;
+        cc.unpack_to_dest_mode[cb_sin_hi] = UnpackToDestMode::UnpackToDestFp32;
+        cc.unpack_to_dest_mode[cb_sin_lo] = UnpackToDestMode::UnpackToDestFp32;
+        cc.unpack_to_dest_mode[cb_scale] = UnpackToDestMode::UnpackToDestFp32;
+        return cc;
+    };
+
+    // Kernel +2: q_compute (TRISC on q_crs).
+    KernelDescriptor q_compute;
+    q_compute.kernel_source = qsa_index_prep_kernels::compute;
+    q_compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    q_compute.core_ranges = q_crs;
+    q_compute.compile_time_args = {
+        cb_x,
+        cb_wraw_or_kmean,
+        cb_w,
+        cb_cos_hi,
+        cb_cos_lo,
+        cb_sin_hi,
+        cb_sin_lo,
+        cb_scale,
+        cb_ctrl,
+        cb_out,
+        0U,  // IS_K_CORE = 0
+        round_mean_bf16 ? 1U : 0U,
+        eps_bits,
+    };
+    q_compute.config = make_compute_cfg(false);
+
+    for (std::uint32_t h = 0; h < kQsaIndexPrepHeads; ++h) {
+        const CoreCoord core = p.q_cores[h];
+        q_reader.emplace_runtime_args(
+            core,
+            {t.ix_qk.buffer(),
+             t.ix_q_norm.buffer(),
+             t.cos_hi.buffer(),
+             t.sin_hi.buffer(),
+             t.cos_lo.buffer(),
+             t.sin_lo.buffer(),
+             t.positions.buffer(),
+             live_arg,
+             p.seq_len,
+             h});
+        q_writer.emplace_runtime_args(core, {t.ix_q16_out.buffer(), live_arg, h});
+    }
+
+    // Kernel +3: k_reader (NCRISC on k_crs).
+    KernelDescriptor k_reader;
+    k_reader.kernel_source = qsa_index_prep_kernels::k_reader;
+    k_reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    k_reader.core_ranges = k_crs;
+    k_reader.compile_time_args = {
+        cb_x,
+        cb_k_raw_tiles,
+        cb_k_wraw,
+        cb_w,
+        cb_cos_hi,
+        cb_cos_lo,
+        cb_sin_hi,
+        cb_sin_lo,
+        cb_ctrl,
+        cb_k_rope_raw,
+        cb_k_meta,
+        cb_k_tail_staging,
+        cb_tail_handoff,
+        p.pool_sources_2d ? 1U : 0U,
+        p.has_live_rows ? 1U : 0U,
+        live_is_dram ? 1U : 0U,
+        pool_pos_read_bytes,
+        pooled_rows_read_bytes,
+        tail_rows_read_bytes,
+        ps_read_bytes,
+    };
+    TensorAccessorArgs(*t.ix_qk.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.ix_k_norm.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.cos_hi.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.sin_hi.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.cos_lo.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.sin_lo.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.pool_positions.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.pool_sources.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.pooled_rows.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.tail_rows.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(*t.tail_state.buffer()).append_to(k_reader.compile_time_args);
+    TensorAccessorArgs(live_buf).append_to(k_reader.compile_time_args);
+    k_reader.config = ReaderConfigDescriptor{};
+    k_reader.emplace_runtime_args(
+        p.k_core,
+        {t.ix_qk.buffer(),
+         t.ix_k_norm.buffer(),
+         t.cos_hi.buffer(),
+         t.sin_hi.buffer(),
+         t.cos_lo.buffer(),
+         t.sin_lo.buffer(),
+         t.pool_positions.buffer(),
+         t.pool_sources.buffer(),
+         t.pooled_rows.buffer(),
+         t.tail_rows.buffer(),
+         t.tail_state.buffer(),
+         live_arg,
+         p.seq_len,
+         p.tail_num_rows,
+         p.pooled_num_rows});
+
+    // Kernel +4: k_writer (BRISC on k_crs).
+    KernelDescriptor k_writer;
+    k_writer.kernel_source = qsa_index_prep_kernels::k_writer;
+    k_writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    k_writer.core_ranges = k_crs;
+    k_writer.compile_time_args = {
+        cb_tail_handoff,
+        cb_out,
+        cb_pooled_scratch,
+    };
+    TensorAccessorArgs(*t.tail_state.buffer()).append_to(k_writer.compile_time_args);
+    TensorAccessorArgs(*t.pooled_state.buffer()).append_to(k_writer.compile_time_args);
+    k_writer.config = WriterConfigDescriptor{};
+    k_writer.emplace_runtime_args(p.k_core, {t.tail_state.buffer(), t.pooled_state.buffer()});
+
+    // Kernel +5: k_compute (TRISC on k_crs).
+    KernelDescriptor k_compute;
+    k_compute.kernel_source = qsa_index_prep_kernels::compute;
+    k_compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    k_compute.core_ranges = k_crs;
+    k_compute.compile_time_args = {
+        cb_x,
+        cb_wraw_or_kmean,
+        cb_w,
+        cb_cos_hi,
+        cb_cos_lo,
+        cb_sin_hi,
+        cb_sin_lo,
+        cb_scale,
+        cb_ctrl,
+        cb_out,
+        1U,  // IS_K_CORE = 1
+        round_mean_bf16 ? 1U : 0U,
+        eps_bits,
+    };
+    k_compute.config = make_compute_cfg(true);
+
+    desc.kernels.push_back(std::move(q_reader));
+    desc.kernels.push_back(std::move(q_writer));
+    desc.kernels.push_back(std::move(q_compute));
+    desc.kernels.push_back(std::move(k_reader));
+    desc.kernels.push_back(std::move(k_writer));
+    desc.kernels.push_back(std::move(k_compute));
+}
+
+void override_qsa_index_prep_runtime_args(
+    tt::tt_metal::Program& program,
+    tt::tt_metal::KernelHandle base_kernel,
+    const QsaIndexPrepPlan& p,
+    const QsaIndexPrepProgramTensors& t) {
+    using namespace tt::tt_metal;
+    const std::uint32_t ix_qk_addr = t.ix_qk.buffer()->address();
+    const std::uint32_t q_norm_addr = t.ix_q_norm.buffer()->address();
+    const std::uint32_t k_norm_addr = t.ix_k_norm.buffer()->address();
+    const std::uint32_t cos_hi_addr = t.cos_hi.buffer()->address();
+    const std::uint32_t sin_hi_addr = t.sin_hi.buffer()->address();
+    const std::uint32_t cos_lo_addr = t.cos_lo.buffer()->address();
+    const std::uint32_t sin_lo_addr = t.sin_lo.buffer()->address();
+    const std::uint32_t pos_addr = t.positions.buffer()->address();
+    const std::uint32_t pool_pos_addr = t.pool_positions.buffer()->address();
+    const std::uint32_t pool_src_addr = t.pool_sources.buffer()->address();
+    const std::uint32_t pooled_rows_addr = t.pooled_rows.buffer()->address();
+    const std::uint32_t tail_rows_addr = t.tail_rows.buffer()->address();
+    const std::uint32_t q_out_addr = t.ix_q16_out.buffer()->address();
+    const std::uint32_t tail_state_addr = t.tail_state.buffer()->address();
+    const std::uint32_t pooled_state_addr = t.pooled_state.buffer()->address();
+    const std::uint32_t live_addr = t.live_rows_table != nullptr ? t.live_rows_table->buffer()->address() : 0U;
+
+    for (std::uint32_t h = 0; h < kQsaIndexPrepHeads; ++h) {
+        const CoreCoord core = p.q_cores[h];
+        auto& qr = GetRuntimeArgs(program, base_kernel + kQsaIndexPrepQReaderOffset, core);
+        qr[0] = ix_qk_addr;
+        qr[1] = q_norm_addr;
+        qr[2] = cos_hi_addr;
+        qr[3] = sin_hi_addr;
+        qr[4] = cos_lo_addr;
+        qr[5] = sin_lo_addr;
+        qr[6] = pos_addr;
+        qr[7] = live_addr;
+        qr[8] = p.seq_len;
+        qr[9] = h;
+
+        auto& qw = GetRuntimeArgs(program, base_kernel + kQsaIndexPrepQWriterOffset, core);
+        qw[0] = q_out_addr;
+        qw[1] = live_addr;
+        qw[2] = h;
+    }
+
+    auto& kr = GetRuntimeArgs(program, base_kernel + kQsaIndexPrepKReaderOffset, p.k_core);
+    kr[0] = ix_qk_addr;
+    kr[1] = k_norm_addr;
+    kr[2] = cos_hi_addr;
+    kr[3] = sin_hi_addr;
+    kr[4] = cos_lo_addr;
+    kr[5] = sin_lo_addr;
+    kr[6] = pool_pos_addr;
+    kr[7] = pool_src_addr;
+    kr[8] = pooled_rows_addr;
+    kr[9] = tail_rows_addr;
+    kr[10] = tail_state_addr;
+    kr[11] = live_addr;
+    kr[12] = p.seq_len;
+    kr[13] = p.tail_num_rows;
+    kr[14] = p.pooled_num_rows;
+
+    auto& kw = GetRuntimeArgs(program, base_kernel + kQsaIndexPrepKWriterOffset, p.k_core);
+    kw[0] = tail_state_addr;
+    kw[1] = pooled_state_addr;
+}
+
+}  // namespace detail
+
+namespace {
 
 struct QsaIndexPrepDeviceOperation {
     struct operation_attributes_t {
@@ -120,324 +506,36 @@ struct QsaIndexPrepDeviceOperation {
             });
     }
 
+    static detail::QsaIndexPrepProgramTensors program_tensors(const tensor_args_t& args) {
+        return detail::QsaIndexPrepProgramTensors{
+            .ix_qk = args.ix_qk,
+            .ix_q_norm = args.ix_q_norm,
+            .ix_k_norm = args.ix_k_norm,
+            .cos_hi = args.cos_hi,
+            .sin_hi = args.sin_hi,
+            .cos_lo = args.cos_lo,
+            .sin_lo = args.sin_lo,
+            .positions = args.positions,
+            .pool_positions = args.pool_positions,
+            .pool_sources = args.pool_sources,
+            .pooled_rows = args.pooled_rows,
+            .tail_rows = args.tail_rows,
+            .ix_q16_out = args.ix_q16_out,
+            .tail_state = args.tail_state,
+            .pooled_state = args.pooled_state,
+            .live_rows_table = args.live_rows_table ? &*args.live_rows_table : nullptr,
+        };
+    }
+
     struct MultiCore {
-        static constexpr KernelHandle kQReaderKernel = 0;
-        static constexpr KernelHandle kQWriterKernel = 1;
-        static constexpr KernelHandle kQComputeKernel = 2;
-        static constexpr KernelHandle kKReaderKernel = 3;
-        static constexpr KernelHandle kKWriterKernel = 4;
-        static constexpr KernelHandle kKComputeKernel = 5;
+        static constexpr KernelHandle kBaseKernel = 0;
 
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*out*/) {
             const detail::QsaIndexPrepPlan p = build_plan(attrs, args);
-            const CoreRangeSet q_crs = make_crs(p.q_cores);
-            const CoreRangeSet k_crs(CoreRange(p.k_core, p.k_core));
-            std::array<CoreCoord, detail::kQsaIndexPrepCores> all_cores{
-                p.q_cores[0], p.q_cores[1], p.q_cores[2], p.q_cores[3], p.k_core};
-            const CoreRangeSet all_crs = make_crs(all_cores);
-
-            // Shared CB indices across Q and K cores.
-            constexpr std::uint32_t cb_x = tt::CBIndex::c_0;
-            constexpr std::uint32_t cb_wraw_or_kmean = tt::CBIndex::c_1;
-            constexpr std::uint32_t cb_w = tt::CBIndex::c_2;
-            constexpr std::uint32_t cb_cos_hi = tt::CBIndex::c_3;
-            constexpr std::uint32_t cb_cos_lo = tt::CBIndex::c_4;
-            constexpr std::uint32_t cb_sin_hi = tt::CBIndex::c_5;
-            constexpr std::uint32_t cb_sin_lo = tt::CBIndex::c_6;
-            constexpr std::uint32_t cb_scale = tt::CBIndex::c_7;
-            constexpr std::uint32_t cb_ctrl = tt::CBIndex::c_8;
-            constexpr std::uint32_t cb_out = tt::CBIndex::c_16;
-
-            // Q-only CB indices.
-            constexpr std::uint32_t cb_pos_scratch = tt::CBIndex::c_9;
-            constexpr std::uint32_t cb_rope_raw = tt::CBIndex::c_10;
-            constexpr std::uint32_t cb_live_brisc = tt::CBIndex::c_11;
-
-            // K-only CB indices.
-            constexpr std::uint32_t cb_k_raw_tiles = tt::CBIndex::c_9;
-            constexpr std::uint32_t cb_k_wraw = tt::CBIndex::c_10;
-            constexpr std::uint32_t cb_k_rope_raw = tt::CBIndex::c_11;
-            constexpr std::uint32_t cb_k_meta = tt::CBIndex::c_12;
-            constexpr std::uint32_t cb_k_tail_staging = tt::CBIndex::c_13;
-            constexpr std::uint32_t cb_tail_handoff = tt::CBIndex::c_14;
-            constexpr std::uint32_t cb_pooled_scratch = tt::CBIndex::c_15;
-
-            using Cb = detail::QsaIndexPrepCbBytes;
-
             ProgramDescriptor desc;
-            auto add_cb = [&](const CoreRangeSet& crs,
-                              std::uint32_t idx,
-                              tt::DataFormat fmt,
-                              std::uint32_t total_bytes,
-                              std::uint32_t page) {
-                desc.cbs.push_back(CBDescriptor{
-                    .total_size = total_bytes,
-                    .core_ranges = crs,
-                    .format_descriptors = {{CBFormatDescriptor{
-                        .buffer_index = static_cast<std::uint8_t>(idx),
-                        .data_format = fmt,
-                        .page_size = page,
-                        .tile = std::nullopt,
-                        .face_geometry = std::nullopt}}},
-                    .remote_format_descriptors = {},
-                });
-            };
-
-            // Common CBs on all 5 cores.
-            add_cb(all_crs, cb_w, tt::DataFormat::Float32, Cb::kW, Cb::kFp32Tile);
-            add_cb(all_crs, cb_cos_hi, tt::DataFormat::Float32, Cb::kCosHi, Cb::kFp32Tile);
-            add_cb(all_crs, cb_cos_lo, tt::DataFormat::Float32, Cb::kCosLo, Cb::kFp32Tile);
-            add_cb(all_crs, cb_sin_hi, tt::DataFormat::Float32, Cb::kSinHi, Cb::kFp32Tile);
-            add_cb(all_crs, cb_sin_lo, tt::DataFormat::Float32, Cb::kSinLo, Cb::kFp32Tile);
-            add_cb(all_crs, cb_scale, tt::DataFormat::Float32, Cb::kScale, Cb::kFp32Tile);
-            add_cb(all_crs, cb_ctrl, tt::DataFormat::RawUInt32, Cb::kCtrl, Cb::kCtrl);
-            add_cb(all_crs, cb_out, tt::DataFormat::Float16_b, Cb::kOut, Cb::kBf16Tile);
-
-            // Q-only CBs.
-            add_cb(q_crs, cb_x, tt::DataFormat::Float32, Cb::kQX, Cb::kFp32Tile);
-            add_cb(q_crs, cb_wraw_or_kmean, tt::DataFormat::Float16_b, Cb::kQWRaw, Cb::kBf16Tile);
-            add_cb(q_crs, cb_pos_scratch, tt::DataFormat::RawUInt32, Cb::kQPosScratch, Cb::kQPosScratch);
-            add_cb(q_crs, cb_rope_raw, tt::DataFormat::RawUInt32, Cb::kQRopeRaw, Cb::kQRopeRaw);
-            if (p.has_live_rows) {
-                add_cb(q_crs, cb_live_brisc, tt::DataFormat::RawUInt32, Cb::kQLiveBrisc, Cb::kQLiveBrisc);
-            }
-
-            // K-only CBs.
-            add_cb(k_crs, cb_x, tt::DataFormat::Float32, Cb::kKX, Cb::kFp32Tile);
-            add_cb(k_crs, cb_wraw_or_kmean, tt::DataFormat::Float32, Cb::kKMean, Cb::kFp32Tile);
-            add_cb(k_crs, cb_k_raw_tiles, tt::DataFormat::Float32, Cb::kKRawTiles, Cb::kFp32Tile);
-            add_cb(k_crs, cb_k_wraw, tt::DataFormat::Float16_b, Cb::kKWRaw, Cb::kBf16Tile);
-            add_cb(k_crs, cb_k_rope_raw, tt::DataFormat::RawUInt32, Cb::kKRopeRaw, Cb::kKRopeRaw);
-            add_cb(k_crs, cb_k_meta, tt::DataFormat::RawUInt32, Cb::kKMeta, Cb::kKMeta);
-            add_cb(k_crs, cb_k_tail_staging, tt::DataFormat::RawUInt32, Cb::kKTailStaging, Cb::kKTailStaging);
-            add_cb(k_crs, cb_tail_handoff, tt::DataFormat::RawUInt32, Cb::kKTailHandoff, Cb::kKTailHandoff);
-            add_cb(k_crs, cb_pooled_scratch, tt::DataFormat::RawUInt32, Cb::kKPooledScratch, Cb::kKPooledScratch);
-
-            const bool live_is_dram =
-                p.has_live_rows && args.live_rows_table->memory_config().buffer_type() == BufferType::DRAM;
-            const Buffer& fallback_buf = *args.ix_qk.buffer();
-            const Buffer& live_buf = p.has_live_rows ? *args.live_rows_table->buffer() : fallback_buf;
-            const std::variant<std::uint32_t, Buffer*> live_arg =
-                p.has_live_rows ? std::variant<std::uint32_t, Buffer*>(args.live_rows_table->buffer())
-                                : std::variant<std::uint32_t, Buffer*>(std::uint32_t{0});
-
-            const std::uint32_t pos_read_bytes = align_up(128U, args.positions.buffer()->alignment());
-            const std::uint32_t pool_pos_read_bytes = align_up(128U, args.pool_positions.buffer()->alignment());
-            const std::uint32_t pooled_rows_read_bytes = align_up(128U, args.pooled_rows.buffer()->alignment());
-            const std::uint32_t tail_rows_read_bytes = align_up(128U, args.tail_rows.buffer()->alignment());
-            const std::uint32_t ps_row_bytes = p.pool_sources_2d ? 16U : 512U;
-            const std::uint32_t ps_read_bytes = align_up(ps_row_bytes, args.pool_sources.buffer()->alignment());
-
-            // Kernel 0: q_reader (NCRISC on q_crs).
-            KernelDescriptor q_reader;
-            q_reader.kernel_source = qsa_index_prep_kernels::q_reader;
-            q_reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            q_reader.core_ranges = q_crs;
-            q_reader.compile_time_args = {
-                cb_x,
-                cb_wraw_or_kmean,
-                cb_w,
-                cb_cos_hi,
-                cb_cos_lo,
-                cb_sin_hi,
-                cb_sin_lo,
-                cb_ctrl,
-                cb_pos_scratch,
-                cb_rope_raw,
-                p.q_norm_width == detail::kQsaIndexPrepQWidth ? 1U : 0U,
-                p.has_live_rows ? 1U : 0U,
-                live_is_dram ? 1U : 0U,
-                pos_read_bytes,
-            };
-            TensorAccessorArgs(*args.ix_qk.buffer()).append_to(q_reader.compile_time_args);
-            TensorAccessorArgs(*args.ix_q_norm.buffer()).append_to(q_reader.compile_time_args);
-            TensorAccessorArgs(*args.cos_hi.buffer()).append_to(q_reader.compile_time_args);
-            TensorAccessorArgs(*args.sin_hi.buffer()).append_to(q_reader.compile_time_args);
-            TensorAccessorArgs(*args.cos_lo.buffer()).append_to(q_reader.compile_time_args);
-            TensorAccessorArgs(*args.sin_lo.buffer()).append_to(q_reader.compile_time_args);
-            TensorAccessorArgs(*args.positions.buffer()).append_to(q_reader.compile_time_args);
-            TensorAccessorArgs(live_buf).append_to(q_reader.compile_time_args);
-            q_reader.config = ReaderConfigDescriptor{};
-
-            // Kernel 1: q_writer (BRISC on q_crs).
-            KernelDescriptor q_writer;
-            q_writer.kernel_source = qsa_index_prep_kernels::q_writer;
-            q_writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            q_writer.core_ranges = q_crs;
-            q_writer.compile_time_args = {
-                cb_out,
-                cb_live_brisc,
-                p.has_live_rows ? 1U : 0U,
-                live_is_dram ? 1U : 0U,
-            };
-            TensorAccessorArgs(*args.ix_q16_out.buffer()).append_to(q_writer.compile_time_args);
-            TensorAccessorArgs(live_buf).append_to(q_writer.compile_time_args);
-            q_writer.config = WriterConfigDescriptor{};
-
-            auto make_compute_cfg = [&](bool is_k) {
-                ComputeConfigDescriptor cc{
-                    .math_fidelity = MathFidelity::HiFi4,
-                    .fp32_dest_acc_en = true,
-                    .unpack_to_dest_mode = {},
-                    .math_approx_mode = false,
-                };
-                cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-                cc.unpack_to_dest_mode[cb_x] = UnpackToDestMode::UnpackToDestFp32;
-                if (is_k) {
-                    cc.unpack_to_dest_mode[cb_wraw_or_kmean] = UnpackToDestMode::UnpackToDestFp32;
-                }
-                cc.unpack_to_dest_mode[cb_w] = UnpackToDestMode::UnpackToDestFp32;
-                cc.unpack_to_dest_mode[cb_cos_hi] = UnpackToDestMode::UnpackToDestFp32;
-                cc.unpack_to_dest_mode[cb_cos_lo] = UnpackToDestMode::UnpackToDestFp32;
-                cc.unpack_to_dest_mode[cb_sin_hi] = UnpackToDestMode::UnpackToDestFp32;
-                cc.unpack_to_dest_mode[cb_sin_lo] = UnpackToDestMode::UnpackToDestFp32;
-                cc.unpack_to_dest_mode[cb_scale] = UnpackToDestMode::UnpackToDestFp32;
-                return cc;
-            };
-
-            // Kernel 2: q_compute (TRISC on q_crs).
-            KernelDescriptor q_compute;
-            q_compute.kernel_source = qsa_index_prep_kernels::compute;
-            q_compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            q_compute.core_ranges = q_crs;
-            q_compute.compile_time_args = {
-                cb_x,
-                cb_wraw_or_kmean,
-                cb_w,
-                cb_cos_hi,
-                cb_cos_lo,
-                cb_sin_hi,
-                cb_sin_lo,
-                cb_scale,
-                cb_ctrl,
-                cb_out,
-                0U,  // IS_K_CORE = 0
-                attrs.round_mean_bf16 ? 1U : 0U,
-                attrs.eps_bits,
-            };
-            q_compute.config = make_compute_cfg(false);
-
-            for (std::uint32_t h = 0; h < detail::kQsaIndexPrepHeads; ++h) {
-                const CoreCoord core = p.q_cores[h];
-                q_reader.emplace_runtime_args(
-                    core,
-                    {args.ix_qk.buffer(),
-                     args.ix_q_norm.buffer(),
-                     args.cos_hi.buffer(),
-                     args.sin_hi.buffer(),
-                     args.cos_lo.buffer(),
-                     args.sin_lo.buffer(),
-                     args.positions.buffer(),
-                     live_arg,
-                     p.seq_len,
-                     h});
-                q_writer.emplace_runtime_args(core, {args.ix_q16_out.buffer(), live_arg, h});
-            }
-
-            // Kernel 3: k_reader (NCRISC on k_crs).
-            KernelDescriptor k_reader;
-            k_reader.kernel_source = qsa_index_prep_kernels::k_reader;
-            k_reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            k_reader.core_ranges = k_crs;
-            k_reader.compile_time_args = {
-                cb_x,
-                cb_k_raw_tiles,
-                cb_k_wraw,
-                cb_w,
-                cb_cos_hi,
-                cb_cos_lo,
-                cb_sin_hi,
-                cb_sin_lo,
-                cb_ctrl,
-                cb_k_rope_raw,
-                cb_k_meta,
-                cb_k_tail_staging,
-                cb_tail_handoff,
-                p.pool_sources_2d ? 1U : 0U,
-                p.has_live_rows ? 1U : 0U,
-                live_is_dram ? 1U : 0U,
-                pool_pos_read_bytes,
-                pooled_rows_read_bytes,
-                tail_rows_read_bytes,
-                ps_read_bytes,
-            };
-            TensorAccessorArgs(*args.ix_qk.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.ix_k_norm.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.cos_hi.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.sin_hi.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.cos_lo.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.sin_lo.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.pool_positions.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.pool_sources.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.pooled_rows.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.tail_rows.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(*args.tail_state.buffer()).append_to(k_reader.compile_time_args);
-            TensorAccessorArgs(live_buf).append_to(k_reader.compile_time_args);
-            k_reader.config = ReaderConfigDescriptor{};
-            k_reader.emplace_runtime_args(
-                p.k_core,
-                {args.ix_qk.buffer(),
-                 args.ix_k_norm.buffer(),
-                 args.cos_hi.buffer(),
-                 args.sin_hi.buffer(),
-                 args.cos_lo.buffer(),
-                 args.sin_lo.buffer(),
-                 args.pool_positions.buffer(),
-                 args.pool_sources.buffer(),
-                 args.pooled_rows.buffer(),
-                 args.tail_rows.buffer(),
-                 args.tail_state.buffer(),
-                 live_arg,
-                 p.seq_len,
-                 p.tail_num_rows,
-                 p.pooled_num_rows});
-
-            // Kernel 4: k_writer (BRISC on k_crs).
-            KernelDescriptor k_writer;
-            k_writer.kernel_source = qsa_index_prep_kernels::k_writer;
-            k_writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            k_writer.core_ranges = k_crs;
-            k_writer.compile_time_args = {
-                cb_tail_handoff,
-                cb_out,
-                cb_pooled_scratch,
-            };
-            TensorAccessorArgs(*args.tail_state.buffer()).append_to(k_writer.compile_time_args);
-            TensorAccessorArgs(*args.pooled_state.buffer()).append_to(k_writer.compile_time_args);
-            k_writer.config = WriterConfigDescriptor{};
-            k_writer.emplace_runtime_args(p.k_core, {args.tail_state.buffer(), args.pooled_state.buffer()});
-
-            // Kernel 5: k_compute (TRISC on k_crs).
-            KernelDescriptor k_compute;
-            k_compute.kernel_source = qsa_index_prep_kernels::compute;
-            k_compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            k_compute.core_ranges = k_crs;
-            k_compute.compile_time_args = {
-                cb_x,
-                cb_wraw_or_kmean,
-                cb_w,
-                cb_cos_hi,
-                cb_cos_lo,
-                cb_sin_hi,
-                cb_sin_lo,
-                cb_scale,
-                cb_ctrl,
-                cb_out,
-                1U,  // IS_K_CORE = 1
-                attrs.round_mean_bf16 ? 1U : 0U,
-                attrs.eps_bits,
-            };
-            k_compute.config = make_compute_cfg(true);
-
-            desc.kernels = {
-                std::move(q_reader),
-                std::move(q_writer),
-                std::move(q_compute),
-                std::move(k_reader),
-                std::move(k_writer),
-                std::move(k_compute),
-            };
+            detail::append_qsa_index_prep_program(
+                desc, p, program_tensors(args), attrs.eps_bits, attrs.round_mean_bf16);
             return desc;
         }
 
@@ -448,66 +546,7 @@ struct QsaIndexPrepDeviceOperation {
             tensor_return_value_t& /*out*/,
             const std::optional<ttnn::MeshCoordinate>&) {
             const detail::QsaIndexPrepPlan p = build_plan(attrs, args);
-            const std::uint32_t ix_qk_addr = args.ix_qk.buffer()->address();
-            const std::uint32_t q_norm_addr = args.ix_q_norm.buffer()->address();
-            const std::uint32_t k_norm_addr = args.ix_k_norm.buffer()->address();
-            const std::uint32_t cos_hi_addr = args.cos_hi.buffer()->address();
-            const std::uint32_t sin_hi_addr = args.sin_hi.buffer()->address();
-            const std::uint32_t cos_lo_addr = args.cos_lo.buffer()->address();
-            const std::uint32_t sin_lo_addr = args.sin_lo.buffer()->address();
-            const std::uint32_t pos_addr = args.positions.buffer()->address();
-            const std::uint32_t pool_pos_addr = args.pool_positions.buffer()->address();
-            const std::uint32_t pool_src_addr = args.pool_sources.buffer()->address();
-            const std::uint32_t pooled_rows_addr = args.pooled_rows.buffer()->address();
-            const std::uint32_t tail_rows_addr = args.tail_rows.buffer()->address();
-            const std::uint32_t q_out_addr = args.ix_q16_out.buffer()->address();
-            const std::uint32_t tail_state_addr = args.tail_state.buffer()->address();
-            const std::uint32_t pooled_state_addr = args.pooled_state.buffer()->address();
-            const std::uint32_t live_addr =
-                args.live_rows_table.has_value() ? args.live_rows_table->buffer()->address() : 0U;
-
-            for (std::uint32_t h = 0; h < detail::kQsaIndexPrepHeads; ++h) {
-                const CoreCoord core = p.q_cores[h];
-                auto& qr = GetRuntimeArgs(program, kQReaderKernel, core);
-                qr[0] = ix_qk_addr;
-                qr[1] = q_norm_addr;
-                qr[2] = cos_hi_addr;
-                qr[3] = sin_hi_addr;
-                qr[4] = cos_lo_addr;
-                qr[5] = sin_lo_addr;
-                qr[6] = pos_addr;
-                qr[7] = live_addr;
-                qr[8] = p.seq_len;
-                qr[9] = h;
-
-                auto& qw = GetRuntimeArgs(program, kQWriterKernel, core);
-                qw[0] = q_out_addr;
-                qw[1] = live_addr;
-                qw[2] = h;
-            }
-
-            {
-                auto& kr = GetRuntimeArgs(program, kKReaderKernel, p.k_core);
-                kr[0] = ix_qk_addr;
-                kr[1] = k_norm_addr;
-                kr[2] = cos_hi_addr;
-                kr[3] = sin_hi_addr;
-                kr[4] = cos_lo_addr;
-                kr[5] = sin_lo_addr;
-                kr[6] = pool_pos_addr;
-                kr[7] = pool_src_addr;
-                kr[8] = pooled_rows_addr;
-                kr[9] = tail_rows_addr;
-                kr[10] = tail_state_addr;
-                kr[11] = live_addr;
-                kr[12] = p.seq_len;
-                kr[13] = p.tail_num_rows;
-                kr[14] = p.pooled_num_rows;
-
-                auto& kw = GetRuntimeArgs(program, kKWriterKernel, p.k_core);
-                kw[0] = tail_state_addr;
-                kw[1] = pooled_state_addr;
-            }
+            detail::override_qsa_index_prep_runtime_args(program, kBaseKernel, p, program_tensors(args));
         }
     };
 

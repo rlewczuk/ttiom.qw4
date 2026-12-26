@@ -275,57 +275,6 @@ inline void piece(uint32_t chunks, bool masked, bool last) {
     }
 }
 
-// Folds record b (tile b0 of cb_b) into record a (tile a0 of cb_a), into the back of `out`, in one Dest pass:
-//   0, 1: M_a, M_b, then c_a, c_b = exp(M_x − M) (M = m·scale, so no scaling here); 2: M = max(M_a, M_b);
-//   3, 4: L_a, L_b; 5, 6: O0_a, O0_b; 7: O1_a; then 4 again: O1_b. M only needs column 0 (faces 0 and 2).
-inline void fold(uint32_t cb_a, uint32_t a0, uint32_t cb_b, uint32_t b0, uint32_t out) {
-    DeviceZoneScopedN("fold");
-    cb_reserve_back(out, kRec);
-    tile_regs_acquire();
-    copy_from(cb_a);
-    copy_tile(cb_a, a0, 0);
-    copy_tile(cb_b, b0, 1);
-    binary_max_tile_init();
-    binary_max_tile(0, 1, 2, VectorMode::C);
-    sub_binary_tile_init();
-    sub_cols(0, 2, 0);
-    sub_cols(1, 2, 1);
-    exp_tile_init<false>();
-    exp_tile<false>(0, VectorMode::C);
-    exp_tile<false>(1, VectorMode::C);
-    copy_from(cb_a);
-    for (uint32_t x = 0; x < 3; ++x) {  // L, O0, O1_a
-        copy_tile(cb_a, a0 + 1 + x, 3 + (2 * x));
-        if (x < 2) {
-            copy_tile(cb_b, b0 + 1 + x, 4 + (2 * x));
-        }
-    }
-    sfpu_mul_bcast_col_init();
-    for (uint32_t x = 0; x < 3; ++x) {
-        sfpu_mul_bcast_col(3 + (2 * x), 0);
-        if (x < 2) {
-            sfpu_mul_bcast_col(4 + (2 * x), 1);
-        }
-    }
-    add_binary_tile_init();
-    add_binary_tile(3, 4, 3);
-    add_binary_tile(5, 6, 5);
-    copy_from(cb_b);
-    copy_tile(cb_b, b0 + 3, 4);
-    sfpu_mul_bcast_col_init();
-    sfpu_mul_bcast_col(4, 1);
-    add_binary_tile_init();
-    add_binary_tile(7, 4, 7);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_to(2, out);
-    pack_to(3, out);
-    pack_to(5, out);
-    pack_to(7, out);
-    tile_regs_release();
-    cb_push_back(out, kRec);
-}
-
 // out = o / l of the record at tile x0 of cb_x, into cb_out.
 inline void finish(uint32_t cb_x, uint32_t x0) {
     cb_reserve_back(cb_out, 2);
@@ -361,21 +310,82 @@ inline void node(uint32_t inputs, bool finish_it, bool local) {
         cb_pop_front(first, kRec);
         return;
     }
-    cb_wait_front(others, kRec);
-    fold(first, 0, others, 0, inputs == 2 && !finish_it ? cb_node : cb_acc);
-    cb_pop_front(first, kRec);
-    cb_pop_front(others, kRec);
-    for (uint32_t c = 2; c < inputs; ++c) {
-        cb_wait_front(cb_acc, kRec);
-        cb_wait_front(others, kRec);
-        fold(cb_acc, 0, others, 0, c + 1 == inputs && !finish_it ? cb_node : cb_acc);
-        cb_pop_front(cb_acc, kRec);
-        cb_pop_front(others, kRec);
-    }
     if (finish_it) {
-        cb_wait_front(cb_acc, kRec);
-        finish(cb_acc, 0);
-        cb_pop_front(cb_acc, kRec);
+        cb_reserve_back(cb_out, 2);
+    } else {
+        cb_reserve_back(cb_node, kRec);
+    }
+    tile_regs_acquire();
+    copy_from(first);
+    copy_tile(first, 0, 2);
+    copy_tile(first, 1, 3);
+    copy_tile(first, 2, 5);
+    copy_tile(first, 3, 7);
+    cb_pop_front(first, kRec);
+
+    uint32_t m_reg = 2;
+    for (uint32_t c = 1; c < inputs; ++c) {
+        DeviceZoneScopedN("fold");
+        cb_wait_front(others, kRec);
+        const uint32_t m_new = 2 - m_reg;
+        copy_from(others);
+        copy_tile(others, 0, 1);
+        binary_max_tile_init();
+        binary_max_tile(m_reg, 1, m_new, VectorMode::C);
+        sub_binary_tile_init();
+        sub_cols(m_reg, m_new, m_reg);
+        sub_cols(1, m_new, 1);
+        exp_tile_init<false>();
+        exp_tile<false>(m_reg, VectorMode::C);
+        exp_tile<false>(1, VectorMode::C);
+        copy_from(others);
+        copy_tile(others, 1, 4);
+        copy_tile(others, 2, 6);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(3, m_reg);
+        sfpu_mul_bcast_col(5, m_reg);
+        sfpu_mul_bcast_col(7, m_reg);
+        sfpu_mul_bcast_col(4, 1);
+        sfpu_mul_bcast_col(6, 1);
+        add_binary_tile_init();
+        add_binary_tile(3, 4, 3);
+        add_binary_tile(5, 6, 5);
+        copy_from(others);
+        copy_tile(others, 3, 4);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(4, 1);
+        add_binary_tile_init();
+        add_binary_tile(7, 4, 7);
+        cb_pop_front(others, kRec);
+        m_reg = m_new;
+    }
+
+    if (finish_it) {
+        recip_tile_init();
+        recip_tile(3, VectorMode::C);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(5, 3);
+        sfpu_mul_bcast_col(7, 3);
+        if constexpr (!q_fp32) {
+            typecast_tile_init<f32, bf16>();
+            typecast_tile<f32, bf16>(5);
+            typecast_tile<f32, bf16>(7);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(5, cb_out);
+        pack_to(7, cb_out);
+        tile_regs_release();
+        cb_push_back(cb_out, 2);
+    } else {
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(m_reg, cb_node);
+        pack_to(3, cb_node);
+        pack_to(5, cb_node);
+        pack_to(7, cb_node);
+        tile_regs_release();
+        cb_push_back(cb_node, kRec);
     }
 }
 

@@ -16,5 +16,6 @@ target_sources(libttiom
         qsa_index_prep.cpp
         plan.cpp
         plan.hpp
+        program_helpers.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/ops/qsa_index_prep.hpp
 )

@@ -12,6 +12,22 @@ struct QsaPrepConfig {
     float eps = 1e-6f;
 };
 
+// Optional indexer arguments merged onto 5 additional disjoint cores (25 cores total: 16 Q + 2 K + 2 V + 4 IxQ + 1 IxK)
+// inside QsaPrepDeviceOperation, sharing cos_hi/sin_hi/cos_lo/sin_lo/positions/live_rows_table and cfg.eps.
+struct QsaPrepIndexArgs {
+    ttnn::Tensor ix_qk;
+    ttnn::Tensor ix_q_norm;
+    ttnn::Tensor ix_k_norm;
+    ttnn::Tensor pool_positions;
+    ttnn::Tensor pool_sources;
+    ttnn::Tensor pooled_rows;
+    ttnn::Tensor tail_rows;
+    ttnn::Tensor ix_q16_out;
+    ttnn::Tensor tail_state;
+    ttnn::Tensor pooled_state;
+    bool round_mean_bf16 = false;
+};
+
 // Fused 20-core QSA decode prep op (R = 32, M_live = 1..4 live-face fast path + 32-row general path).
 //
 // Fuses per-head zero-centred RMSNorm (q: 16 heads, k: 2 heads, head_dim = 256), partial RoPE on cols 192..255 in
@@ -45,6 +61,7 @@ void qsa_prep(
     const ttnn::Tensor& k_state,
     const ttnn::Tensor& v_state,
     const QsaPrepConfig& cfg = {},
-    std::optional<ttnn::Tensor> live_rows_table = std::nullopt);
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt,
+    const std::optional<QsaPrepIndexArgs>& index = std::nullopt);
 
 }  // namespace ttiom::ops

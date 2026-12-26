@@ -44,6 +44,7 @@
 #include "model/dense/qsa_tables.hpp"
 #include "ops/qsa_prep/plan.hpp"
 #include "ttiom/ops/block_norm.hpp"
+#include "ttiom/ops/qsa_index_prep.hpp"
 #include "ttiom/ops/qsa_prep.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
@@ -711,6 +712,91 @@ TEST_SUITE("host") {
         for (std::size_t i = 8U * 1088U; i < state_bytes; ++i) {
             CHECK(res.k_state[i] == 0xA5U);
             CHECK(res.v_state[i] == 0x5AU);
+        }
+    }
+
+    TEST_CASE("qsa_prep merged plan builds 25 disjoint cores and rejects bad grid, contracts, and cross-aliasing") {
+        auto make_merged_meta = [](std::uint32_t seq_len = 256, std::uint32_t sessions = 2) {
+            QsaPrepInputMeta m = make_valid_meta(kQsaPrepHeadDim, kQsaPrepHeadDim, true, seq_len, true, sessions);
+            std::uintptr_t id = 100;
+            ttiom::ops::detail::QsaPrepIndexInputMeta ix;
+            ix.ix_qk = make_meta({1, 1, 32, 640}, DataType::FLOAT32, Layout::TILE, BufferType::DRAM, id++);
+            ix.ix_q_norm = make_meta({1, 128}, DataType::BFLOAT16, Layout::TILE, BufferType::DRAM, id++);
+            ix.ix_k_norm = make_meta({1, 128}, DataType::BFLOAT16, Layout::TILE, BufferType::DRAM, id++);
+            ix.pool_positions = make_meta({1, 32}, DataType::UINT32, Layout::ROW_MAJOR, BufferType::DRAM, id++);
+            ix.pool_sources = make_meta({32, 4}, DataType::UINT32, Layout::ROW_MAJOR, BufferType::DRAM, id++);
+            ix.pooled_rows = make_meta({32}, DataType::UINT32, Layout::ROW_MAJOR, BufferType::DRAM, id++);
+            ix.tail_rows = make_meta({32}, DataType::UINT32, Layout::ROW_MAJOR, BufferType::DRAM, id++);
+            ix.ix_q16_out = make_meta({1, 4, 32, 128}, DataType::BFLOAT16, Layout::TILE, BufferType::DRAM, id++);
+            ix.tail_state =
+                make_meta({1, 1, 3U * sessions, 128}, DataType::FLOAT32, Layout::ROW_MAJOR, BufferType::DRAM, id++);
+            ix.pooled_state = make_meta(
+                {1, 1, sessions * (seq_len / 4U) + 32U, 128},
+                DataType::BFLOAT8_B,
+                Layout::TILE,
+                BufferType::DRAM,
+                id++);
+            m.index = std::move(ix);
+            return m;
+        };
+
+        const QsaPrepPlan p = validate_qsa_prep(make_merged_meta());
+        REQUIRE(p.index.has_value());
+        std::set<tt::tt_metal::CoreCoord> all_cores;
+        for (const auto& c : p.q_cores) {
+            all_cores.insert(c);
+        }
+        for (const auto& c : p.k_cores) {
+            all_cores.insert(c);
+        }
+        for (const auto& c : p.v_cores) {
+            all_cores.insert(c);
+        }
+        for (const auto& c : p.index->q_cores) {
+            all_cores.insert(c);
+        }
+        all_cores.insert(p.index->k_core);
+        CHECK(all_cores.size() == ttiom::ops::detail::kQsaPrepMergedCores);
+
+        // Grid with 24 cores fails merged validation.
+        {
+            auto m = make_merged_meta();
+            m.grid_x = 6;
+            m.grid_y = 4;
+            expect_invalid([&] { (void)validate_qsa_prep(m); }, "grid");
+        }
+        // Indexer contract violation propagates.
+        {
+            auto m = make_merged_meta();
+            m.index->ix_qk.shape = {1, 1, 32, 512};
+            expect_invalid([&] { (void)validate_qsa_prep(m); }, "ix_qk");
+        }
+        // Cross-device check.
+        {
+            auto m = make_merged_meta();
+            m.index->ix_qk.device_id = kFakeDev + 1U;
+            expect_invalid([&] { (void)validate_qsa_prep(m); }, "ix_qk");
+        }
+        // Cross-aliasing: QSA output aliasing indexer input/output, and indexer output aliasing QSA input.
+        {
+            auto m = make_merged_meta();
+            m.q_out.buffer_id = m.index->ix_qk.buffer_id;
+            expect_invalid([&] { (void)validate_qsa_prep(m); }, "q_out");
+        }
+        {
+            auto m = make_merged_meta();
+            m.k_state.buffer_id = m.index->pooled_state.buffer_id;
+            expect_invalid([&] { (void)validate_qsa_prep(m); }, "k_state");
+        }
+        {
+            auto m = make_merged_meta();
+            m.index->ix_q16_out.buffer_id = m.q.buffer_id;
+            expect_invalid([&] { (void)validate_qsa_prep(m); }, "ix_q16_out");
+        }
+        {
+            auto m = make_merged_meta();
+            m.index->tail_state.buffer_id = m.v.buffer_id;
+            expect_invalid([&] { (void)validate_qsa_prep(m); }, "tail_state");
         }
     }
 }
@@ -2634,5 +2720,443 @@ TEST_SUITE("device") {
                     host_lr);
             },
             "live_rows_table");
+    }
+
+    TEST_CASE(
+        "qsa_prep merged 25-core mode matches standalone qsa_prep + qsa_index_prep bitwise across phases and trace") {
+        ttnn::MeshDevice& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t S = 128;
+        constexpr std::uint32_t N = 2;
+        constexpr std::uint32_t total_kv_rows = 2U * N * S;
+        constexpr std::uint32_t tail_rows_total = 3U * N;
+        constexpr std::uint32_t pooled_rows_total = N * (S / 4U) + 32U;
+        constexpr float eps = 1e-6f;
+        const RopeFixture rope = make_rope_fixture(dev, S);
+
+        const auto q_host = make_random_floats(kQsaPrepRows * kQsaPrepQWidth, 701U, 0.7f);
+        const auto k_host = make_random_floats(kQsaPrepRows * kQsaPrepKvWidth, 702U, 0.7f);
+        const auto v_host = make_random_bf16(kQsaPrepRows * kQsaPrepKvWidth, 703U, 0.5f);
+        const auto qn_host = make_random_bf16(kQsaPrepHeadDim, 704U, 0.3f);
+        const auto kn_host = make_random_bf16(kQsaPrepHeadDim, 705U, 0.3f);
+
+        const auto ix_qk_host = make_random_floats(kQsaPrepRows * 640U, 706U, 0.6f);
+        const auto ix_qn_host = make_random_bf16(128U, 707U, 0.3f);
+        const auto ix_kn_host = make_random_bf16(128U, 708U, 0.3f);
+
+        const Tensor q = Tensor::from_vector(
+            q_host,
+            TensorSpec(
+                ttnn::Shape({1, 1, kQsaPrepRows, kQsaPrepQWidth}),
+                TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), kDram)),
+            &dev);
+        const Tensor k = Tensor::from_vector(
+            k_host,
+            TensorSpec(
+                ttnn::Shape({1, 1, kQsaPrepRows, kQsaPrepKvWidth}),
+                TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), kDram)),
+            &dev);
+        const Tensor v = Tensor::from_vector(
+            v_host,
+            TensorSpec(
+                ttnn::Shape({1, 1, kQsaPrepRows, kQsaPrepKvWidth}),
+                TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), kDram)),
+            &dev);
+        const Tensor qn = upload_bf16_norm(dev, qn_host, kQsaPrepHeadDim);
+        const Tensor kn = upload_bf16_norm(dev, kn_host, kQsaPrepHeadDim);
+
+        const Tensor ix_qk = Tensor::from_vector(
+            ix_qk_host,
+            TensorSpec(
+                ttnn::Shape({1, 1, kQsaPrepRows, 640U}),
+                TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), kDram)),
+            &dev);
+        const Tensor ix_qn = upload_bf16_norm(dev, ix_qn_host, 128U);
+        const Tensor ix_kn = upload_bf16_norm(dev, ix_kn_host, 128U);
+
+        // Initial state buffers (deterministic non-zero patterns: 1 BFP8_b tile = 1088 B = 272 u32 words).
+        const ttnn::Shape kv_shape({N, 2, S, kQsaPrepHeadDim});
+        const ttnn::Shape pooled_shape({1, 1, pooled_rows_total, 128U});
+        const std::vector<std::uint32_t> k_init_words(
+            static_cast<std::size_t>(total_kv_rows / 32U) * (kQsaPrepHeadDim / 32U) * 272U, 0x33A51234U);
+        const std::vector<std::uint32_t> v_init_words(
+            static_cast<std::size_t>(total_kv_rows / 32U) * (kQsaPrepHeadDim / 32U) * 272U, 0x55C39876U);
+        const std::vector<std::uint32_t> pooled_init_words(
+            static_cast<std::size_t>(pooled_rows_total / 32U) * (128U / 32U) * 272U, 0x77E14567U);
+        const auto tail_init_host = make_random_floats(tail_rows_total * 128U, 709U, 0.4f);
+
+        auto build_tables = [&](std::uint32_t phase, std::uint32_t m_live) {
+            std::vector<std::uint32_t> pos(kQsaPrepRows, 0U);
+            std::vector<std::uint32_t> pool_pos(kQsaPrepRows, 0U);
+            std::vector<std::uint32_t> kv_rows(kQsaPrepKvRowsCount, total_kv_rows);
+            std::vector<std::uint32_t> pool_src(kQsaPrepRows * 4U, 0U);
+            std::vector<std::uint32_t> pooled_rows(kQsaPrepRows, pooled_rows_total);
+            std::vector<std::uint32_t> tail_rows(kQsaPrepRows, tail_rows_total);
+
+            const std::uint32_t active = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaPrepRows;
+            for (std::uint32_t r = 0; r < active; ++r) {
+                const std::uint32_t u = r % N;
+                const std::uint32_t p = (4U * (2U + r) + phase) % S;
+                pos[r] = p;
+                kv_rows[r] = (2U * u + 0U) * S + p;
+                kv_rows[kQsaPrepRows + r] = (2U * u + 1U) * S + p;
+                if ((p & 3U) == 3U) {
+                    const std::uint32_t b = p / 4U;
+                    pool_pos[r] = 4U * b;
+                    pooled_rows[r] = u * (S / 4U) + b;
+                    pool_src[4U * r + 0U] = 3U * u + 0U;
+                    pool_src[4U * r + 1U] = 3U * u + 1U;
+                    pool_src[4U * r + 2U] = 3U * u + 2U;
+                    pool_src[4U * r + 3U] = tail_rows_total + r;
+                } else {
+                    tail_rows[r] = 3U * u + (p & 3U);
+                }
+            }
+            return std::tuple{pos, pool_pos, kv_rows, pool_src, pooled_rows, tail_rows};
+        };
+
+        auto check_case = [&](std::uint32_t phase, std::uint32_t m_live, bool round_mean_bf16) {
+            const auto [pos_h, pool_pos_h, kv_rows_h, pool_src_h, pooled_rows_h, tail_rows_h] =
+                build_tables(phase, m_live);
+            const Tensor pos = upload_u32(dev, pos_h, ttnn::Shape({1, kQsaPrepRows}));
+            const Tensor pool_pos = upload_u32(dev, pool_pos_h, ttnn::Shape({1, kQsaPrepRows}));
+            const Tensor kv_rows = upload_u32(dev, kv_rows_h, ttnn::Shape({kQsaPrepKvRowsCount}));
+            const Tensor pool_src = upload_u32(dev, pool_src_h, ttnn::Shape({kQsaPrepRows, 4U}));
+            const Tensor pooled_rows = upload_u32(dev, pooled_rows_h, ttnn::Shape({kQsaPrepRows}));
+            const Tensor tail_rows = upload_u32(dev, tail_rows_h, ttnn::Shape({kQsaPrepRows}));
+            const std::optional<Tensor> lr =
+                (m_live > 0U) ? std::optional<Tensor>(upload_u32(dev, {m_live}, ttnn::Shape({1}))) : std::nullopt;
+
+            const auto q_out_spec = TensorSpec(
+                ttnn::Shape({1, kQsaPrepQHeads, kQsaPrepRows, kQsaPrepHeadDim}),
+                TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), kDram));
+            const auto ix_q_spec = TensorSpec(
+                ttnn::Shape({1, 4, kQsaPrepRows, 128U}),
+                TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), kDram));
+            const auto tail_spec = TensorSpec(
+                ttnn::Shape({1, 1, tail_rows_total, 128U}),
+                TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), kDram));
+
+            // Standalone reference outputs.
+            const Tensor q_out_ref =
+                ttnn::zeros(q_out_spec.logical_shape(), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            const Tensor k_st_ref = make_bfp8_state(dev, kv_shape, k_init_words);
+            const Tensor v_st_ref = make_bfp8_state(dev, kv_shape, v_init_words);
+            const Tensor ix_q_ref =
+                ttnn::zeros(ix_q_spec.logical_shape(), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            const Tensor tail_ref = Tensor::from_vector(tail_init_host, tail_spec, &dev);
+            const Tensor pooled_ref = make_bfp8_state(dev, pooled_shape, pooled_init_words);
+
+            qsa_prep(
+                q,
+                k,
+                v,
+                qn,
+                kn,
+                rope.cos_hi,
+                rope.sin_hi,
+                rope.cos_lo,
+                rope.sin_lo,
+                pos,
+                kv_rows,
+                q_out_ref,
+                k_st_ref,
+                v_st_ref,
+                QsaPrepConfig{.eps = eps},
+                lr);
+            qsa_index_prep(
+                ix_qk,
+                ix_qn,
+                ix_kn,
+                rope.cos_hi,
+                rope.sin_hi,
+                rope.cos_lo,
+                rope.sin_lo,
+                pos,
+                pool_pos,
+                pool_src,
+                pooled_rows,
+                tail_rows,
+                ix_q_ref,
+                tail_ref,
+                pooled_ref,
+                QsaIndexPrepConfig{.eps = eps, .round_mean_bf16 = round_mean_bf16},
+                lr);
+
+            // Merged 25-core outputs.
+            const Tensor q_out_m =
+                ttnn::zeros(q_out_spec.logical_shape(), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            const Tensor k_st_m = make_bfp8_state(dev, kv_shape, k_init_words);
+            const Tensor v_st_m = make_bfp8_state(dev, kv_shape, v_init_words);
+            const Tensor ix_q_m =
+                ttnn::zeros(ix_q_spec.logical_shape(), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            const Tensor tail_m = Tensor::from_vector(tail_init_host, tail_spec, &dev);
+            const Tensor pooled_m = make_bfp8_state(dev, pooled_shape, pooled_init_words);
+
+            QsaPrepIndexArgs ix_args{
+                .ix_qk = ix_qk,
+                .ix_q_norm = ix_qn,
+                .ix_k_norm = ix_kn,
+                .pool_positions = pool_pos,
+                .pool_sources = pool_src,
+                .pooled_rows = pooled_rows,
+                .tail_rows = tail_rows,
+                .ix_q16_out = ix_q_m,
+                .tail_state = tail_m,
+                .pooled_state = pooled_m,
+                .round_mean_bf16 = round_mean_bf16,
+            };
+            qsa_prep(
+                q,
+                k,
+                v,
+                qn,
+                kn,
+                rope.cos_hi,
+                rope.sin_hi,
+                rope.cos_lo,
+                rope.sin_lo,
+                pos,
+                kv_rows,
+                q_out_m,
+                k_st_m,
+                v_st_m,
+                QsaPrepConfig{.eps = eps},
+                lr,
+                ix_args);
+
+            const std::uint32_t active_rows = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaPrepRows;
+            auto eq_f32_head_rows = [&](const Tensor& a, const Tensor& b, std::uint32_t heads, std::uint32_t dim) {
+                const auto va = a.to_vector<float>();
+                const auto vb = b.to_vector<float>();
+                if (va.size() != vb.size()) {
+                    return false;
+                }
+                for (std::uint32_t h = 0; h < heads; ++h) {
+                    const std::size_t off = std::size_t{h} * kQsaPrepRows * dim;
+                    if (std::memcmp(va.data() + off, vb.data() + off, std::size_t{active_rows} * dim * sizeof(float)) !=
+                        0) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto eq_bf16_head_rows = [&](const Tensor& a, const Tensor& b, std::uint32_t heads, std::uint32_t dim) {
+                const auto va = a.to_vector<bfloat16>();
+                const auto vb = b.to_vector<bfloat16>();
+                if (va.size() != vb.size()) {
+                    return false;
+                }
+                for (std::uint32_t h = 0; h < heads; ++h) {
+                    const std::size_t off = std::size_t{h} * kQsaPrepRows * dim;
+                    if (std::memcmp(
+                            va.data() + off, vb.data() + off, std::size_t{active_rows} * dim * sizeof(bfloat16)) != 0) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto eq_f32_all = [](const Tensor& a, const Tensor& b) {
+                const auto va = a.to_vector<float>();
+                const auto vb = b.to_vector<float>();
+                return va.size() == vb.size() && std::memcmp(va.data(), vb.data(), va.size() * sizeof(float)) == 0;
+            };
+
+            CAPTURE(phase);
+            CAPTURE(m_live);
+            CAPTURE(round_mean_bf16);
+            CHECK(eq_f32_head_rows(q_out_m, q_out_ref, kQsaPrepQHeads, kQsaPrepHeadDim));
+            CHECK(host_words(k_st_m) == host_words(k_st_ref));
+            CHECK(host_words(v_st_m) == host_words(v_st_ref));
+            CHECK(eq_bf16_head_rows(ix_q_m, ix_q_ref, 4U, 128U));
+            CHECK(eq_f32_all(tail_m, tail_ref));
+            CHECK(host_words(pooled_m) == host_words(pooled_ref));
+        };
+
+        // Check all 4 pool phases, M_live = 1, 4, and omitted (0 -> 32 rows), plus round_mean_bf16 = true.
+        for (std::uint32_t phase = 0; phase < 4U; ++phase) {
+            check_case(phase, 1U, false);
+        }
+        check_case(3U, 4U, false);
+        check_case(3U, 4U, true);
+        check_case(3U, 0U, false);
+
+        // Trace replay + zero dynamic allocation check.
+        const auto [pos_h0, pool_pos_h0, kv_rows_h0, pool_src_h0, pooled_rows_h0, tail_rows_h0] = build_tables(3U, 1U);
+        const Tensor pos = upload_u32(dev, pos_h0, ttnn::Shape({1, kQsaPrepRows}));
+        const Tensor pool_pos = upload_u32(dev, pool_pos_h0, ttnn::Shape({1, kQsaPrepRows}));
+        const Tensor kv_rows = upload_u32(dev, kv_rows_h0, ttnn::Shape({kQsaPrepKvRowsCount}));
+        const Tensor pool_src = upload_u32(dev, pool_src_h0, ttnn::Shape({kQsaPrepRows, 4U}));
+        const Tensor pooled_rows = upload_u32(dev, pooled_rows_h0, ttnn::Shape({kQsaPrepRows}));
+        const Tensor tail_rows = upload_u32(dev, tail_rows_h0, ttnn::Shape({kQsaPrepRows}));
+        const Tensor lr = upload_u32(dev, {1U}, ttnn::Shape({1}));
+
+        const Tensor q_out_tr = ttnn::zeros(
+            ttnn::Shape({1, kQsaPrepQHeads, kQsaPrepRows, kQsaPrepHeadDim}),
+            DataType::FLOAT32,
+            Layout::TILE,
+            std::ref(dev));
+        const Tensor k_st_tr = make_bfp8_state(dev, kv_shape, k_init_words);
+        const Tensor v_st_tr = make_bfp8_state(dev, kv_shape, v_init_words);
+        const Tensor ix_q_tr =
+            ttnn::zeros(ttnn::Shape({1, 4, kQsaPrepRows, 128U}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+        const Tensor tail_tr = Tensor::from_vector(
+            tail_init_host,
+            TensorSpec(
+                ttnn::Shape({1, 1, tail_rows_total, 128U}),
+                TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), kDram)),
+            &dev);
+        const Tensor pooled_tr = make_bfp8_state(dev, pooled_shape, pooled_init_words);
+
+        QsaPrepIndexArgs tr_ix{
+            .ix_qk = ix_qk,
+            .ix_q_norm = ix_qn,
+            .ix_k_norm = ix_kn,
+            .pool_positions = pool_pos,
+            .pool_sources = pool_src,
+            .pooled_rows = pooled_rows,
+            .tail_rows = tail_rows,
+            .ix_q16_out = ix_q_tr,
+            .tail_state = tail_tr,
+            .pooled_state = pooled_tr,
+            .round_mean_bf16 = false,
+        };
+        // Warmup program cache before trace capture.
+        qsa_prep(
+            q,
+            k,
+            v,
+            qn,
+            kn,
+            rope.cos_hi,
+            rope.sin_hi,
+            rope.cos_lo,
+            rope.sin_lo,
+            pos,
+            kv_rows,
+            q_out_tr,
+            k_st_tr,
+            v_st_tr,
+            QsaPrepConfig{.eps = eps},
+            lr,
+            tr_ix);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
+
+        const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        qsa_prep(
+            q,
+            k,
+            v,
+            qn,
+            kn,
+            rope.cos_hi,
+            rope.sin_hi,
+            rope.cos_lo,
+            rope.sin_lo,
+            pos,
+            kv_rows,
+            q_out_tr,
+            k_st_tr,
+            v_st_tr,
+            QsaPrepConfig{.eps = eps},
+            lr,
+            tr_ix);
+        ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+
+        ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), /*blocking=*/true);
+        ttnn::operations::trace::release_trace(&dev, tid);
+
+        // Verify traced output matches standalone reference.
+        const Tensor q_out_ref = ttnn::zeros(
+            ttnn::Shape({1, kQsaPrepQHeads, kQsaPrepRows, kQsaPrepHeadDim}),
+            DataType::FLOAT32,
+            Layout::TILE,
+            std::ref(dev));
+        const Tensor k_st_ref = make_bfp8_state(dev, kv_shape, k_init_words);
+        const Tensor v_st_ref = make_bfp8_state(dev, kv_shape, v_init_words);
+        const Tensor ix_q_ref =
+            ttnn::zeros(ttnn::Shape({1, 4, kQsaPrepRows, 128U}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+        const Tensor tail_ref = Tensor::from_vector(
+            tail_init_host,
+            TensorSpec(
+                ttnn::Shape({1, 1, tail_rows_total, 128U}),
+                TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), kDram)),
+            &dev);
+        const Tensor pooled_ref = make_bfp8_state(dev, pooled_shape, pooled_init_words);
+
+        qsa_prep(
+            q,
+            k,
+            v,
+            qn,
+            kn,
+            rope.cos_hi,
+            rope.sin_hi,
+            rope.cos_lo,
+            rope.sin_lo,
+            pos,
+            kv_rows,
+            q_out_ref,
+            k_st_ref,
+            v_st_ref,
+            QsaPrepConfig{.eps = eps},
+            lr);
+        qsa_index_prep(
+            ix_qk,
+            ix_qn,
+            ix_kn,
+            rope.cos_hi,
+            rope.sin_hi,
+            rope.cos_lo,
+            rope.sin_lo,
+            pos,
+            pool_pos,
+            pool_src,
+            pooled_rows,
+            tail_rows,
+            ix_q_ref,
+            tail_ref,
+            pooled_ref,
+            QsaIndexPrepConfig{.eps = eps, .round_mean_bf16 = false},
+            lr);
+
+        auto eq_f32_head_row0 = [](const Tensor& a, const Tensor& b, std::uint32_t heads, std::uint32_t dim) {
+            const auto va = a.to_vector<float>();
+            const auto vb = b.to_vector<float>();
+            if (va.size() != vb.size()) {
+                return false;
+            }
+            for (std::uint32_t h = 0; h < heads; ++h) {
+                const std::size_t off = std::size_t{h} * kQsaPrepRows * dim;
+                if (std::memcmp(va.data() + off, vb.data() + off, dim * sizeof(float)) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto eq_bf16_head_row0 = [](const Tensor& a, const Tensor& b, std::uint32_t heads, std::uint32_t dim) {
+            const auto va = a.to_vector<bfloat16>();
+            const auto vb = b.to_vector<bfloat16>();
+            if (va.size() != vb.size()) {
+                return false;
+            }
+            for (std::uint32_t h = 0; h < heads; ++h) {
+                const std::size_t off = std::size_t{h} * kQsaPrepRows * dim;
+                if (std::memcmp(va.data() + off, vb.data() + off, dim * sizeof(bfloat16)) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto eq_f32_all = [](const Tensor& a, const Tensor& b) {
+            const auto va = a.to_vector<float>();
+            const auto vb = b.to_vector<float>();
+            return va.size() == vb.size() && std::memcmp(va.data(), vb.data(), va.size() * sizeof(float)) == 0;
+        };
+        CHECK(eq_f32_head_row0(q_out_tr, q_out_ref, kQsaPrepQHeads, kQsaPrepHeadDim));
+        CHECK(host_words(k_st_tr) == host_words(k_st_ref));
+        CHECK(host_words(v_st_tr) == host_words(v_st_ref));
+        CHECK(eq_bf16_head_row0(ix_q_tr, ix_q_ref, 4U, 128U));
+        CHECK(eq_f32_all(tail_tr, tail_ref));
+        CHECK(host_words(pooled_tr) == host_words(pooled_ref));
     }
 }

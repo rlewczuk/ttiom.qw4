@@ -28,7 +28,16 @@ OPS_BASE = (
     ("QsaAttentionGroups", "qsa_attention_groups"),
     ("QsaOutGate", "qsa_out_gate"),
 )
+OPS_MERGED_BASE = (
+    ("QsaProj", "qsa_proj"),
+    ("QsaPrep", "qsa_prep"),
+    ("QsaScan", "qsa_scan"),
+    ("QsaTopk", "qsa_topk"),
+    ("QsaAttentionGroups", "qsa_attention_groups"),
+    ("QsaOutGate", "qsa_out_gate"),
+)
 OPS_BY_COUNT = {
+    70: OPS_MERGED_BASE + (("DenseStream", "o_proj"),),
     80: OPS_BASE + (("DenseStream", "o_proj"),),
     100: OPS_BASE
     + (
@@ -77,7 +86,7 @@ def _breakdown_with_count(path: Path) -> tuple[float, int]:
     rows.sort(key=lambda r: int(r["idx"]))
     ops = OPS_BY_COUNT.get(len(rows))
     if ops is None or len({int(r["idx"]) for r in rows}) != len(rows):
-        raise ValueError(f"{path}: expected 80 or 100 distinct QSA ops")
+        raise ValueError(f"{path}: expected 70, 80, or 100 distinct QSA ops")
     device = defaultdict(float)
     gaps = 0.0
     for row, (op, bucket) in zip(rows, ops * 10, strict=True):

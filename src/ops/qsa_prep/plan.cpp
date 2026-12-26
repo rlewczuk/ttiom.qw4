@@ -119,8 +119,12 @@ QsaPrepPlan validate_qsa_prep(const QsaPrepInputMeta& meta, const QsaPrepConfig&
     if (!std::isfinite(cfg.eps) || cfg.eps <= 0.0f) {
         fail("eps", "must be finite and > 0");
     }
-    if (static_cast<std::uint64_t>(meta.grid_x) * meta.grid_y < kQsaPrepCores) {
-        fail("grid", "compute grid must have at least 20 cores");
+    const std::uint32_t required_cores = meta.index.has_value() ? kQsaPrepMergedCores : kQsaPrepCores;
+    if (static_cast<std::uint64_t>(meta.grid_x) * meta.grid_y < required_cores) {
+        fail(
+            "grid",
+            meta.index.has_value() ? "compute grid must have at least 25 cores"
+                                   : "compute grid must have at least 20 cores");
     }
 
     const std::uintptr_t dev = meta.q.device_id;
@@ -321,6 +325,96 @@ QsaPrepPlan validate_qsa_prep(const QsaPrepInputMeta& meta, const QsaPrepConfig&
     check_no_alias_ro(out_k, "k_state");
     check_no_alias_ro(out_v, "v_state");
 
+    std::optional<QsaIndexPrepPlan> ix_plan;
+    if (meta.index.has_value()) {
+        const QsaPrepIndexInputMeta& ix = *meta.index;
+        check_device(ix.ix_qk, dev, "ix_qk");
+        auto to_ix = [](const QsaPrepTensorMeta& m) {
+            return QsaTensorMeta{
+                .shape = m.shape,
+                .dtype = m.dtype,
+                .layout = m.layout,
+                .buffer_type = m.buffer_type,
+                .memory_layout = m.memory_layout,
+                .device_id = m.device_id,
+                .buffer_id = m.buffer_id,
+            };
+        };
+        QsaIndexPrepInputMeta ix_meta{
+            .ix_qk = to_ix(ix.ix_qk),
+            .ix_q_norm = to_ix(ix.ix_q_norm),
+            .ix_k_norm = to_ix(ix.ix_k_norm),
+            .cos_hi = to_ix(meta.cos_hi),
+            .sin_hi = to_ix(meta.sin_hi),
+            .cos_lo = to_ix(meta.cos_lo),
+            .sin_lo = to_ix(meta.sin_lo),
+            .positions = to_ix(meta.positions),
+            .pool_positions = to_ix(ix.pool_positions),
+            .pool_sources = to_ix(ix.pool_sources),
+            .pooled_rows = to_ix(ix.pooled_rows),
+            .tail_rows = to_ix(ix.tail_rows),
+            .ix_q16_out = to_ix(ix.ix_q16_out),
+            .tail_state = to_ix(ix.tail_state),
+            .pooled_state = to_ix(ix.pooled_state),
+            .live_rows_table =
+                meta.live_rows_table ? std::optional<QsaTensorMeta>(to_ix(*meta.live_rows_table)) : std::nullopt,
+            .grid_x = meta.grid_x,
+            .grid_y = meta.grid_y,
+        };
+        ix_plan =
+            validate_qsa_index_prep(ix_meta, QsaIndexPrepConfig{.eps = cfg.eps, .round_mean_bf16 = ix.round_mean_bf16});
+
+        // Cross-aliasing: QSA outputs must not alias any indexer tensor, and indexer outputs must not alias any QSA
+        // input tensor (pairwise non-aliasing within each group and against shared inputs is already checked).
+        const std::array<std::uintptr_t, 10> ix_all_bufs = {
+            ix.ix_qk.buffer_id,
+            ix.ix_q_norm.buffer_id,
+            ix.ix_k_norm.buffer_id,
+            ix.pool_positions.buffer_id,
+            ix.pool_sources.buffer_id,
+            ix.pooled_rows.buffer_id,
+            ix.tail_rows.buffer_id,
+            ix.ix_q16_out.buffer_id,
+            ix.tail_state.buffer_id,
+            ix.pooled_state.buffer_id,
+        };
+        auto check_qsa_out_no_ix_alias = [&](std::uintptr_t b, const char* name) {
+            if (b == 0) {
+                return;
+            }
+            for (const std::uintptr_t ib : ix_all_bufs) {
+                if (b == ib) {
+                    fail(name, "must not alias any indexer tensor");
+                }
+            }
+        };
+        check_qsa_out_no_ix_alias(out_q, "q_out");
+        check_qsa_out_no_ix_alias(out_k, "k_state");
+        check_qsa_out_no_ix_alias(out_v, "v_state");
+
+        const std::array<std::uintptr_t, 6> qsa_only_ro_bufs = {
+            meta.q.buffer_id,
+            meta.k.buffer_id,
+            meta.v.buffer_id,
+            meta.q_norm.buffer_id,
+            meta.k_norm.buffer_id,
+            meta.kv_rows.buffer_id,
+        };
+        auto check_ix_out_no_qsa_alias = [&](std::uintptr_t b, const char* name) {
+            if (b == 0) {
+                return;
+            }
+            for (const std::uintptr_t qb : qsa_only_ro_bufs) {
+                if (b == qb) {
+                    fail(name, "must not alias any qsa input tensor");
+                }
+            }
+        };
+        check_ix_out_no_qsa_alias(ix.ix_q16_out.buffer_id, "ix_q16_out");
+        check_ix_out_no_qsa_alias(ix.tail_state.buffer_id, "tail_state");
+        check_ix_out_no_qsa_alias(ix.pooled_state.buffer_id, "pooled_state");
+    }
+
     QsaPrepPlan plan;
     plan.eps = cfg.eps;
     plan.q_norm_replicated = (qn_cols == kQsaPrepQWidth);
@@ -330,14 +424,21 @@ QsaPrepPlan validate_qsa_prep(const QsaPrepInputMeta& meta, const QsaPrepConfig&
     plan.total_kv_rows = k_total_rows;
 
     const CoreCoord grid{meta.grid_x, meta.grid_y};
-    const auto crs = tt::tt_metal::num_cores_to_corerangeset(kQsaPrepCores, grid, /*row_wise=*/true);
-    const std::vector<CoreCoord> cores = corerange_to_cores(crs, kQsaPrepCores, /*row_wise=*/true);
+    const auto crs = tt::tt_metal::num_cores_to_corerangeset(required_cores, grid, /*row_wise=*/true);
+    const std::vector<CoreCoord> cores = corerange_to_cores(crs, required_cores, /*row_wise=*/true);
     for (std::uint32_t h = 0; h < kQsaPrepQHeads; ++h) {
         plan.q_cores[h] = cores[h];
     }
     for (std::uint32_t g = 0; g < kQsaPrepKvHeads; ++g) {
         plan.k_cores[g] = cores[kQsaPrepQHeads + g];
         plan.v_cores[g] = cores[kQsaPrepQHeads + kQsaPrepKvHeads + g];
+    }
+    if (ix_plan.has_value()) {
+        for (std::uint32_t h = 0; h < kQsaIndexPrepHeads; ++h) {
+            ix_plan->q_cores[h] = cores[kQsaPrepCores + h];
+        }
+        ix_plan->k_core = cores[kQsaPrepCores + kQsaIndexPrepHeads];
+        plan.index = *ix_plan;
     }
 
     plan.q_cb_bytes = QsaPrepCbBytes::q_total(plan.has_live_rows);

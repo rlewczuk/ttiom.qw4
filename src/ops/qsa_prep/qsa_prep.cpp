@@ -17,6 +17,7 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <ttnn/device_operation.hpp>
 
+#include "ops/qsa_index_prep/program_helpers.hpp"
 #include "ops/qsa_prep/plan.hpp"
 #include "ops/qsa_prep/qsa_prep_kernel_sources.hpp"
 
@@ -62,6 +63,21 @@ std::uint32_t align_up(std::uint32_t n, std::uint32_t a) { return (n + a - 1U) &
 struct QsaPrepDeviceOperation {
     struct operation_attributes_t {
         std::uint32_t eps_bits = std::bit_cast<std::uint32_t>(1e-6f);
+        bool has_index = false;
+        bool round_mean_bf16 = false;
+    };
+
+    struct index_tensor_args_t {
+        Tensor ix_qk;
+        Tensor ix_q_norm;
+        Tensor ix_k_norm;
+        Tensor pool_positions;
+        Tensor pool_sources;
+        Tensor pooled_rows;
+        Tensor tail_rows;
+        Tensor ix_q16_out;
+        Tensor tail_state;
+        Tensor pooled_state;
     };
 
     struct tensor_args_t {
@@ -80,6 +96,7 @@ struct QsaPrepDeviceOperation {
         const Tensor& k_state;
         const Tensor& v_state;
         std::optional<Tensor> live_rows_table;
+        std::optional<index_tensor_args_t> index;
     };
 
     using spec_return_value_t = TensorSpec;
@@ -104,6 +121,20 @@ struct QsaPrepDeviceOperation {
             .live_rows_table = args.live_rows_table
                                    ? std::optional<detail::QsaPrepTensorMeta>(meta_of(*args.live_rows_table))
                                    : std::nullopt,
+            .index = args.index ? std::optional<detail::QsaPrepIndexInputMeta>(detail::QsaPrepIndexInputMeta{
+                                      .ix_qk = meta_of(args.index->ix_qk),
+                                      .ix_q_norm = meta_of(args.index->ix_q_norm),
+                                      .ix_k_norm = meta_of(args.index->ix_k_norm),
+                                      .pool_positions = meta_of(args.index->pool_positions),
+                                      .pool_sources = meta_of(args.index->pool_sources),
+                                      .pooled_rows = meta_of(args.index->pooled_rows),
+                                      .tail_rows = meta_of(args.index->tail_rows),
+                                      .ix_q16_out = meta_of(args.index->ix_q16_out),
+                                      .tail_state = meta_of(args.index->tail_state),
+                                      .pooled_state = meta_of(args.index->pooled_state),
+                                      .round_mean_bf16 = attrs.round_mean_bf16,
+                                  })
+                                : std::nullopt,
         };
         if (args.q.device() != nullptr) {
             const CoreCoord grid = args.q.device()->compute_with_storage_grid_size();
@@ -111,6 +142,28 @@ struct QsaPrepDeviceOperation {
             meta.grid_y = static_cast<std::uint32_t>(grid.y);
         }
         return detail::validate_qsa_prep(meta, QsaPrepConfig{.eps = std::bit_cast<float>(attrs.eps_bits)});
+    }
+
+    static detail::QsaIndexPrepProgramTensors index_program_tensors(const tensor_args_t& args) {
+        const index_tensor_args_t& ix = *args.index;
+        return detail::QsaIndexPrepProgramTensors{
+            .ix_qk = ix.ix_qk,
+            .ix_q_norm = ix.ix_q_norm,
+            .ix_k_norm = ix.ix_k_norm,
+            .cos_hi = args.cos_hi,
+            .sin_hi = args.sin_hi,
+            .cos_lo = args.cos_lo,
+            .sin_lo = args.sin_lo,
+            .positions = args.positions,
+            .pool_positions = ix.pool_positions,
+            .pool_sources = ix.pool_sources,
+            .pooled_rows = ix.pooled_rows,
+            .tail_rows = ix.tail_rows,
+            .ix_q16_out = ix.ix_q16_out,
+            .tail_state = ix.tail_state,
+            .pooled_state = ix.pooled_state,
+            .live_rows_table = args.live_rows_table ? &*args.live_rows_table : nullptr,
+        };
     }
 
     struct MultiCore {
@@ -122,6 +175,7 @@ struct QsaPrepDeviceOperation {
         static constexpr KernelHandle kKComputeKernel = 5;
         static constexpr KernelHandle kVReaderKernel = 6;
         static constexpr KernelHandle kVWriterKernel = 7;
+        static constexpr KernelHandle kIxBaseKernel = 8;
 
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*out*/) {
@@ -402,6 +456,11 @@ struct QsaPrepDeviceOperation {
                 std::move(v_reader),
                 std::move(v_writer),
             };
+
+            if (p.index.has_value() && args.index.has_value()) {
+                detail::append_qsa_index_prep_program(
+                    desc, *p.index, index_program_tensors(args), attrs.eps_bits, attrs.round_mean_bf16);
+            }
             return desc;
         }
 
@@ -483,6 +542,11 @@ struct QsaPrepDeviceOperation {
                 vw[3] = p.total_kv_rows;
                 vw[4] = g;
             }
+
+            if (p.index.has_value() && args.index.has_value()) {
+                detail::override_qsa_index_prep_runtime_args(
+                    program, kIxBaseKernel, *p.index, index_program_tensors(args));
+            }
         }
     };
 
@@ -508,8 +572,10 @@ struct QsaPrepDeviceOperation {
         const bool q_rep = (qn_shape.rank() >= 1 && qn_shape[-1] == detail::kQsaPrepQWidth);
         const auto& kn_shape = args.k_norm.logical_shape();
         const bool k_rep = (kn_shape.rank() >= 1 && kn_shape[-1] == detail::kQsaPrepKvWidth);
-        return ttsl::hash::hash_objects_with_default_seed(
+        const auto h_base = ttsl::hash::hash_objects_with_default_seed(
             attrs.eps_bits,
+            attrs.has_index,
+            attrs.round_mean_bf16,
             q_rep,
             k_rep,
             args.q.memory_config(),
@@ -528,6 +594,27 @@ struct QsaPrepDeviceOperation {
             args.v_state.memory_config(),
             args.live_rows_table.has_value(),
             args.live_rows_table.has_value() ? args.live_rows_table->memory_config() : MemoryConfig{});
+        if (!args.index.has_value()) {
+            return h_base;
+        }
+        const index_tensor_args_t& ix = *args.index;
+        const auto& ix_qn_shape = ix.ix_q_norm.logical_shape();
+        const std::uint32_t ix_qn_width = ix_qn_shape.rank() >= 1 ? ix_qn_shape[-1] : 0U;
+        const bool ix_ps_2d = (ix.pool_sources.logical_shape().rank() == 2);
+        return ttsl::hash::hash_objects_with_default_seed(
+            h_base,
+            ix_qn_width,
+            ix_ps_2d,
+            ix.ix_qk.memory_config(),
+            ix.ix_q_norm.memory_config(),
+            ix.ix_k_norm.memory_config(),
+            ix.pool_positions.memory_config(),
+            ix.pool_sources.memory_config(),
+            ix.pooled_rows.memory_config(),
+            ix.tail_rows.memory_config(),
+            ix.ix_q16_out.memory_config(),
+            ix.tail_state.memory_config(),
+            ix.pooled_state.memory_config());
     }
 };
 
@@ -549,9 +636,12 @@ void qsa_prep(
     const ttnn::Tensor& k_state,
     const ttnn::Tensor& v_state,
     const QsaPrepConfig& cfg,
-    std::optional<ttnn::Tensor> live_rows_table) {
+    std::optional<ttnn::Tensor> live_rows_table,
+    const std::optional<QsaPrepIndexArgs>& index) {
     QsaPrepDeviceOperation::operation_attributes_t attrs{
         .eps_bits = std::bit_cast<std::uint32_t>(cfg.eps),
+        .has_index = index.has_value(),
+        .round_mean_bf16 = index.has_value() ? index->round_mean_bf16 : false,
     };
     QsaPrepDeviceOperation::tensor_args_t args{
         .q = q,
@@ -569,6 +659,20 @@ void qsa_prep(
         .k_state = k_state,
         .v_state = v_state,
         .live_rows_table = std::move(live_rows_table),
+        .index = index ? std::optional<QsaPrepDeviceOperation::index_tensor_args_t>(
+                             QsaPrepDeviceOperation::index_tensor_args_t{
+                                 .ix_qk = index->ix_qk,
+                                 .ix_q_norm = index->ix_q_norm,
+                                 .ix_k_norm = index->ix_k_norm,
+                                 .pool_positions = index->pool_positions,
+                                 .pool_sources = index->pool_sources,
+                                 .pooled_rows = index->pooled_rows,
+                                 .tail_rows = index->tail_rows,
+                                 .ix_q16_out = index->ix_q16_out,
+                                 .tail_state = index->tail_state,
+                                 .pooled_state = index->pooled_state,
+                             })
+                       : std::nullopt,
     };
     // Validate before ttnn::device_operation::launch so host/unallocated tensors throw std::invalid_argument
     // naming the offending parameter instead of hitting launch()'s internal TT_FATAL.

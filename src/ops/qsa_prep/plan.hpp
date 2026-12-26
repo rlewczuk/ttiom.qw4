@@ -11,6 +11,7 @@
 #include <tt-metalium/core_coord.hpp>
 #include <ttnn/types.hpp>
 
+#include "ops/qsa_index_prep/plan.hpp"
 #include "ttiom/ops/qsa_prep.hpp"
 
 namespace ttiom::ops::detail {
@@ -23,9 +24,10 @@ constexpr std::uint32_t kQsaPrepHeadTiles = kQsaPrepHeadDim / 32;             //
 constexpr std::uint32_t kQsaPrepQWidth = kQsaPrepQHeads * kQsaPrepHeadDim;    // 4096
 constexpr std::uint32_t kQsaPrepKvWidth = kQsaPrepKvHeads * kQsaPrepHeadDim;  // 512
 constexpr std::uint32_t kQsaPrepRopeDim = 64;
-constexpr std::uint32_t kQsaPrepRopeStartTile = 6;                              // cols 192..255
-constexpr std::uint32_t kQsaPrepKvRowsCount = kQsaPrepKvHeads * kQsaPrepRows;   // 64
-constexpr std::uint32_t kQsaPrepCores = kQsaPrepQHeads + 2U * kQsaPrepKvHeads;  // 20 (16 Q + 2 K + 2 V)
+constexpr std::uint32_t kQsaPrepRopeStartTile = 6;                                 // cols 192..255
+constexpr std::uint32_t kQsaPrepKvRowsCount = kQsaPrepKvHeads * kQsaPrepRows;      // 64
+constexpr std::uint32_t kQsaPrepCores = kQsaPrepQHeads + 2U * kQsaPrepKvHeads;     // 20 (16 Q + 2 K + 2 V)
+constexpr std::uint32_t kQsaPrepMergedCores = kQsaPrepCores + kQsaIndexPrepCores;  // 25 (+ 4 IxQ + 1 IxK)
 
 // Per-CB sizes in bytes (shared between plan budget computation and ProgramDescriptor CB setup).
 struct QsaPrepCbBytes {
@@ -79,6 +81,20 @@ struct QsaPrepTensorMeta {
     std::uintptr_t buffer_id = 0;
 };
 
+struct QsaPrepIndexInputMeta {
+    QsaPrepTensorMeta ix_qk;
+    QsaPrepTensorMeta ix_q_norm;
+    QsaPrepTensorMeta ix_k_norm;
+    QsaPrepTensorMeta pool_positions;
+    QsaPrepTensorMeta pool_sources;
+    QsaPrepTensorMeta pooled_rows;
+    QsaPrepTensorMeta tail_rows;
+    QsaPrepTensorMeta ix_q16_out;
+    QsaPrepTensorMeta tail_state;
+    QsaPrepTensorMeta pooled_state;
+    bool round_mean_bf16 = false;
+};
+
 struct QsaPrepInputMeta {
     QsaPrepTensorMeta q;
     QsaPrepTensorMeta k;
@@ -95,6 +111,7 @@ struct QsaPrepInputMeta {
     QsaPrepTensorMeta k_state;
     QsaPrepTensorMeta v_state;
     std::optional<QsaPrepTensorMeta> live_rows_table;
+    std::optional<QsaPrepIndexInputMeta> index;
     std::uint32_t grid_x = 11;
     std::uint32_t grid_y = 10;
 };
@@ -112,6 +129,7 @@ struct QsaPrepPlan {
     std::uint64_t q_cb_bytes = 0;
     std::uint64_t k_cb_bytes = 0;
     std::uint64_t v_cb_bytes = 0;
+    std::optional<QsaIndexPrepPlan> index;
 };
 
 // Validates all tensor contracts, aliasing, config, and compute grid, and produces the 20-core plan.

@@ -6,12 +6,12 @@ import pytest
 from ttiom.perf.qsa_constant_fill import compare_gathers, main
 
 
-def campaign(root, a=10, b=10, stream=False):
+def campaign(root, a=10, b=10, stream=False, merged_prep=False):
     o_proj = ("DenseStream",) if stream else ("InterleavedToSharded", "Matmul", "ShardedToInterleaved")
+    prep = ("QsaPrep",) if merged_prep else ("QsaPrep", "QsaIndexPrep")
     names = (
         "QsaProj",
-        "QsaPrep",
-        "QsaIndexPrep",
+        *prep,
         "QsaScan",
         "QsaTopk",
         "QsaAttentionGroups",
@@ -123,7 +123,12 @@ def test_rejects_mixed_handover(tmp_path):
 def test_accepts_stream_mixer_o_proj_and_rejects_mixed_sequences(tmp_path):
     stream_runs = campaign(tmp_path / "stream", a=10, b=10.2, stream=True)
     assert main(stream_runs) == 0
+    merged_runs = campaign(tmp_path / "merged", a=10, b=10.2, stream=True, merged_prep=True)
+    assert main(merged_runs) == 0
     legacy_runs = campaign(tmp_path / "legacy", a=10, b=10.2, stream=False)
     mixed = [stream_runs[0], *legacy_runs[1:]]
     with pytest.raises(ValueError, match="mixed"):
         main(mixed)
+    mixed_merged = [merged_runs[0], *stream_runs[1:]]
+    with pytest.raises(ValueError, match="mixed"):
+        main(mixed_merged)

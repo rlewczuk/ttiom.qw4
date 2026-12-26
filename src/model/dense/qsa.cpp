@@ -46,7 +46,6 @@
 #include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
 #include "ttiom/ops/qsa_index_list.hpp"
-#include "ttiom/ops/qsa_index_prep.hpp"
 #include "ttiom/ops/qsa_out_gate.hpp"
 #include "ttiom/ops/qsa_prep.hpp"
 #include "ttiom/ops/qsa_proj.hpp"
@@ -647,27 +646,22 @@ public:
                 state_.k(i),
                 state_.v(i),
                 ops::QsaPrepConfig{.eps = eps_},
-                live_rows);
+                live_rows,
+                ops::QsaPrepIndexArgs{
+                    .ix_qk = qk_,
+                    .ix_q_norm = c.ix_q,
+                    .ix_k_norm = c.ix_k,
+                    .pool_positions = t.tensor(kPoolPositions),
+                    .pool_sources = t.tensor(kPoolSources),
+                    .pooled_rows = t.tensor(kPooledRows),
+                    .tail_rows = t.tensor(kTailRows),
+                    .ix_q16_out = ix_q16_,
+                    .tail_state = state_.tail(i),
+                    .pooled_state = state_.pooled(i),
+                    .round_mean_bf16 = !ix32_,
+                });
             env_.point("qsa.q", layer, q_normed_);
             env_.point("indexer.qk", layer, qk_);
-            ops::qsa_index_prep(
-                qk_,
-                c.ix_q,
-                c.ix_k,
-                rope_->hi.cos,
-                rope_->hi.sin,
-                rope_->lo->cos,
-                rope_->lo->sin,
-                t.tensor(kPositions),
-                t.tensor(kPoolPositions),
-                t.tensor(kPoolSources),
-                t.tensor(kPooledRows),
-                t.tensor(kTailRows),
-                ix_q16_,
-                state_.tail(i),
-                state_.pooled(i),
-                ops::QsaIndexPrepConfig{.eps = eps_, .round_mean_bf16 = !ix32_},
-                live_rows);
         } else {
             if (qsa_fused_decode_) {
                 ensure_unfused_prep_scratch();
