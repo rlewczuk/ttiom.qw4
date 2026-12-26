@@ -22,8 +22,10 @@ void kernel_main() {
     constexpr uint32_t SEM_X = get_compile_time_arg_val(10);
     constexpr uint32_t SEM_H = get_compile_time_arg_val(11);
     constexpr uint32_t WRITE_NOC = get_compile_time_arg_val(12);
+    constexpr uint32_t WAIT_GATE_SEM = get_compile_time_arg_val(13);
+    constexpr uint32_t SEM_GATE = get_compile_time_arg_val(14);
 
-    constexpr auto x_args = TensorAccessorArgs<13>();
+    constexpr auto x_args = TensorAccessorArgs<15>();
     constexpr auto gate_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<gate_args.next_compile_time_args_offset()>();
     constexpr auto live_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
@@ -37,10 +39,12 @@ void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(2);
     const uint32_t live_addr = get_arg_val<uint32_t>(3);
     const uint32_t cid = get_arg_val<uint32_t>(4);
-    // Runtime args 5..20: packed (x<<16 | y) of the 16 worker cores (indexed by peer cid 0..15).
-    // Runtime args 21..36: packed (x<<16 | y) of the 16 x_shard cores (when X_IS_L1_SHARDED == 1),
-    //                      or fanout tree dsts (when X_IS_L1_SHARDED == 0: arg 21 = n_dsts, 22.. = dst x,y).
-    // Runtime arg 37: packed (x<<16 | y) of target out_shard core for this cid (when OUT_MODE == 2).
+    // Runtime args 0..4: x_addr, gate_addr, out_addr, live_addr, cid.
+    // Runtime arg 5 (when X_IS_L1_SHARDED == 1): packed (x<<16 | y) of target out_shard core (when OUT_MODE == 2).
+    // Runtime args 5..20 (when X_IS_L1_SHARDED == 0): fanout tree dsts (arg 5 = n_dsts, 6.. = dst x,y).
+    // Runtime arg 21 (when X_IS_L1_SHARDED == 0): packed (x<<16 | y) of target out_shard core (when OUT_MODE == 2).
+    // Common runtime args 0..15: packed (x<<16 | y) of the 16 worker cores (indexed by peer cid 0..15).
+    // Common runtime args 16..31 (when X_IS_L1_SHARDED == 1): packed (x<<16 | y) of the 16 x_shard cores.
 
     DeviceZoneScopedN("expert_shared_wr");
 
@@ -68,7 +72,7 @@ void kernel_main() {
             constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
             for (uint32_t step = 0; step < 16U; ++step) {
                 const uint32_t s = (cid + step) & 15U;
-                const uint32_t pxy = get_arg_val<uint32_t>(21U + s);
+                const uint32_t pxy = get_common_arg_val<uint32_t>(16U + s);
                 const uint32_t sx = pxy >> 16U;
                 const uint32_t sy = pxy & 0xFFFFU;
                 const uint32_t dst_shard = x_dst_base + s * kXShardBytes;
@@ -81,7 +85,7 @@ void kernel_main() {
         } else {
             for (uint32_t step = 0; step < 16U; ++step) {
                 const uint32_t s = (cid + step) & 15U;
-                const uint32_t pxy = get_arg_val<uint32_t>(21U + s);
+                const uint32_t pxy = get_common_arg_val<uint32_t>(16U + s);
                 const uint64_t src = get_noc_addr(pxy >> 16U, pxy & 0xFFFFU, x_addr, WRITE_NOC);
                 noc_async_read(src, x_dst_base + s * kXShardBytes, kXShardBytes, WRITE_NOC);
             }
@@ -100,9 +104,9 @@ void kernel_main() {
             noc_semaphore_wait(sem_x, 1U);
             noc_semaphore_set(sem_x, 0U);
         }
-        const uint32_t n_dsts = get_arg_val<uint32_t>(21U);
+        const uint32_t n_dsts = get_arg_val<uint32_t>(5U);
         for (uint32_t d = 0; d < n_dsts; ++d) {
-            const uint32_t pxy = get_arg_val<uint32_t>(22U + d);
+            const uint32_t pxy = get_arg_val<uint32_t>(6U + d);
             const uint32_t dx = pxy >> 16U;
             const uint32_t dy = pxy & 0xFFFFU;
             noc_async_write(x_dst_base, get_noc_addr(dx, dy, x_dst_base, WRITE_NOC), 64U * kBf16TileBytes, WRITE_NOC);
@@ -114,13 +118,23 @@ void kernel_main() {
     }
     cb_push_back(CB_X, 64U);
 
-    // 2. Read shared_gate (1 FP32 tile) into CB_GATE_IN while TRISC runs Phase 1, and broadcast col 0 across cols.
-    cb_reserve_back(CB_GATE_IN, 1U);
-    {
+    auto read_shared_gate = [&]() {
+        if constexpr (WAIT_GATE_SEM != 0U) {
+            const uint32_t sem_gate_addr = get_semaphore(SEM_GATE);
+            auto* sem_gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_gate_addr);
+            noc_semaphore_wait(sem_gate, 1U);
+            noc_semaphore_set(sem_gate, 0U);
+        }
+        cb_reserve_back(CB_GATE_IN, 1U);
         const uint32_t g_ptr = get_write_ptr(CB_GATE_IN);
         const auto gate_acc = TensorAccessor(gate_args, gate_addr, kFp32TileBytes);
-        noc_async_read_page(0U, gate_acc, g_ptr, 0, WRITE_NOC);
+        if (m_live <= 4U) {
+            noc_async_read(gate_acc.get_noc_addr(0U), g_ptr, 256U, WRITE_NOC);
+        } else {
+            noc_async_read_page(0U, gate_acc, g_ptr, 0, WRITE_NOC);
+        }
         noc_async_read_barrier(WRITE_NOC);
+        invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* g_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(g_ptr);
         const uint32_t rows = (m_live <= 4U) ? 4U : 32U;
         for (uint32_t r = 0U; r < rows; ++r) {
@@ -134,34 +148,41 @@ void kernel_main() {
                 g_words[right_base + c] = val;
             }
         }
-    }
-    cb_push_back(CB_GATE_IN, 1U);
+        cb_push_back(CB_GATE_IN, 1U);
+    };
+
+    auto all_gather_h = [&]() {
+        cb_wait_front(CB_H_LOCAL, 1U);
+        const uint32_t h_src = get_read_ptr(CB_H_LOCAL);
+        cb_reserve_back(CB_H, 16U);
+        const uint32_t h_dst_base = get_write_ptr(CB_H);
+        const uint32_t sem_h_addr = get_semaphore(SEM_H);
+        auto* sem_h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h_addr);
+
+        const uint32_t h_xfer_bytes = (m_live <= 4U) ? (kBf16TileBytes / 2U) : kBf16TileBytes;
+        for (uint32_t step = 0; step < 16U; ++step) {
+            const uint32_t peer = (cid + step) & 15U;
+            const uint32_t pxy = get_common_arg_val<uint32_t>(peer);
+            const uint32_t dx = pxy >> 16U;
+            const uint32_t dy = pxy & 0xFFFFU;
+            const uint64_t dst = get_noc_addr(dx, dy, h_dst_base + cid * kBf16TileBytes, WRITE_NOC);
+            noc_async_write_one_packet(h_src, dst, h_xfer_bytes, WRITE_NOC);
+            if (peer != cid) {
+                noc_semaphore_inc(get_noc_addr(dx, dy, sem_h_addr, WRITE_NOC), 1U, WRITE_NOC);
+            }
+        }
+        noc_async_write_barrier(WRITE_NOC);
+        noc_semaphore_wait(sem_h, 15U);
+        noc_semaphore_set(sem_h, 0U);
+        cb_pop_front(CB_H_LOCAL, 1U);
+        cb_push_back(CB_H, 16U);
+    };
+
+    // 2. Read shared_gate (1 FP32 tile; 256 B fast path for m_live <= 4) into CB_GATE_IN while TRISC runs Phase 1.
+    read_shared_gate();
 
     // 3. All-gather h (16 BF16 tiles) across all 16 worker cores into CB_H.
-    cb_wait_front(CB_H_LOCAL, 1U);
-    const uint32_t h_src = get_read_ptr(CB_H_LOCAL);
-    cb_reserve_back(CB_H, 16U);
-    const uint32_t h_dst_base = get_write_ptr(CB_H);
-    const uint32_t sem_h_addr = get_semaphore(SEM_H);
-    auto* sem_h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h_addr);
-
-    const uint32_t h_xfer_bytes = (m_live <= 4U) ? (kBf16TileBytes / 2U) : kBf16TileBytes;
-    for (uint32_t step = 0; step < 16U; ++step) {
-        const uint32_t peer = (cid + step) & 15U;
-        const uint32_t pxy = get_arg_val<uint32_t>(5U + peer);
-        const uint32_t dx = pxy >> 16U;
-        const uint32_t dy = pxy & 0xFFFFU;
-        const uint64_t dst = get_noc_addr(dx, dy, h_dst_base + cid * kBf16TileBytes, WRITE_NOC);
-        noc_async_write_one_packet(h_src, dst, h_xfer_bytes, WRITE_NOC);
-        if (peer != cid) {
-            noc_semaphore_inc(get_noc_addr(dx, dy, sem_h_addr, WRITE_NOC), 1U, WRITE_NOC);
-        }
-    }
-    noc_async_write_barrier(WRITE_NOC);
-    noc_semaphore_wait(sem_h, 15U);
-    noc_semaphore_set(sem_h, 0U);
-    cb_pop_front(CB_H_LOCAL, 1U);
-    cb_push_back(CB_H, 16U);
+    all_gather_h();
 
     // 4. Write out (4 FP32 tiles) if not zero-copy sharded L1.
     if constexpr (OUT_MODE == 0U) {
@@ -173,17 +194,18 @@ void kernel_main() {
             cb_pop_front(CB_OUT, 1U);
         }
     } else if constexpr (OUT_MODE == 2U) {
-        const uint32_t pxy = get_arg_val<uint32_t>(37U);
+        constexpr uint32_t kOutShardArgIdx = (X_IS_L1_SHARDED != 0U) ? 5U : 21U;
+        const uint32_t pxy = get_arg_val<uint32_t>(kOutShardArgIdx);
         const uint32_t dx = pxy >> 16U;
         const uint32_t dy = pxy & 0xFFFFU;
+        const uint32_t out_base = get_read_ptr(CB_OUT);
         for (uint32_t j = 0; j < 4U; ++j) {
-            cb_wait_front(CB_OUT, 1U);
+            cb_wait_front(CB_OUT, j + 1U);
             const uint64_t dst = get_noc_addr(dx, dy, out_addr + j * kFp32TileBytes, WRITE_NOC);
-            noc_async_write_one_packet(get_read_ptr(CB_OUT), dst, kFp32TileBytes, WRITE_NOC);
-            noc_async_writes_flushed(WRITE_NOC);
-            cb_pop_front(CB_OUT, 1U);
+            noc_async_write_one_packet(out_base + j * kFp32TileBytes, dst, kFp32TileBytes, WRITE_NOC);
         }
         noc_async_write_barrier(WRITE_NOC);
+        cb_pop_front(CB_OUT, 4U);
     }
 
     noc_async_atomic_barrier(WRITE_NOC);

@@ -643,7 +643,8 @@ ProgramDescriptor make_expert_shared_descriptor(
     const ExpertSharedConfig& cfg,
     std::optional<Tensor> live_rows_table,
     std::optional<std::vector<CoreCoord>> override_cores,
-    const ExpertSharedScales& scales) {
+    const ExpertSharedScales& scales,
+    bool wait_gate_sem) {
     const ValidatedExpertShared v = validate_expert_shared_args(
         x, w_gate, w_up, w_down, shared_gate, out, cfg, live_rows_table, override_cores, scales);
     auto* dev = x.device();
@@ -712,6 +713,13 @@ ProgramDescriptor make_expert_shared_descriptor(
         .id = kSemX, .core_type = tt::CoreType::WORKER, .core_ranges = core_set, .initial_value = 0U});
     desc.semaphores.push_back(SemaphoreDescriptor{
         .id = kSemH, .core_type = tt::CoreType::WORKER, .core_ranges = core_set, .initial_value = 0U});
+    if (wait_gate_sem) {
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = kExpertSharedGateSem,
+            .core_type = tt::CoreType::WORKER,
+            .core_ranges = core_set,
+            .initial_value = 0U});
+    }
 
     // Reader kernel (NCRISC, NOC_0).
     KernelDescriptor rd;
@@ -769,7 +777,9 @@ ProgramDescriptor make_expert_shared_descriptor(
         plan.m_live,
         kSemX,
         kSemH,
-        kWriteNoc};
+        kWriteNoc,
+        wait_gate_sem ? 1U : 0U,
+        kExpertSharedGateSem};
     TensorAccessorArgs(*x.buffer()).append_to(wr.compile_time_args);
     TensorAccessorArgs(*shared_gate.buffer()).append_to(wr.compile_time_args);
     TensorAccessorArgs(*out.buffer()).append_to(wr.compile_time_args);
@@ -809,6 +819,16 @@ ProgramDescriptor make_expert_shared_descriptor(
     Buffer* wus_buf = is_q8 ? scales.w_up_scales->buffer() : nullptr;
     Buffer* wds_buf = is_q8 ? scales.w_down_scales->buffer() : nullptr;
 
+    wr.common_runtime_args.reserve(x_info.is_l1 ? 2U * kExpertSharedTotalCores : kExpertSharedTotalCores);
+    for (std::uint32_t p = 0; p < kExpertSharedTotalCores; ++p) {
+        wr.common_runtime_args.push_back(worker_xy[p]);
+    }
+    if (x_info.is_l1) {
+        for (std::uint32_t s = 0; s < kExpertSharedTotalCores; ++s) {
+            wr.common_runtime_args.push_back(x_shard_xy[s]);
+        }
+    }
+
     for (std::uint32_t cid = 0; cid < kExpertSharedTotalCores; ++cid) {
         const CoreCoord c = plan.cores[cid];
         if (is_q8) {
@@ -820,7 +840,7 @@ ProgramDescriptor make_expert_shared_descriptor(
         mm.runtime_args.emplace_back(c, std::vector<std::uint32_t>{});
 
         std::vector<std::variant<std::uint32_t, Buffer*>> wargs;
-        wargs.reserve(38U);
+        wargs.reserve(x_info.is_l1 ? 6U : 22U);
         wargs.emplace_back(x_buf);
         wargs.emplace_back(g_buf);
         wargs.emplace_back(o_buf);
@@ -830,19 +850,12 @@ ProgramDescriptor make_expert_shared_descriptor(
             wargs.emplace_back(0U);
         }
         wargs.emplace_back(cid);
-        for (std::uint32_t p = 0; p < kExpertSharedTotalCores; ++p) {
-            wargs.emplace_back(worker_xy[p]);
-        }
-        if (x_info.is_l1) {
-            for (std::uint32_t s = 0; s < kExpertSharedTotalCores; ++s) {
-                wargs.emplace_back(x_shard_xy[s]);
-            }
-        } else {
+        if (!x_info.is_l1) {
             wargs.emplace_back(static_cast<std::uint32_t>(fanout[cid].size()));
             for (const std::uint32_t dst : fanout[cid]) {
                 wargs.emplace_back(worker_xy[dst]);
             }
-            while (wargs.size() < 37U) {
+            while (wargs.size() < 21U) {
                 wargs.emplace_back(0U);
             }
         }

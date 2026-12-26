@@ -13,6 +13,7 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/route_topk.hpp"
 
 namespace ttiom::ops {
 
@@ -83,5 +84,41 @@ void router_proj(
     const RouterProjConfig& cfg = {},
     std::optional<ttnn::Tensor> live_rows_table = std::nullopt,  // [1] UINT32 RM DRAM ("live_rows")
     std::optional<ttnn::Tensor> logits_out = std::nullopt);      // optional [1,1,32,256] FP32 TILE
+
+// Single-dispatch split-K router projection + FP32 softmax + fused L1 exact top-8 routing (16 Direct16c cores).
+// Eliminates DRAM probs round-trip and separate RouteTopk launch on Fast-path Layers (m_live_cap in [1, 16]).
+void router_proj_topk(
+    const ttnn::Tensor& x,                // [1,1,32,2048] BF16 TILE (Direct16c L1 or DRAM)
+    const ttnn::Tensor& w_packed,         // packed [1,1,288,2048] BF16 or BFP8_b TILE (DRAM)
+    const ttnn::Tensor& shared_gate_out,  // [1,1,32,1] FP32 TILE (DRAM or L1 INTERLEAVED)
+    const ttnn::Tensor& live_rows,        // [1] UINT32 ROW_MAJOR DRAM ("live_rows")
+    const ttnn::Tensor& slot_map,         // [41, 256] UINT16 ROW_MAJOR DRAM
+    const ttnn::Tensor& eligibility,      // [41] UINT32 ROW_MAJOR DRAM
+    const ttnn::Tensor& picks_out,        // [41, m_live_cap, 16] UINT32 ROW_MAJOR DRAM
+    const std::optional<RouteTopkBTable>& b_tables = std::nullopt,
+    const RouterProjConfig& proj_cfg = {},
+    const RouteTopkConfig& route_cfg = {});
+
+// Disjoint 32-core concurrent op: runs router_proj_topk on 16 Direct16c cores and expert_shared on
+// 16 disjoint cores inside a single trace-safe, program-cache-safe ProgramDescriptor.
+// Reducer 8 writes shared_gate_out and signals kExpertSharedGateSem on all 16 expert_shared cores.
+void router_proj_topk_with_shared(
+    const ttnn::Tensor& x,                // [1,1,32,2048] BF16 TILE (Direct16c L1 or DRAM)
+    const ttnn::Tensor& w_packed,         // packed [1,1,288,2048] BF16 or BFP8_b TILE (DRAM)
+    const ttnn::Tensor& shared_gate_out,  // [1,1,32,1] FP32 TILE (DRAM or L1 INTERLEAVED)
+    const ttnn::Tensor& live_rows,        // [1] UINT32 ROW_MAJOR DRAM ("live_rows")
+    const ttnn::Tensor& slot_map,         // [41, 256] UINT16 ROW_MAJOR DRAM
+    const ttnn::Tensor& eligibility,      // [41] UINT32 ROW_MAJOR DRAM
+    const ttnn::Tensor& picks_out,        // [41, m_live_cap, 16] UINT32 ROW_MAJOR DRAM
+    const ttnn::Tensor& shared_x,         // [1,1,32,2048] BF16 TILE (may alias x)
+    const ttnn::Tensor& w_shared_gate,
+    const ttnn::Tensor& w_shared_up,
+    const ttnn::Tensor& w_shared_down,
+    const ttnn::Tensor& shared_out,  // [1,1,32,2048] FP32 TILE (Direct16c L1 or DRAM)
+    const std::optional<RouteTopkBTable>& b_tables = std::nullopt,
+    const RouterProjConfig& proj_cfg = {},
+    const RouteTopkConfig& route_cfg = {},
+    const ExpertSharedConfig& shared_cfg = {},
+    const ExpertSharedScales& shared_scales = {});
 
 }  // namespace ttiom::ops

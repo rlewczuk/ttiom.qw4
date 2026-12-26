@@ -2502,4 +2502,196 @@ TEST_SUITE("device") {
         REQUIRE(y_ov.size() == y_ref.size());
         CHECK(std::memcmp(y_ov.data(), y_ref.data(), 2048U * sizeof(float)) == 0);
     }
+
+    TEST_CASE("segment_ab: fused router_proj_topk[_with_shared] matches point-capture fallback bitwise at M_live=4") {
+        t::Fixture& f = t::Fixture::get({.layers = {0}, .top = false, .sessions = 12, .moe_fast_path = true});
+        t::Driver d(f, "s1", 0);
+        const std::array<std::int32_t, 4> sess_a = {0, 1, 2, 3};
+        const std::array<std::int32_t, 4> sess_b = {4, 5, 6, 7};
+        const std::array<std::int32_t, 4> sess_c = {8, 9, 10, 11};
+        const std::array<std::int64_t, 4> pos = {0, 0, 0, 0};
+        const std::array<ttiom::dense::Mode, 4> modes = {
+            ttiom::dense::Mode::Decode,
+            ttiom::dense::Mode::Decode,
+            ttiom::dense::Mode::Decode,
+            ttiom::dense::Mode::Decode};
+        const auto make_step = [&](const std::array<std::int32_t, 4>& s) {
+            return ttiom::dense::Step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = std::span(d.golden().tokens()).first(4),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::None,
+                .sessions = s,
+                .positions = pos,
+                .modes = modes};
+        };
+        const ttiom::dense::Step step_a = make_step(sess_a);
+        const ttiom::dense::Step step_b = make_step(sess_b);
+        const ttiom::dense::Step step_c = make_step(sess_c);
+
+        struct MultiRowProbeMoe final : ttiom::dense::MoeHook {
+            bool prefer_route = true;
+            int hot_calls = 0;
+            int hot_with_shared = 0;
+            ttnn::Tensor slot_map, eligibility, picks_out, idx, gw;
+
+            MultiRowProbeMoe() {
+                auto& dev = device();
+                std::vector<std::uint16_t> sm(41U * 256U);
+                for (std::size_t i = 0; i < sm.size(); ++i) {
+                    sm[i] = static_cast<std::uint16_t>((i * 7U) % 256U);
+                }
+                const auto rm_spec = [](ttnn::DataType dt, std::vector<std::uint32_t> s) {
+                    return tt::tt_metal::TensorSpec(
+                        ttnn::Shape(std::move(s)),
+                        tt::tt_metal::TensorLayout(
+                            dt, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+                };
+                slot_map = ttnn::Tensor::from_vector(sm, rm_spec(ttnn::DataType::UINT16, {41, 256}), &dev);
+                eligibility = ttnn::Tensor::from_vector(
+                    std::vector<std::uint32_t>(41U, 1U), rm_spec(ttnn::DataType::UINT32, {41}), &dev);
+                picks_out = ttnn::Tensor::from_vector(
+                    std::vector<std::uint32_t>(41U * 4U * 16U, 0U), rm_spec(ttnn::DataType::UINT32, {41, 4, 16}), &dev);
+                idx = ttnn::Tensor::from_vector(
+                    std::vector<std::uint16_t>(32U, 0xFFFFU), rm_spec(ttnn::DataType::UINT16, {1, 1, 1, 32}), &dev);
+                gw = ttnn::Tensor::from_vector(
+                    std::vector<float>(32U * 32U, 0.0f),
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 32, 32, 1}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::FLOAT32,
+                            tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                            tt::tt_metal::MemoryConfig{})),
+                    &dev);
+            }
+
+            int route(const ttiom::dense::MoeInput&) override { return 3; }
+            int variants(int) const override { return 4; }
+            bool supports_concurrent_shared(int, int v) const override { return v > 0; }
+            bool prefers_route_topk_shared(int, int v) const override { return prefer_route && v > 0; }
+            std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int, int) const override {
+                return ttiom::dense::FastPathBindings{
+                    .slot_map = &slot_map,
+                    .eligibility = &eligibility,
+                    .picks_out = &picks_out,
+                    .b_table = ttiom::ops::RouteTopkBTable{.idx = idx, .group_weights = gw},
+                };
+            }
+            void hot(const ttiom::dense::MoeDeviceInput& in) override {
+                ++hot_calls;
+                if (in.shared_expert != nullptr) {
+                    ++hot_with_shared;
+                }
+            }
+            void cold(const ttiom::dense::MoeInput&) override {}
+            void combine(const ttiom::dense::MoeDeviceInput&, ttnn::Tensor&) override {}
+        };
+
+        struct ProbsCaptureSink final : ttiom::dense::PointSink {
+            int probs_captured = 0;
+            void step_begin(const ttiom::dense::Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            bool preserves_fused_path() const override { return true; }
+            bool wants(std::string_view name) const override { return name == "router.probs"; }
+            void at_point(std::string_view name, int, ttnn::Tensor&, int, const ttiom::dense::PointMap*) override {
+                if (name == "router.probs") {
+                    ++probs_captured;
+                }
+            }
+            void step_end() override {}
+        };
+
+        std::vector<std::uint32_t> picks_fb, picks_fused32, picks_fused16;
+        std::vector<std::uint16_t> idx_fb, idx_fused32, idx_fused16;
+        std::vector<float> gw_fb, gw_fused32, gw_fused16, y_fb, y_fused32, y_fused16;
+
+        // 1. Point-capture fallback (wants router.probs): router_proj + route_topk_with_shared.
+        MultiRowProbeMoe fb_moe;
+        ProbsCaptureSink sink;
+        {
+            t::Driver d1(f, "s1", 0);
+            (void)d1.run_step(step_a, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                auto& senv = c.driver.env(t::kDecodeR);
+                const auto saved_pts = senv.points;
+                senv.points = &sink;
+                c.program.env().moe = &fb_moe;
+                c.driver.moe_hook = &fb_moe;
+                c.write(b.e0, c.golden_padded("ffn.x"));
+                c.program.segment_ab(0, c.driver.hooks(t::kDecodeR), /*variant=*/3);
+                finish();
+                picks_fb = fb_moe.picks_out.to_vector<std::uint32_t>();
+                idx_fb = fb_moe.idx.to_vector<std::uint16_t>();
+                gw_fb = fb_moe.gw.to_vector<float>();
+                y_fb = (b.handoff.shared_y_writes_l1 && b.shared_y_l1.has_value())
+                           ? t::read_floats(ttnn::to_memory_config(*b.shared_y_l1, tt::tt_metal::MemoryConfig{}))
+                           : t::read_floats(b.shared_y);
+                senv.points = saved_pts;
+            });
+        }
+        CHECK(sink.probs_captured == 1);
+        CHECK(fb_moe.hot_with_shared == 0);
+
+        // 2. Fused 32-core router_proj_topk_with_shared (points == nullptr, prefer_route = true).
+        MultiRowProbeMoe fused32_moe;
+        {
+            t::Driver d2(f, "s1", 0);
+            (void)d2.run_step(step_b, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                auto& senv = c.driver.env(t::kDecodeR);
+                const auto saved_pts = senv.points;
+                senv.points = nullptr;
+                c.program.env().moe = &fused32_moe;
+                c.driver.moe_hook = &fused32_moe;
+                c.write(b.e0, c.golden_padded("ffn.x"));
+                c.program.segment_ab(0, c.driver.hooks(t::kDecodeR), /*variant=*/3);
+                finish();
+                picks_fused32 = fused32_moe.picks_out.to_vector<std::uint32_t>();
+                idx_fused32 = fused32_moe.idx.to_vector<std::uint16_t>();
+                gw_fused32 = fused32_moe.gw.to_vector<float>();
+                y_fused32 = (b.handoff.shared_y_writes_l1 && b.shared_y_l1.has_value())
+                                ? t::read_floats(ttnn::to_memory_config(*b.shared_y_l1, tt::tt_metal::MemoryConfig{}))
+                                : t::read_floats(b.shared_y);
+                senv.points = saved_pts;
+            });
+        }
+        CHECK(fused32_moe.hot_with_shared == 0);
+
+        // 3. Fused 16-core router_proj_topk + standalone shared_expert (MXFP4 mode: prefer_route = false).
+        MultiRowProbeMoe fused16_moe;
+        fused16_moe.prefer_route = false;
+        {
+            t::Driver d3(f, "s1", 0);
+            (void)d3.run_step(step_c, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                auto& senv = c.driver.env(t::kDecodeR);
+                const auto saved_pts = senv.points;
+                senv.points = nullptr;
+                c.program.env().moe = &fused16_moe;
+                c.driver.moe_hook = &fused16_moe;
+                c.write(b.e0, c.golden_padded("ffn.x"));
+                c.program.segment_ab(0, c.driver.hooks(t::kDecodeR), /*variant=*/3);
+                c.program.slots().shared_expert->run(0);
+                finish();
+                picks_fused16 = fused16_moe.picks_out.to_vector<std::uint32_t>();
+                idx_fused16 = fused16_moe.idx.to_vector<std::uint16_t>();
+                gw_fused16 = fused16_moe.gw.to_vector<float>();
+                y_fused16 = (b.handoff.shared_y_writes_l1 && b.shared_y_l1.has_value())
+                                ? t::read_floats(ttnn::to_memory_config(*b.shared_y_l1, tt::tt_metal::MemoryConfig{}))
+                                : t::read_floats(b.shared_y);
+                senv.points = saved_pts;
+            });
+        }
+        CHECK(fused16_moe.hot_with_shared == 1);
+
+        CHECK(picks_fused32 == picks_fb);
+        CHECK(idx_fused32 == idx_fb);
+        CHECK(std::memcmp(gw_fused32.data(), gw_fb.data(), gw_fb.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(y_fused32.data(), y_fb.data(), 4U * 2048U * sizeof(float)) == 0);
+
+        CHECK(picks_fused16 == picks_fb);
+        CHECK(idx_fused16 == idx_fb);
+        CHECK(std::memcmp(gw_fused16.data(), gw_fb.data(), gw_fb.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(y_fused16.data(), y_fb.data(), 4U * 2048U * sizeof(float)) == 0);
+    }
 }

@@ -1372,4 +1372,38 @@ TEST_SUITE("device") {
 
         trace::release_trace(&dev, tid);
     }
+
+    TEST_CASE("make_expert_shared_descriptor wait_gate_sem adds kSemGate semaphore and compile-time arg") {
+        auto& dev = ttiom::test::dense::device();
+        SharedFixture fx(dev);
+        Tensor out_l1 = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH}, Layout::TILE, fx.l1_fp32_mc);
+        Tensor live = upload_live_rows(dev, 1U);
+
+        const auto desc_default = ops::make_expert_shared_descriptor(
+            fx.x_l1, fx.wg_bf16_packed, fx.wu_bf16_packed, fx.wd_bf16_packed, fx.gate_1col, out_l1, {}, live);
+        CHECK(desc_default.semaphores.size() == 2U);
+        REQUIRE(desc_default.kernels.size() == 3U);
+        REQUIRE(desc_default.kernels[2].compile_time_args.size() > 14U);
+        CHECK(desc_default.kernels[2].compile_time_args[13] == 0U);
+
+        const auto desc_wait = ops::make_expert_shared_descriptor(
+            fx.x_l1,
+            fx.wg_bf16_packed,
+            fx.wu_bf16_packed,
+            fx.wd_bf16_packed,
+            fx.gate_1col,
+            out_l1,
+            {},
+            live,
+            std::nullopt,
+            {},
+            /*wait_gate_sem=*/true);
+        REQUIRE(desc_wait.semaphores.size() == 3U);
+        CHECK(desc_wait.semaphores[2].id == ops::kExpertSharedGateSem);
+        CHECK(desc_wait.semaphores[2].initial_value == 0U);
+        REQUIRE(desc_wait.kernels.size() == 3U);
+        REQUIRE(desc_wait.kernels[2].compile_time_args.size() > 14U);
+        CHECK(desc_wait.kernels[2].compile_time_args[13] == 1U);
+        CHECK(desc_wait.kernels[2].compile_time_args[14] == ops::kExpertSharedGateSem);
+    }
 }

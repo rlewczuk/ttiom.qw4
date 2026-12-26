@@ -175,6 +175,72 @@ public:
     }
 
     bool run_fast(int layer, const dense::ConcurrentSharedExpert* shared = nullptr) override {
+        const auto R = static_cast<std::uint32_t>(env_.R);
+        const ttiom::dense::PointSink* points = env_.shape.points;
+        const bool want_router_points =
+            points != nullptr && (points->wants("router.logits") || points->wants("router.probs"));
+        const bool has_active_row = env_.tables.contains("active_row");
+        if (R == kTile && env_.moe_fast_path && env_.moe != nullptr && fused_mode_ && !env_.gr_points_active() &&
+            !has_active_row && !want_router_points && packed_w_.contains(layer) && env_.tables.contains("live_rows")) {
+            const int variant = env_.shape.variant >= 1 ? env_.shape.variant : 1;
+            const auto m_live_cap = static_cast<std::uint32_t>(dense::fast_path_cap(variant));
+            std::optional<dense::FastPathBindings> b = env_.moe->fast_path_bindings(layer, variant);
+            if (b.has_value()) {
+                if (b->b_table.has_value()) {
+                    b->b_table->clear_unused_rows = true;
+                }
+                const ttnn::Tensor& input = env_.buffers.ffn_x_l1.has_value() ? *env_.buffers.ffn_x_l1 : x_;
+                const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
+                const ttiom::ops::RouterProjConfig pcfg{.fidelity = tt::tt_metal::MathFidelity::HiFi4, .m_live = 1U};
+                const ttiom::ops::RouteTopkConfig rcfg{
+                    .layer = static_cast<std::uint32_t>(layer), .k = 8U, .m_live_cap = m_live_cap};
+                if (shared != nullptr) {
+                    ttiom::ops::ExpertSharedScales shared_scales;
+                    if (shared->w_gate_scales != nullptr) {
+                        shared_scales.w_gate_scales = *shared->w_gate_scales;
+                    }
+                    if (shared->w_up_scales != nullptr) {
+                        shared_scales.w_up_scales = *shared->w_up_scales;
+                    }
+                    if (shared->w_down_scales != nullptr) {
+                        shared_scales.w_down_scales = *shared->w_down_scales;
+                    }
+                    ttiom::ops::router_proj_topk_with_shared(
+                        input,
+                        packed_w_.at(layer),
+                        shared_gate_,
+                        live_rows,
+                        *b->slot_map,
+                        *b->eligibility,
+                        *b->picks_out,
+                        *shared->x,
+                        *shared->w_gate,
+                        *shared->w_up,
+                        *shared->w_down,
+                        *shared->out,
+                        b->b_table,
+                        pcfg,
+                        rcfg,
+                        {.fidelity = shared->fidelity,
+                         .m_live = shared->m_live,
+                         .weight_format = shared->weight_format},
+                        shared_scales);
+                    return true;
+                }
+                ttiom::ops::router_proj_topk(
+                    input,
+                    packed_w_.at(layer),
+                    shared_gate_,
+                    live_rows,
+                    *b->slot_map,
+                    *b->eligibility,
+                    *b->picks_out,
+                    b->b_table,
+                    pcfg,
+                    rcfg);
+                return false;
+            }
+        }
         project(layer);
         return route_topk(layer, shared);
     }

@@ -21,6 +21,7 @@ inline constexpr std::uint32_t kExpertSharedInter = 512U;
 inline constexpr std::uint32_t kExpertSharedBanks = 8U;
 inline constexpr std::uint32_t kExpertSharedCoresPerBank = 2U;
 inline constexpr std::uint32_t kExpertSharedTotalCores = kExpertSharedBanks * kExpertSharedCoresPerBank;
+inline constexpr std::uint32_t kExpertSharedGateSem = 2U;
 
 struct ExpertSharedConfig {
     std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;  // default: HiFi4 (bf16/q8), HiFi2 (bfp8_b)
@@ -78,7 +79,8 @@ tt::tt_metal::ProgramDescriptor make_expert_shared_descriptor(
     const ExpertSharedConfig& cfg = {},
     std::optional<ttnn::Tensor> live_rows_table = std::nullopt,
     std::optional<std::vector<tt::tt_metal::CoreCoord>> override_cores = std::nullopt,
-    const ExpertSharedScales& scales = {});
+    const ExpertSharedScales& scales = {},
+    bool wait_gate_sem = false);
 
 // Fused Shared Expert: out = fp32(down(bf16(silu(gate(x)) * up(x))) * sigmoid_accurate(shared_gate)).
 // Reads Direct16c L1 ffn_x_l1 or DRAM interleaved x; writes Direct16c L1 shared_y_l1 or DRAM interleaved out.
