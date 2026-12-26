@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,11 +23,13 @@
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "alloc_check.hpp"
+#include "dense/compute_config.hpp"
 #include "device_fixture.hpp"
 #include "ops/dense_stream/plan.hpp"
 #include "ops/qsa_proj/plan.hpp"
@@ -1590,5 +1593,71 @@ TEST_SUITE("device") {
             CHECK(rel_l2_selected_rows(read_row_major_fp32(out.v), ref_v, check_rows, 512U) < 5e-3);
             CHECK(rel_l2_selected_rows(read_row_major_fp32(out.ix_qk), ref_ix, check_rows, 640U) < 1e-3);
         }
+    }
+
+    TEST_CASE("decode R=32 Direct16c L1 IndexQK matches sequential matmul within tight FP32 bounds and DRAM bitwise") {
+        // Regression guard for 015-QW4-PERF/QSA-FUSED-LONG-L3-OVERLAP: qsa_proj IndexQK (BF16/HiFi4 on FP32
+        // Direct16c L1 attn_x32_l1) must match DRAM input bitwise (no L1 handoff error) and match sequential
+        // ttnn::matmul (HiFi4 FP32) within tight FP32 K-reduction bounds (observed max_abs 3.34e-6 at L3 pos 8222).
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        const auto& hw = shared_host_weights();
+
+        constexpr std::uint32_t R = 32U;
+        const std::vector<float> x_vals = make_random_floats(std::size_t{R} * kQsaProjK, 1301U, 0.5F);
+        const Tensor x_dram = upload_tile_tensor(dev, x_vals, R, kQsaProjK, DataType::FLOAT32);
+        const Tensor x_l1 = ttnn::to_memory_config(x_dram, gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32));
+
+        const auto w_qg = pack_qsa_weight_device(dev, info, QsaProjKind::QGate, hw.qg, DataType::BFLOAT16);
+        const auto w_k = pack_qsa_weight_device(dev, info, QsaProjKind::K, hw.k, DataType::BFLOAT16);
+        const auto w_v = pack_qsa_weight_device(dev, info, QsaProjKind::V, hw.v, DataType::BFLOAT16);
+        const auto w_ix = pack_qsa_weight_device(dev, info, QsaProjKind::IndexQK, hw.ix, DataType::BFLOAT16);
+        const Tensor w_ix_inter = upload_tile_tensor(dev, w_ix.deq, kQsaProjK, kQsaProjIndexQKN, DataType::BFLOAT16);
+
+        const std::array<QsaProjBlock, 4> blocks{{
+            {.kind = QsaProjKind::QGate, .weight = &w_qg.dev, .fidelity = MathFidelity::HiFi4},
+            {.kind = QsaProjKind::K, .weight = &w_k.dev, .fidelity = MathFidelity::HiFi4},
+            {.kind = QsaProjKind::V, .weight = &w_v.dev, .fidelity = MathFidelity::HiFi4},
+            {.kind = QsaProjKind::IndexQK, .weight = &w_ix.dev, .fidelity = MathFidelity::HiFi4},
+        }};
+
+        const auto mm_cfg = ttiom::dense::matmul_config(MathFidelity::HiFi4);
+        const Tensor mm_out = ttnn::matmul(
+            x_dram, w_ix_inter, false, false, std::nullopt, DataType::FLOAT32, std::nullopt, std::nullopt, mm_cfg);
+        const std::vector<float> ref_mm = read_row_major_fp32(mm_out);
+
+        const QsaProjOutputs out_dram = alloc_outputs(dev, R);
+        const QsaProjOutputs out_l1 = alloc_outputs(dev, R);
+        qsa_proj(x_dram, blocks, out_dram);
+        qsa_proj(x_l1, blocks, out_l1);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
+
+        const std::vector<float> got_dram = read_row_major_fp32(out_dram.ix_qk);
+        const std::vector<float> got_l1 = read_row_major_fp32(out_l1.ix_qk);
+        REQUIRE(got_dram.size() == ref_mm.size());
+        REQUIRE(got_l1.size() == ref_mm.size());
+
+        // Direct16c L1 input must match DRAM input bitwise.
+        for (std::size_t i = 0; i < got_dram.size(); ++i) {
+            REQUIRE(std::bit_cast<std::uint32_t>(got_l1[i]) == std::bit_cast<std::uint32_t>(got_dram[i]));
+        }
+
+        // Tight FP32 K-reduction agreement vs sequential ttnn::matmul (HiFi4 FP32) and FP64 reference.
+        double max_abs = 0.0;
+        double err_sq = 0.0;
+        double ref_sq = 0.0;
+        for (std::size_t i = 0; i < got_l1.size(); ++i) {
+            const double d = static_cast<double>(got_l1[i]) - static_cast<double>(ref_mm[i]);
+            max_abs = std::max(max_abs, std::abs(d));
+            err_sq += d * d;
+            ref_sq += static_cast<double>(ref_mm[i]) * static_cast<double>(ref_mm[i]);
+        }
+        const double rel_l2_mm = std::sqrt(err_sq / std::max(ref_sq, 1e-30));
+        CHECK(max_abs <= 1e-4);
+        CHECK(rel_l2_mm <= 1e-5);
+
+        std::vector<std::uint32_t> check_rows{0U, 1U, 15U, 31U};
+        const auto ref_fp64 = host_matmul_fp64_rows(x_vals, w_ix.deq, check_rows, kQsaProjK, kQsaProjIndexQKN);
+        CHECK(rel_l2_selected_rows(got_l1, ref_fp64, check_rows, kQsaProjIndexQKN) < 1e-3);
     }
 }
