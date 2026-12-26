@@ -41,6 +41,7 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     qsa_fused_(
         config.qsa_fused && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa && precision_.indexer),
     qsa_score_fp32_(config.qsa_score_fp32 && qsa_fused_),
+    qsa_topk_desc_(config.qsa_topk_desc && qsa_fused_),
     router_fused_(config.router_fused),
     shared_expert_layout_(config.shared_expert_layout),
     moe_fast_path_(config.moe_fast_path),

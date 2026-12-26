@@ -800,6 +800,38 @@ TEST_SUITE("host") {
             CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, no_ix).qsa_score_fp32());
             CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, Precision{}).qsa_score_fp32());
         }
+        // qsa_topk_desc: default true (when qsa_fused=true), opt-out false, gated off when qsa_fused=false (no throw)
+        // or on ineligible kv_format/precision.
+        {
+            ttiom::dense::Config cfg;
+            CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_topk_desc());
+            const Precision qsa_ix{.hc = false, .qsa = true, .indexer = true, .router = false};
+            CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, qsa_ix).qsa_topk_desc());
+            cfg.qsa_topk_desc = false;
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_topk_desc());
+        }
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = false;
+            cfg.qsa_topk_desc = true;
+            const ttiom::models::qwen4::Recipe r(gguf, cfg, all);
+            CHECK_FALSE(r.qsa_fused());
+            CHECK_FALSE(r.qsa_topk_desc());
+        }
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = true;
+            cfg.qsa_topk_desc = true;
+            cfg.kv_format = "bf16";
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_fused());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_topk_desc());
+            const Precision no_qsa{.hc = true, .qsa = false, .indexer = true, .router = true};
+            const Precision no_ix{.hc = true, .qsa = true, .indexer = false, .router = true};
+            cfg.kv_format = "bfp8_b";
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, no_qsa).qsa_topk_desc());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, no_ix).qsa_topk_desc());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, Precision{}).qsa_topk_desc());
+        }
         // Fallback to false on kv_format=bf16.
         {
             ttiom::dense::Config cfg;

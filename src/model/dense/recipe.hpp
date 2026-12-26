@@ -45,6 +45,7 @@ public:
     bool gr_deferred_norm() const { return gr_deferred_norm_; }
     bool qsa_fused() const { return qsa_fused_; }
     bool qsa_score_fp32() const { return qsa_score_fp32_; }
+    bool qsa_topk_desc() const { return qsa_topk_desc_; }
     bool router_fused() const { return router_fused_; }
     const std::string& shared_expert_layout() const { return shared_expert_layout_; }
     bool moe_fast_path() const { return moe_fast_path_; }
@@ -70,6 +71,7 @@ private:
     bool gr_deferred_norm_ = false;
     bool qsa_fused_ = false;
     bool qsa_score_fp32_ = false;
+    bool qsa_topk_desc_ = false;
     bool router_fused_ = false;
     std::string shared_expert_layout_ = "off";
     bool moe_fast_path_ = false;

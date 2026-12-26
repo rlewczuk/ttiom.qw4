@@ -64,6 +64,7 @@ std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool gr_deferred_norm = o.gr_deferred_norm.value_or(gr_fused && env_gr_deferred_norm());
     const bool qsa_fused = o.qsa_fused.value_or(ttiom::dense::Config{}.qsa_fused || env_qsa_fused());
     const bool qsa_score_fp32 = o.qsa_score_fp32.has_value() ? *o.qsa_score_fp32 : (qsa_fused && env_qsa_score_fp32());
+    const bool qsa_topk_desc = o.qsa_topk_desc.value_or(ttiom::dense::Config{}.qsa_topk_desc);
     const std::string gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     const bool engram_fused = o.engram_fused.value_or(ttiom::dense::Config{}.engram_fused);
     const bool router_fused = o.router_fused.value_or(ttiom::dense::Config{}.router_fused);
@@ -74,7 +75,8 @@ std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     std::string key =
         p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") + (gr_fused ? "gr_fused|" : "gr_unfused|") +
         (gr_deferred_norm ? "gr_deferred|" : "") + (qsa_fused ? "qsa_fused|" : "qsa_unfused|") +
-        (qsa_score_fp32 ? "qsa_score_fp32|" : "qsa_score_bf16|") + "gdn_fuse=" + gdn_fuse +
+        (qsa_score_fp32 ? "qsa_score_fp32|" : "qsa_score_bf16|") +
+        (qsa_topk_desc ? "qsa_topk_desc|" : "qsa_topk_asc|") + "gdn_fuse=" + gdn_fuse +
         (engram_fused ? "|engram_fused|" : "|engram_unfused|") +
         (router_fused ? "|router_fused|" : "|router_unfused|") + "shared_layout=" + shared_expert_layout + "|" +
         (dense_stream ? "dense_stream|" : "dense_legacy|") + (dense_reordered ? "dense_reord|" : "dense_exact|") +
@@ -273,6 +275,9 @@ Fixture::Fixture(const FixtureOptions& o) {
         config_.qsa_score_fp32 = *o.qsa_score_fp32;
     } else if (config_.qsa_fused && env_qsa_score_fp32()) {
         config_.qsa_score_fp32 = true;
+    }
+    if (o.qsa_topk_desc.has_value()) {
+        config_.qsa_topk_desc = *o.qsa_topk_desc;
     }
     config_.gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     if (o.engram_fused.has_value()) {

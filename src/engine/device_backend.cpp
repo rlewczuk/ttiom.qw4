@@ -237,6 +237,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.gr_deferred_norm = c.get_bool("qwen4.gr.deferred_norm");
     p.dense.qsa_fused = c.get_bool("qwen4.qsa.fused");
     p.dense.qsa_score_fp32 = c.get_bool("qwen4.qsa.score_fp32");
+    p.dense.qsa_topk_desc = c.get_bool("qwen4.qsa.topk_desc");
     p.dense.router_fused = c.get_bool("qwen4.router.fused");
     p.dense.shared_expert_layout = c.get_string("qwen4.shared_expert.layout");
     p.dense.gdn_fuse = c.get_string("qwen4.gdn_fuse");
@@ -447,7 +448,8 @@ std::string kv_identity(
     bool qsa_score_fp32,
     bool router_fused,
     std::string_view shared_expert_layout,
-    bool engram_fused) {
+    bool engram_fused,
+    bool qsa_topk_desc) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
     lines.reserve(main.shard_count() + 7);
@@ -481,6 +483,9 @@ std::string kv_identity(
     lines.push_back(std::string("gr_deferred_norm=") + (gr_deferred_norm ? "1" : "0"));
     lines.push_back(std::string("qsa_fused=") + (qsa_fused ? "1" : "0"));
     lines.push_back(std::string("qsa_score_fp32=") + (qsa_score_fp32 ? "1" : "0"));
+    if (qsa_topk_desc) {
+        lines.push_back("qsa_topk_desc=1");
+    }
     if (const std::string non_exact = models::qwen4::GdnFuse::parse(gdn_fuse).non_exact_str(); !non_exact.empty()) {
         lines.push_back("gdn_fuse=" + non_exact);
     }
@@ -1483,7 +1488,8 @@ private:
                 p_.dense.qsa_score_fp32,
                 p_.dense.router_fused,
                 p_.dense.shared_expert_layout,
-                p_.dense.engram_fused);
+                p_.dense.engram_fused,
+                p_.dense.qsa_fused && p_.dense.qsa_topk_desc);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),

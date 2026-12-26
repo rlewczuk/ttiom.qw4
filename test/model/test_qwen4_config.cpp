@@ -532,6 +532,57 @@ TEST_SUITE("qwen4-config") {
         CHECK_FALSE(ttiom::dense::Config{}.qsa_score_fp32);
     }
 
+    TEST_CASE(
+        "qwen4.qsa.topk_desc: default true, accepts bool, explicit true requires qwen4.qsa.fused=true, Reproducible "
+        "Mode forces nothing") {
+        const Config d = qwen_config({});
+        CHECK(d.get_bool("qwen4.qsa.topk_desc"));
+        CHECK(d.source("qwen4.qsa.topk_desc") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.qsa.topk_desc"] == true);
+        CHECK(de["source"]["qwen4.qsa.topk_desc"] == "default");
+
+        const Config t = qwen_config({"qwen4.qsa.fused=true", "qwen4.qsa.topk_desc=true"});
+        CHECK(t.get_bool("qwen4.qsa.topk_desc"));
+        CHECK(t.source("qwen4.qsa.topk_desc") == Source::set);
+        const json te = event_of(t);
+        CHECK(te["config"]["qwen4.qsa.topk_desc"] == true);
+        CHECK(te["source"]["qwen4.qsa.topk_desc"] == "set");
+
+        const Config f = qwen_config({"qwen4.qsa.fused=true", "qwen4.qsa.topk_desc=false"});
+        CHECK_FALSE(f.get_bool("qwen4.qsa.topk_desc"));
+        CHECK(f.source("qwen4.qsa.topk_desc") == Source::set);
+        const json fe = event_of(f);
+        CHECK(fe["config"]["qwen4.qsa.topk_desc"] == false);
+        CHECK(fe["source"]["qwen4.qsa.topk_desc"] == "set");
+
+        for (const char* bad : {"yes", "1", "0", "abc"}) {
+            CAPTURE(bad);
+            const ConfigError e = error_of(
+                [&] { (void)qwen_config({"qwen4.qsa.fused=true", std::string("qwen4.qsa.topk_desc=") + bad}); });
+            CHECK(e.key() == "qwen4.qsa.topk_desc");
+            CHECK(std::string(e.what()) == "qwen4.qsa.topk_desc: must be true or false");
+        }
+
+        CHECK(qwen_config({"qwen4.qsa.topk_desc=true"}).get_bool("qwen4.qsa.topk_desc"));
+        // Setting qwen4.qsa.fused=false with default topk_desc is allowed (gated off in Recipe).
+        CHECK_FALSE(qwen_config({"qwen4.qsa.fused=false"}).get_bool("qwen4.qsa.fused"));
+        CHECK(qwen_config({"qwen4.qsa.fused=false"}).get_bool("qwen4.qsa.topk_desc"));
+        CHECK_FALSE(
+            qwen_config({"qwen4.qsa.fused=false", "qwen4.qsa.topk_desc=false"}).get_bool("qwen4.qsa.topk_desc"));
+
+        const ConfigError req =
+            error_of([&] { (void)qwen_config({"qwen4.qsa.fused=false", "qwen4.qsa.topk_desc=true"}); });
+        CHECK(req.key() == "qwen4.qsa.topk_desc");
+        CHECK(std::string(req.what()).find("qwen4.qsa.topk_desc") != std::string::npos);
+        CHECK(std::string(req.what()).find("qwen4.qsa.fused") != std::string::npos);
+
+        const Config r = qwen_config({"reproducible=true"});
+        CHECK(r.get_bool("qwen4.qsa.topk_desc"));
+        CHECK(r.source("qwen4.qsa.topk_desc") == Source::default_value);
+        CHECK(ttiom::dense::Config{}.qsa_topk_desc);
+    }
+
     TEST_CASE("qwen4.drafter.head_vocab: default 98304, accepts >= 0, rejects negative/non-int, chunk rounding") {
         const Config d = qwen_config({});
         CHECK(d.get_int("qwen4.drafter.head_vocab") == 98304);

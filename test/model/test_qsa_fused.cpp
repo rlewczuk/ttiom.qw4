@@ -515,6 +515,7 @@ CompareResult verify_snapshot_self_consistency(const StepSnapshot& snap, int lay
         }
     }
     const bool fp32_scores = snap.score_fp32.contains(layer) && snap.score_fp32.at(layer);
+    const t::TopkOrder want_order = fp32_scores ? t::TopkOrder::DescendingScore : t::TopkOrder::FusedBf16;
     const t::TopkCheckResult tr = t::verify_topk_exact_set(
         sit->second,
         snap.score_windows,
@@ -523,7 +524,7 @@ CompareResult verify_snapshot_self_consistency(const StepSnapshot& snap, int lay
         rel_picks,
         t::kTopkK,
         !fp32_scores,
-        t::TopkOrder::AscendingId);
+        want_order);
     if (!tr.ok) {
         return fail_cmp(std::string(label) + ": top-512 self-consistency failed: " + tr.error);
     }
@@ -1289,7 +1290,7 @@ TEST_SUITE("host") {
             CHECK(r_nt3_8k.non_tie_diff == 3U);
         }
 
-        // Exact top-512 AscendingId self-consistency check (including non-zero score_col_lo shift).
+        // Exact top-512 FusedBf16 self-consistency check (including non-zero score_col_lo shift).
         constexpr std::uint32_t kLo = 1024U;
         constexpr std::uint32_t kW = 544U;
         StepSnapshot snap{
@@ -1305,7 +1306,7 @@ TEST_SUITE("host") {
         }
         std::vector<std::uint32_t> good_picks(t::kTopkK);
         for (std::uint32_t i = 0; i < t::kTopkK; ++i) {
-            good_picks[i] = kLo + 8U + i;
+            good_picks[i] = kLo + 519U - i;
         }
         snap.own_scores[3] = scores;
         snap.score_widths[3] = kW;

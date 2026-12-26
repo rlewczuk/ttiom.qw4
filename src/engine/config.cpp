@@ -125,6 +125,9 @@ const std::vector<KeyDef>& engine_keys() {
         // FP32 QSA scores on the fused decode path (015-QW4-PERF/QSA/QSA-SCORE-FP32; Numeric, requires
         // qwen4.qsa.fused=true).
         {"qwen4.qsa.score_fp32", Kind::boolean, false},
+        // Descending-score QSA top-k ordering on the fused decode path (015-QW4-PERF/C3-LONGGATE-256K-NEEDLES;
+        // Reordered, default true per Q5a; explicit true requires qwen4.qsa.fused=true).
+        {"qwen4.qsa.topk_desc", Kind::boolean, true},
         // Fused split-K router projection + FP32 softmax (015-QW4-PERF/MOE/ROUTER-FUSE; Reordered).
         {"qwen4.router.fused", Kind::boolean, true},
         // Fused Shared Expert layout (015-QW4-PERF/MOE/SHARED-WIRE; Reordered): off, fused (Layout 1), concurrent
@@ -1094,6 +1097,11 @@ void Config::finish() {
     }
     if (entries_.at("qwen4.qsa.score_fp32").value.get<bool>() && !entries_.at("qwen4.qsa.fused").value.get<bool>()) {
         throw ConfigError("qwen4.qsa.score_fp32", "requires qwen4.qsa.fused=true");
+    }
+    if (const Entry& topk_desc = entries_.at("qwen4.qsa.topk_desc");
+        topk_desc.value.get<bool>() && topk_desc.source != Source::default_value &&
+        !entries_.at("qwen4.qsa.fused").value.get<bool>()) {
+        throw ConfigError("qwen4.qsa.topk_desc", "requires qwen4.qsa.fused=true");
     }
     if (const std::string fidelity_text = entries_.at("qwen4.dense_lossy_fidelity").value.get<std::string>();
         !fidelity_text.empty()) {

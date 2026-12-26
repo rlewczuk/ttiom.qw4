@@ -335,6 +335,7 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
         .gr_deferred_norm = false,
         .qsa_fused = false,
         .qsa_score_fp32 = false,
+        .qsa_topk_desc = false,
         .gdn_fuse = {},
         .moe_fast_path = recipe.moe_fast_path()},
     eps_(static_cast<float>(recipe.args().rms_norm_eps)),

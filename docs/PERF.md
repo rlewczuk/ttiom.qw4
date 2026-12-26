@@ -757,7 +757,23 @@ Each job runs one engine process (≤ 1,350 s wall excluding `scripts/device-run
 | `384k` | 392,879 | 0.009228 | 0.009228 | 0.018456 |
 | `500k` | 511,866 | 0.006101 | 0.007169 | 0.014338 |
 
-- **Baseline refresh procedure:** (1) Build a clean engine (`ttiom_dirty: false`) on `ttb1` and record its 40-hex commit SHA and installed `tt-metal` deb versions; (2) run `ttiom-eval longgate --level full --record-baseline --jobs 1 --out "$TTIOM_DATA_DIR/longgate/baseline/<short12>-<model_sha256[:8]>"` until exit `0`; (3) verify determinism with `--level reduced --class exact --baseline <dir>` (must exit `0`, `verdict: pass`); (4) copy `<dir>/qwen4-baseline.json` (with 40-hex `commit` and full `tt_metal_packages`) to `data/longgate/qwen4-baseline.json` keeping both copies identical, and update this section and `docs/BENCHMARKS.md`.
+- **Recorded `C3-GPTQ-v1` baseline (`data/longgate/qwen4-c3-gptq-v1-baseline.json`, `015-QW4-PERF/C3-LONGGATE-256K-NEEDLES`):**
+  - `commit`: `6f1eb7b0044732855ca617147d43dfa35c306697` (`ttiom_dirty: false`, default `qwen4.qsa.topk_desc=true`)
+  - `tt_metal_packages`: `tt-metalium=0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo tt-nn=0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`
+  - `model_sha256`: `725e55435190848c56451b51d606e108be42e56c7fd2c42290ad343499c77600` (`/v/data1/models/qwen4-35b-a3b-card/qwen4-35b-a3b-c3-gptq-v1.card.gguf`)
+  - `baseline_dir`: `longgate/baseline/6f1eb7b00447-725e5543` (assembled on `ttb1` under `$TTIOM_DATA_DIR` and mirrored to `beha:$TTIOM_DATA_DIR/longgate/baseline/6f1eb7b00447-725e5543`)
+  - `summary_sha256`: `94f2ab431b965eaa02f76cb5145cba237eb66f1c87cf18b0058d83f60aac7b6b` (`manifest_sha256`: `5aada68740eb89e4146ab65eb71ea0d2a4b96e2d8eb06157f9876a4adac37979`)
+  - **QSA top-k order finding (`012b77b9` `QSA-TOPK-FAST` vs `qwen4.qsa.topk_desc`):** Bisect across `43542ef9..d44a4a09` isolated a `C3-GPTQ-v1` `needles_256k_s1` regression (`8/8` facts, `2/2` chains → `7/8` facts, `1/2` chains) to `012b77b9`'s switch from `QsaTopkOrder::FusedBf16` to `QsaTopkOrder::AscendingId` (Reordered; identical top-512 block set, different `qsa_attention_groups` softmax reduction order). Across all 9 needle prompts, `AscendingId` (`qwen4.qsa.topk_desc=false`) collapsed two-hop chain recovery from **`15/18` (`83.3%`)** to **`5/18` (`27.8%`)** (while keeping `66/72` facts). Defaulting `qwen4.qsa.topk_desc=true` (`FusedBf16` / `DescendingScore`) restores `66/72` facts and `15/18` chains bit-for-bit (`256k_s1` `8/8` facts, `2/2` chains, `tokens_sha256 = 5fd254a3…`); `qwen4.qsa.topk_desc=false` remains opt-in for Tier-2 speed (`0.53–0.65 ms/step`).
+  - **Telemetry:** all 15 jobs `done`, total wall 8,983.7 s (14 `bfp8_b` jobs: 5,134.0 s, max 700.70 s `full-long`, peak RSS 19.32–30.59 GiB, `cap_honoured: true`, `100.0%` Hot share; `full-drift-cal-bf16` run on `beha` with `CALIBRATION_TIMEOUT_S = 5400`: 3,849.66 s, peak RSS 29.95 GiB, `cap_honoured: true`, `95.6%` Hot share due to doubled BF16 KV).
+
+| Depth | Boundary token | `R_k` (bf16 KV forced KL) | `R` (pooled floor) | Numeric Budget drift bound (`2 × R`) |
+|---|---:|---:|---:|---:|
+| `128k` | 130,188 | 0.001481 | 0.007343 | — (diagnostic) |
+| `256k` | 261,334 | 0.003018 | 0.007343 | 0.014686 |
+| `384k` | 392,879 | 0.016323 | 0.016323 | 0.032646 |
+| `500k` | 511,866 | 0.008550 | 0.008550 | 0.017099 |
+
+- **Baseline refresh procedure:** (1) Build a clean engine (`ttiom_dirty: false`) on `ttb1` and record its 40-hex commit SHA and installed `tt-metal` deb versions; (2) run `ttiom-eval longgate --level full --record-baseline --jobs 1 --out "$TTIOM_DATA_DIR/longgate/baseline/<short12>-<model_sha256[:8]>"` until exit `0` (non-calibration jobs remain capped at `MAX_TIMEOUT_S = 1350`; `job.calibration` [`full-drift-cal-bf16`] allows `CALIBRATION_TIMEOUT_S = 5400`); (3) verify determinism with `--level reduced --class exact --baseline <dir>` (must exit `0`, `verdict: pass`); (4) copy `<dir>/qwen4-baseline.json` (with 40-hex `commit` and full `tt_metal_packages`) to `data/longgate/qwen4-baseline.json` (portable MXFP4) or `data/longgate/qwen4-c3-gptq-v1-baseline.json` (`C3-GPTQ-v1`) keeping both copies identical, and update this section and `docs/BENCHMARKS.md`.
 
 ### Integration validation (`015-QW4-PERF/LONG-GATE/VALIDATE`)
 

@@ -60,6 +60,7 @@ struct FixtureOptions {
     std::optional<bool> qsa_fused{};         // dense::Config::qsa_fused; nullopt: Config's default
     std::optional<bool>
         qsa_score_fp32{};  // dense::Config::qsa_score_fp32; nullopt: TTIOM_QSA_SCORE_FP32 == "1" when qsa_fused
+    std::optional<bool> qsa_topk_desc{};    // dense::Config::qsa_topk_desc; nullopt: Config's default (false)
     std::optional<std::string> gdn_fuse{};  // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config's default
     std::optional<bool> engram_fused{};     // dense::Config::engram_fused; nullopt: Config's default (true)
     std::optional<bool> router_fused{};     // dense::Config::router_fused; nullopt: Config's default (true)

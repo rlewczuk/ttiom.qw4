@@ -1223,6 +1223,65 @@ TEST_SUITE("device") {
             ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
     }
 
+    TEST_CASE("kv_identity: qsa_topk_desc=false omits key, true emits qsa_topk_desc=1 and isolates prompt_cache") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const std::string id_default = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            true,
+            false,
+            true,
+            "",
+            false,
+            "",
+            "",
+            false,
+            false,
+            "off",
+            false);
+        const std::string id_false = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            true,
+            false,
+            true,
+            "",
+            false,
+            "",
+            "",
+            false,
+            false,
+            "off",
+            false,
+            false);
+        const std::string id_true = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            true,
+            false,
+            true,
+            "",
+            false,
+            "",
+            "",
+            false,
+            false,
+            "off",
+            false,
+            true);
+        CHECK(id_false == id_default);
+        CHECK(id_false.find("qsa_topk_desc") == std::string::npos);
+        CHECK(id_true.find("\nqsa_fused=1\nqsa_score_fp32=0\nqsa_topk_desc=1\n") != std::string::npos);
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_false, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
+    }
+
     TEST_CASE("kv_identity: prompt_cache::Store does not restore across moe.fused_experts=false and true") {
         const ttiom::test::TempDir tmp;
         const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));

@@ -61,6 +61,7 @@ struct Config {
     bool gr_deferred_norm = false;
     bool qsa_fused = true;
     bool qsa_score_fp32 = false;
+    bool qsa_topk_desc = true;
     bool router_fused = true;
     std::string shared_expert_layout = "concurrent";  // qwen4.shared_expert.layout: "off", "fused", or "concurrent"
     std::string gdn_fuse = "proj,gates,norm";

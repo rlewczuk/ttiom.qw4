@@ -121,7 +121,8 @@ Hash-locked fixtures and Teacher rows verified by `ttiom-eval longgate` against 
 | Artifact | Path | Builder command | Build / storage host |
 |---|---|---|---|
 | Fixture & Teacher hash manifest (committed) | `data/longgate/qwen4.json` | updated by builders (`--record`) | committed in git |
-| Baseline record (committed) | `data/longgate/qwen4-baseline.json` | `ttiom-eval longgate --level full --record-baseline` | committed in git (points to `ttb1:$TTIOM_DATA_DIR/longgate/baseline/9fc39965225d-e64ad2bb/`) |
+| Baseline record (committed, portable MXFP4 Tier-1 reference) | `data/longgate/qwen4-baseline.json` | `ttiom-eval longgate --level full --record-baseline` | committed in git (points to `ttb1:$TTIOM_DATA_DIR/longgate/baseline/9fc39965225d-e64ad2bb/`) |
+| Baseline record (committed, `C3-GPTQ-v1` primary Card File) | `data/longgate/qwen4-c3-gptq-v1-baseline.json` | `ttiom-eval longgate --level full --record-baseline` | committed in git (points to `ttb1` & `beha`: `$TTIOM_DATA_DIR/longgate/baseline/6f1eb7b00447-725e5543/`) |
 | Reused Teacher set | `data/teacher/qwen4.ids.json`, `$TTIOM_DATA_DIR/teacher-qwen4/set/` | `ttiom-quality ids --model qwen4`; `scripts/qwen4-teacher rows` | `beha` / `ttb1` |
 | Reused long sample + Teacher rows | `$TTIOM_DATA_DIR/teacher-qwen4/long/{long.ids.json,teacher.tsv}` | `ttiom-quality long-sample`; `scripts/qwen4-teacher rows` | `beha` / `ttb1` |
 | 500K drift & probe transcript (`long500`, 512,154 ids) | `$TTIOM_DATA_DIR/longgate/long500.ids.json` | `ttiom-quality longgate-long500` (extends `long.ids.json`, preserving its 263,604-id prefix) | `ttb1` / `ttb1` |

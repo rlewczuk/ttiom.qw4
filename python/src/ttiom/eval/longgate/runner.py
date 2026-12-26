@@ -19,6 +19,7 @@ from ttiom.eval.longgate import ALL_CHECKS, CheckPlugin, CheckResult, JobContext
 from ttiom.eval.runs import Session
 
 MAX_TIMEOUT_S = 1350
+CALIBRATION_TIMEOUT_S = 5400
 LEVELS: tuple[str, ...] = ("reduced", "full")
 
 # Fixed Long Gate Job Plan from EXP-LG-BUDGET (findings.md § Fixed Long Gate Job Plan).
@@ -482,9 +483,15 @@ def run(args: argparse.Namespace) -> int:
 
         t0 = time.monotonic()
         payloads: dict[str, Any] = {}
-        with session.engine(job.name, keys=engine_keys) as engine_run:
-            for cid in job.checks:
-                payloads[cid] = plugins[cid].run_job_part(ctx, job, engine_run)
+        base_timeout_s = session.timeout_s
+        if job.calibration:
+            session.timeout_s = max(base_timeout_s, CALIBRATION_TIMEOUT_S)
+        try:
+            with session.engine(job.name, keys=engine_keys) as engine_run:
+                for cid in job.checks:
+                    payloads[cid] = plugins[cid].run_job_part(ctx, job, engine_run)
+        finally:
+            session.timeout_s = base_timeout_s
         fallback_wall_s = round(time.monotonic() - t0, 3)
 
         rec = session.records[-1]

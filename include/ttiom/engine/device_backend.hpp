@@ -146,8 +146,8 @@ nlohmann::json reader_diag(
 // `device_form=<bfp4_b|bfp8_b>`, optional Drafter identity when `drafter` is non-null (`drafter=model` when
 // `drafter == &main`, else sorted `drafter:<filename>:<size>:<header_xxh3_128>` lines), `fp32=<canonical qwen4.fp32
 // subset>` (sorted as hc,qsa,indexer,router; always present, `fp32=` for the empty subset), `gr_fused=<0|1>`,
-// `gr_deferred_norm=<0|1>`, `qsa_fused=<0|1>`, `qsa_score_fp32=<0|1>`, optional `gdn_fuse=<non-exact parts>`
-// (omitted when no non-Exact GDN part is enabled), `router_fused=<0|1>`,
+// `gr_deferred_norm=<0|1>`, `qsa_fused=<0|1>`, `qsa_score_fp32=<0|1>`, optional `qsa_topk_desc=1` (omitted when
+// false), optional `gdn_fuse=<non-exact parts>` (omitted when no non-Exact GDN part is enabled), `router_fused=<0|1>`,
 // `shared_expert_layout=<off|fused|concurrent>`, `engram_fused=<0|1>`, `moe_fused_experts=<0|1>`, and, when
 // `dense_plan` is non-empty, `dense_plan=<hex>` (the loaded dense matrices' XXH3-128 digest), joined by '\n'.
 std::string kv_identity(
@@ -164,6 +164,7 @@ std::string kv_identity(
     bool qsa_score_fp32 = false,
     bool router_fused = false,
     std::string_view shared_expert_layout = "off",
-    bool engram_fused = false);
+    bool engram_fused = false,
+    bool qsa_topk_desc = false);
 
 }  // namespace ttiom::engine

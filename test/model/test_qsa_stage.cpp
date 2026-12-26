@@ -1062,8 +1062,10 @@ TEST_SUITE("stage") {
             CHECK(out.stats.scorer_skipped_steps == 0U);
             CHECK(out.stats.legacy_scorer_steps == 0U);
             CHECK(out.stats.topk_telemetry_enabled);
-            CHECK(out.stats.topk_shortcut_rows == 1U);
-            CHECK(out.stats.topk_radix_rows == 0U);
+            // Default qsa_topk_desc=true uses FusedBf16 (shortcut enabled) for BF16 scores and DescendingScore
+            // (always ranks, no shortcut) for FP32 scores.
+            CHECK(out.stats.topk_shortcut_rows == (score_fp32 ? 0U : 1U));
+            CHECK(out.stats.topk_radix_rows == (score_fp32 ? 1U : 0U));
             REQUIRE(out.probed_scores_dtype.has_value());
             CHECK(*out.probed_scores_dtype == (score_fp32 ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16));
         }
@@ -2777,6 +2779,161 @@ TEST_SUITE("stage") {
         CHECK(low.o.fidelity == ttiom::dense::Fidelity::HiFi2);
         CHECK(std::memcmp(ord.y.data(), low.y.data(), ord.y.size() * sizeof(float)) != 0);
     }
+
+    TEST_CASE("qsa: qsa_topk_desc selects FusedBf16 / DescendingScore order with exact top-512 set parity") {
+        constexpr std::int64_t kPos = 2560;  // l1 decode position: 640 visible blocks (> 512)
+        constexpr std::int64_t kC = 4096;
+
+        class ProbeSink final : public ttiom::dense::PointSink {
+        public:
+            void step_begin(const ttiom::dense::Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void step_end() override {}
+            bool preserves_fused_path() const override { return true; }
+            bool wants(std::string_view name) const override {
+                return name == q::kQsaOwnPicks || name == q::kQsaOwnScores;
+            }
+            void at_point(
+                std::string_view name,
+                int layer,
+                ttnn::Tensor& tensor,
+                int nrows,
+                const ttiom::dense::PointMap*) override {
+                if (layer != kLayer) {
+                    return;
+                }
+                const std::size_t width = tensor.logical_shape()[-1];
+                const std::size_t count = static_cast<std::size_t>(nrows) * width;
+                if (name == q::kQsaOwnPicks) {
+                    const auto raw = tensor.to_vector<std::uint32_t>();
+                    REQUIRE(raw.size() >= count);
+                    picks.assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count));
+                } else if (name == q::kQsaOwnScores) {
+                    if (tensor.dtype() == ttnn::DataType::FLOAT32) {
+                        const auto raw = tensor.to_vector<float>();
+                        REQUIRE(raw.size() >= count);
+                        scores.assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count));
+                        scores_fp32 = true;
+                    } else {
+                        REQUIRE(tensor.dtype() == ttnn::DataType::BFLOAT16);
+                        const auto raw = tensor.to_vector<bfloat16>();
+                        REQUIRE(raw.size() >= count);
+                        scores.resize(count);
+                        for (std::size_t k = 0; k < count; ++k) {
+                            scores[k] = static_cast<float>(raw[k]);
+                        }
+                        scores_fp32 = false;
+                    }
+                    score_w = static_cast<std::uint32_t>(width);
+                }
+            }
+            std::vector<std::uint32_t> picks;
+            std::vector<float> scores;
+            std::uint32_t score_w = 0;
+            bool scores_fp32 = false;
+        };
+
+        const auto run_one = [&](bool score_fp32, bool topk_desc) -> ProbeSink {
+            t::Fixture& f = t::Fixture::get(
+                {.layers = {kLayer},
+                 .top = false,
+                 .sessions = 1,
+                 .context_length = kC,
+                 .qsa_fused = true,
+                 .qsa_score_fp32 = score_fp32,
+                 .qsa_topk_desc = topk_desc});
+            CHECK(f.recipe().qsa_fused());
+            CHECK(f.recipe().qsa_score_fp32() == score_fp32);
+            CHECK(f.recipe().qsa_topk_desc() == topk_desc);
+
+            t::Driver d(f, "l1", kLayer);
+            load_golden(f, d.golden(), 0, kPos);
+
+            StepRows rows;
+            rows.add(d.golden(), 0, kPos, ttiom::dense::Mode::Decode);
+            const ttiom::dense::Step step = rows.step();
+
+            q::Program& prog = d.program(t::kDecodeR);
+            const t::HostTensor<float> x_row = d.golden().rows(kLayer, "attn.x", kPos, 1);
+            t::HostTensor<float> x{.shape = {t::kDecodeR, x_row.shape[1]}, .data = {}};
+            x.data.assign(static_cast<std::size_t>(t::kDecodeR) * static_cast<std::size_t>(x_row.shape[1]), 0.0F);
+            std::copy(x_row.data.begin(), x_row.data.end(), x.data.begin());
+
+            const auto upload = [&](ttnn::Tensor& dst) {
+                const auto dt = dst.dtype();
+                const tt::tt_metal::TensorSpec sp(
+                    dst.logical_shape(),
+                    tt::tt_metal::TensorLayout(
+                        dt, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+                ttnn::Tensor host = (dt == ttnn::DataType::FLOAT32)
+                                        ? ttnn::Tensor::from_vector(x.data, sp)
+                                        : ttnn::Tensor::from_vector(
+                                              [&] {
+                                                  std::vector<bfloat16> bf(x.data.size());
+                                                  for (std::size_t k = 0; k < x.data.size(); ++k) {
+                                                      bf[k] = bfloat16(x.data[k]);
+                                                  }
+                                                  return bf;
+                                              }(),
+                                              sp);
+                ttnn::copy_to_device(host, dst, ttnn::QueueId(0));
+            };
+            upload(prog.buffers().attn_x);
+            upload(prog.buffers().attn_x32);
+            if (prog.buffers().handoff.qsa_reads_l1 && prog.buffers().attn_x32_l1.has_value()) {
+                ttnn::to_memory_config(
+                    prog.buffers().attn_x32,
+                    prog.buffers().attn_x32_l1->memory_config(),
+                    std::nullopt,
+                    *prog.buffers().attn_x32_l1);
+            }
+
+            ProbeSink sink;
+            ttiom::dense::PointSink* const prev = d.env(t::kDecodeR).points;
+            d.env(t::kDecodeR).points = &sink;
+            struct Guard {
+                ttiom::dense::PointSink*& slot;
+                ttiom::dense::PointSink* prev;
+                ~Guard() { slot = prev; }
+            } guard{d.env(t::kDecodeR).points, prev};
+            d.env(t::kDecodeR).rows = 1;
+            d.env(t::kDecodeR).chunk = 0;
+            prog.tables(std::span<const ttiom::dense::Step>(&step, 1));
+            prog.write_tables(0);
+            prog.slots().qsa->run(kLayer);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            return sink;
+        };
+
+        for (const bool score_fp32 : {false, true}) {
+            CAPTURE(score_fp32);
+            const ProbeSink asc = run_one(score_fp32, false);
+            const ProbeSink desc = run_one(score_fp32, true);
+            REQUIRE(asc.picks.size() == t::kTopkK);
+            REQUIRE(desc.picks.size() == t::kTopkK);
+            CHECK(asc.scores_fp32 == score_fp32);
+            CHECK(desc.scores_fp32 == score_fp32);
+
+            const std::vector<std::uint32_t> win{0U, static_cast<std::uint32_t>((kPos + 1) / 4)};
+            const t::TopkCheckResult chk_asc = t::verify_topk_exact_set(
+                asc.scores, win, 1U, asc.score_w, asc.picks, t::kTopkK, !score_fp32, t::TopkOrder::AscendingId);
+            INFO(chk_asc.error);
+            CHECK(chk_asc.ok);
+
+            const t::TopkOrder want_desc = score_fp32 ? t::TopkOrder::DescendingScore : t::TopkOrder::FusedBf16;
+            const t::TopkCheckResult chk_desc = t::verify_topk_exact_set(
+                desc.scores, win, 1U, desc.score_w, desc.picks, t::kTopkK, !score_fp32, want_desc);
+            INFO(chk_desc.error);
+            CHECK(chk_desc.ok);
+
+            CHECK(asc.picks != desc.picks);
+            std::vector<std::uint32_t> asc_sorted = asc.picks;
+            std::vector<std::uint32_t> desc_sorted = desc.picks;
+            std::sort(asc_sorted.begin(), asc_sorted.end());
+            std::sort(desc_sorted.begin(), desc_sorted.end());
+            CHECK(asc_sorted == desc_sorted);
+        }
+    }
 }  // TEST_SUITE
 
 TEST_SUITE("full") {
@@ -3238,7 +3395,7 @@ TEST_SUITE("full") {
 
             // (a) p = 2,050 (2,051 visible positions, visible = 512): shortcut path.
             const ProbedRun p2050 = run_probed(d_fused, {{0, 2050}});
-            verify_probed(p2050, {{0, 2050}}, t::TopkOrder::AscendingId);
+            verify_probed(p2050, {{0, 2050}}, t::TopkOrder::FusedBf16);
             CHECK(row_has_pick(p2050.picks, 0, 511U));
             CHECK_FALSE(row_has_pick(p2050.picks, 0, 512U));
             CHECK(p2050.stats.last_scorer == q::QsaScorerPath::QsaScan);  // probing=true keeps scores alive
@@ -3262,7 +3419,7 @@ TEST_SUITE("full") {
 
             // (b) p = 2,051 (2,052 visible positions, visible = 513, closes block 512): full radix top-k path.
             const ProbedRun p2051 = run_probed(d_fused, {{0, 2051}});
-            verify_probed(p2051, {{0, 2051}}, t::TopkOrder::AscendingId);
+            verify_probed(p2051, {{0, 2051}}, t::TopkOrder::FusedBf16);
             CHECK(row_has_pick(p2051.picks, 0, 512U));
             CHECK_FALSE(row_has_pick(p2051.picks, 0, 513U));
             CHECK(p2051.stats.last_scorer == q::QsaScorerPath::QsaScan);
@@ -3345,7 +3502,7 @@ TEST_SUITE("full") {
 
             const std::vector<std::pair<int, std::int64_t>> mixed{{0, 2050}, {1, 2052}};
             const ProbedRun pm = run_probed(d_fused, mixed);
-            verify_probed(pm, mixed, t::TopkOrder::AscendingId);
+            verify_probed(pm, mixed, t::TopkOrder::FusedBf16);
             CHECK(row_has_pick(pm.picks, 0, 511U));
             CHECK_FALSE(row_has_pick(pm.picks, 0, 512U));
             CHECK(row_has_pick(pm.picks, 1, kQuarter + 512U));
@@ -3379,14 +3536,14 @@ TEST_SUITE("full") {
             plant_pooled(st_fused, amps);
 
             const ProbedRun p992 = run_probed(d_fused, {{1, 3968}});
-            verify_probed(p992, {{1, 3968}}, t::TopkOrder::AscendingId);
+            verify_probed(p992, {{1, 3968}}, t::TopkOrder::FusedBf16);
             CHECK_FALSE(row_has_pick(p992.picks, 0, kQuarter + 992U));
             CHECK(p992.stats.last_scorer == q::QsaScorerPath::QsaScan);
             CHECK(p992.stats.topk_shortcut_rows == 0U);
             CHECK(p992.stats.topk_radix_rows == 1U);
 
             const ProbedRun p993 = run_probed(d_fused, {{1, 3972}});
-            verify_probed(p993, {{1, 3972}}, t::TopkOrder::AscendingId);
+            verify_probed(p993, {{1, 3972}}, t::TopkOrder::FusedBf16);
             CHECK(row_has_pick(p993.picks, 0, kQuarter + 992U));
             CHECK_FALSE(row_has_pick(p993.picks, 0, kQuarter + 993U));
             const SilentRun t993 = run_silent(prog_f, d_fused, {{1, 3972}}, true);
@@ -3405,7 +3562,7 @@ TEST_SUITE("full") {
             plant_pooled(st_fused, amps);
 
             const ProbedRun p1023 = run_probed(d_fused, {{1, 4092}});
-            verify_probed(p1023, {{1, 4092}}, t::TopkOrder::AscendingId);
+            verify_probed(p1023, {{1, 4092}}, t::TopkOrder::FusedBf16);
             CHECK(row_has_pick(p1023.picks, 0, kQuarter + 1022U));
             CHECK_FALSE(row_has_pick(p1023.picks, 0, kQuarter + 1023U));
             for (std::uint32_t pad = 2U * kQuarter; pad < kTotalT; ++pad) {
@@ -3450,7 +3607,7 @@ TEST_SUITE("full") {
                 tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
             }
             const ProbedRun p1024 = run_probed(d_fused, {{1, 4095}});
-            verify_probed(p1024, {{1, 4095}}, t::TopkOrder::AscendingId);
+            verify_probed(p1024, {{1, 4095}}, t::TopkOrder::FusedBf16);
             CHECK(row_has_pick(p1024.picks, 0, kQuarter + 1023U));
             for (std::uint32_t pad = 2U * kQuarter; pad < kTotalT; ++pad) {
                 CHECK_FALSE(row_has_pick(p1024.picks, 0, pad));

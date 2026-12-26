@@ -236,6 +236,7 @@ const std::set<std::string> engine_keys = {
     "qwen4.shared_expert.layout",
     "qwen4.qsa.fused",
     "qwen4.qsa.score_fp32",
+    "qwen4.qsa.topk_desc",
     "qwen4.gdn_fuse",
     "qwen4.engram_fused",
     "qwen4.drafter.head_vocab",
@@ -958,6 +959,19 @@ TEST_SUITE("config") {
                 error_of([&] { (void)qwen_dense({"qwen4.qsa.fused=false", "qwen4.qsa.score_fp32=true"}); });
             CHECK(e.key() == "qwen4.qsa.score_fp32");
             CHECK(std::string(e.what()).find("qwen4.qsa.score_fp32") != std::string::npos);
+            CHECK(std::string(e.what()).find("qwen4.qsa.fused") != std::string::npos);
+        }
+        CHECK(qwen_dense({}).qsa_topk_desc);
+        CHECK(qwen_dense({"qwen4.qsa.topk_desc=true"}).qsa_topk_desc);
+        CHECK(qwen_dense({"qwen4.qsa.fused=true", "qwen4.qsa.topk_desc=true"}).qsa_topk_desc);
+        CHECK_FALSE(qwen_dense({"qwen4.qsa.fused=true", "qwen4.qsa.topk_desc=false"}).qsa_topk_desc);
+        CHECK_FALSE(qwen_dense({"qwen4.qsa.fused=false", "qwen4.qsa.topk_desc=false"}).qsa_topk_desc);
+        CHECK(qwen_dense({"qwen4.qsa.fused=false"}).qsa_topk_desc);
+        {
+            const ConfigError e =
+                error_of([&] { (void)qwen_dense({"qwen4.qsa.fused=false", "qwen4.qsa.topk_desc=true"}); });
+            CHECK(e.key() == "qwen4.qsa.topk_desc");
+            CHECK(std::string(e.what()).find("qwen4.qsa.topk_desc") != std::string::npos);
             CHECK(std::string(e.what()).find("qwen4.qsa.fused") != std::string::npos);
         }
         CHECK(qwen_dense({}).gdn_fuse == "proj,gates,norm");

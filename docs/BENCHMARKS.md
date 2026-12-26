@@ -206,6 +206,53 @@ Total across 9 prompts: 51/72 facts, 10/18 two-hop chains.
 | `384k` | 392,879 | 20.29 | 0.009228 | 0.009228 | 0.018456 |
 | `500k` | 511,866 | 19.50 | 0.006101 | 0.007169 | 0.014338 |
 
+### Long Gate `C3-GPTQ-v1` baseline (`015-QW4-PERF/C3-LONGGATE-256K-NEEDLES`)
+
+Recorded across `ttb1` and `beha` and assembled on `ttb1` (`ttiom.qw4` `6f1eb7b00447`, `ttiom_dirty: false`, `tt-metal` `e2c005851b`, `C3-GPTQ-v1` Card File `725e5543`, `--spec 0`, 1 Session, greedy, `qwen4.kv_format=bfp8_b`, `qwen4.qsa.topk_desc=true`, `--cap-gib default`; manifest `data/longgate/qwen4-c3-gptq-v1-baseline.json`, baseline dir `longgate/baseline/6f1eb7b00447-725e5543` mirrored on `ttb1` and `beha`; portable MXFP4 `data/longgate/qwen4-baseline.json` remains untouched as Tier-1 reference).
+
+#### Depth-span quality (check `a`, vs fp32 Teacher)
+
+| span | positions | confident | conf. top-1 | top-1 | KL | PPL | Teacher PPL |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| Teacher `set` | 4,995 | 3,522 | 98.01 % | 89.55 % | 0.09304 | 6.234 | 6.322 |
+| `8k` (ending 8,192) | 2,048 | 1,341 | 90.01 % | 76.12 % | 0.37652 | 188.07 | 208.34 |
+| `32k` (ending 32,768) | 2,048 | 1,621 | 93.89 % | 88.23 % | 0.28555 | 132.26 | 134.40 |
+| `64k` (ending 65,536) | 2,048 | 1,900 | 93.68 % | 91.50 % | 0.53242 | 2,398.43 | 2,546.13 |
+| `128k` (ending 131,072) | 2,048 | 1,443 | 99.03 % | 93.31 % | 0.04513 | 3.460 | 3.379 |
+| `192k` (ending 196,608) | 2,048 | 1,698 | 93.93 % | 88.09 % | 0.35613 | 404.42 | 380.32 |
+| `263k` (ending 263,603) | 2,048 | 1,398 | 99.86 % | 94.04 % | 0.02540 | 2.624 | 2.653 |
+| `spans_all` (pooled) | 12,288 | 9,401 | 94.98 % | 88.55 % | 0.27019 | 77.64 | 79.00 |
+
+#### Multi-needle and two-hop retrieval (check `c`, 8 facts + 2 chains, `max_tokens` 8,192)
+
+| depth | seed 1 (facts / chains / toks) | seed 2 (facts / chains / toks) | seed 3 (facts / chains / toks) |
+|:--|--:|--:|--:|
+| 256K (`262,144`) | 8/8, 2/2 (1,132) | 7/8, 2/2 (1,464) | 8/8, 2/2 (972) |
+| 384K (`393,216`) | 8/8, 2/2 (1,019) | 7/8, 2/2 (1,967) | 7/8, 2/2 (1,307) |
+| 500K (`524,288`) | 8/8, 0/2 (8,332) | 6/8, 1/2 (4,164) | 7/8, 2/2 (1,778) |
+
+Total across 9 prompts (`qwen4.qsa.topk_desc=true`, `FusedBf16`): **66/72 facts (91.7 %), 15/18 two-hop chains (83.3 %)** (vs opt-in `qwen4.qsa.topk_desc=false` / `QsaTopkOrder::AscendingId` from `012b77b9`: 66/72 facts, **5/18 chains [27.8 %]**).
+
+#### Agentic replay (check `d`, `opencode` and `omp`)
+
+| depth | harness | cuts | schema valid | tool/arg match | call-token KL vs Teacher |
+|:--|:--|--:|--:|--:|--:|
+| 256K (`262,144`) | `opencode` | 35 | 100.0 % | 48.57 % | 0.00699 |
+| 256K (`262,144`) | `omp` | 27 | 100.0 % | 74.07 % | 0.00554 |
+| 256K (`262,144`) | pooled | 62 | 100.0 % | 59.68 % | 0.00655 |
+| 500K (`524,288`) | `opencode` | 36 | 100.0 % | 38.89 % | — |
+| 500K (`524,288`) | `omp` | 27 | 100.0 % | 66.67 % | — |
+| 500K (`524,288`) | pooled | 63 | 100.0 % | 50.79 % | — |
+
+#### Drift calibration `R` / `R_k` (check `b`, `qwen4.kv_format=bf16` vs `bfp8_b` default)
+
+| depth | boundary token | decode tok/s (`bfp8_b`) | `R_k` | `R` | Numeric Budget bound (`2 × R`) |
+|:--|--:|--:|--:|--:|--:|
+| `128k` | 130,188 | 71.11 | 0.001481 | 0.007343 | — (diagnostic) |
+| `256k` | 261,334 | 70.23 | 0.003018 | 0.007343 | 0.014686 |
+| `384k` | 392,879 | 68.93 | 0.016323 | 0.016323 | 0.032646 |
+| `500k` | 511,866 | 67.68 | 0.008550 | 0.008550 | 0.017099 |
+
 ## Prompt Cache
 
 Agent harness hit ratios: `docs/PROMPT-CACHE.md` § Tested.

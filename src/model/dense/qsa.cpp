@@ -370,6 +370,7 @@ public:
         fused_4d_(qsa_fused_gather_enabled(
             R_, drafter_layer_.has_value(), kv_only_, env.qsa_fused, qsa32_, ix32_, state.format().dtype)),
         score_fp32_(fused_4c_ && env.qsa_score_fp32),
+        topk_desc_(fused_4c_ && env.qsa_topk_desc),
         qsa_packed_(
             !drafter_layer_.has_value() && !kv_only_ && env.qsa_fused && qsa32_ && ix32_ &&
             state.format().dtype == ttnn::DataType::BFLOAT8_B),
@@ -1084,11 +1085,14 @@ private:
                 *scores_,
                 ops::QsaScanConfig{.fp32_scores = score_fp32_},
                 live_rows);
+            const ops::QsaTopkOrder topk_order =
+                topk_desc_ ? (score_fp32_ ? ops::QsaTopkOrder::DescendingScore : ops::QsaTopkOrder::FusedBf16)
+                           : ops::QsaTopkOrder::AscendingId;
             ops::qsa_topk(
                 *scores_,
                 t.tensor(kWindows),
                 picks_,
-                ops::QsaTopkConfig{.order = ops::QsaTopkOrder::AscendingId, .allow_all_visible_shortcut = true},
+                ops::QsaTopkConfig{.order = topk_order, .allow_all_visible_shortcut = true},
                 live_rows,
                 topk_stats_);
             if (probing) {
@@ -1164,6 +1168,7 @@ private:
     std::uint32_t R_;
     bool qsa32_, ix32_, fused_4c_, fused_4d_;
     bool score_fp32_ = false;  // fused 4C decode with qwen4.qsa.score_fp32: FP32 score buffer and qsa_scan
+    bool topk_desc_ = false;   // fused 4C decode with qwen4.qsa.topk_desc: FusedBf16 / DescendingScore top-k order
     bool qsa_packed_ = false;
     bool qsa_fused_decode_ = false;
     bool gated_sharded_ = false;

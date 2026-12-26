@@ -621,3 +621,76 @@ def test_evaluate_zero_shared_positions_does_not_produce_nan(tmp_path):
     assert res.metrics["by_depth"]["256k"]["agreement"] is None
     assert "256k" not in res.numeric_data["drift_by_depth"]
     assert any(b["rule"] == "numeric.b.drift_kl" and b["depth"] == "256k" and not b["pass"] for b in res.budget)
+
+
+def test_calibration_job_extends_timeout_without_affecting_regular_jobs(tmp_path, monkeypatch):
+    import argparse
+    import contextlib
+
+    from ttiom.eval import longgate
+    from ttiom.eval.longgate import runner
+
+    observed: list[tuple[str, int]] = []
+
+    class _FakeSession:
+        def __init__(self, _kind, args):
+            self.out = args.out
+            self.overrides = list(args.set)
+            self.fake = True
+            self.timeout_s = args.timeout
+            self.records = []
+
+        @contextlib.contextmanager
+        def engine(self, name: str, keys=()):
+            observed.append((name, self.timeout_s))
+            self.records.append(
+                argparse.Namespace(wall_s=0.1, config={"build": {}}, memory=None, events=[], lock_wait_s=0)
+            )
+            yield object()
+
+    class _StubCheck:
+        def manifest_keys(self, level, change_class):
+            return ()
+
+        def calibration_jobs(self, level, change_class):
+            return (
+                longgate.JobSpec("full-drift-cal-bf16", ("b",), 524_288, ("long500",), (("qwen4.kv_format", "bf16"),)),
+            )
+
+        def run_job_part(self, ctx, job, engine_run):
+            return {"ok": True}
+
+        def evaluate(self, run_payloads, baseline_payloads, level, change_class):
+            return longgate.CheckResult(check_id="b", metrics={}, budget=[], numeric_data={})
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text('{"version": 1, "entries": {}}\n', encoding="utf-8")
+
+    monkeypatch.setattr(runner, "Session", _FakeSession)
+    monkeypatch.setattr(longgate, "registered_checks", lambda: {"b": _StubCheck()})
+
+    args = argparse.Namespace(
+        level="full",
+        change_class=None,
+        baseline=None,
+        record_baseline=True,
+        checks="b",
+        jobs=None,
+        manifest=manifest_path,
+        baseline_record=None,
+        timeout=runner.MAX_TIMEOUT_S,
+        spec=0,
+        set=[],
+        fake=True,
+        model=None,
+        engine=None,
+        config=None,
+        out=tmp_path / "out",
+    )
+    rc = runner.run(args)
+    assert rc == 0
+    assert observed == [
+        ("full-long", runner.MAX_TIMEOUT_S),
+        ("full-drift-cal-bf16", runner.CALIBRATION_TIMEOUT_S),
+    ]
+    assert runner.CALIBRATION_TIMEOUT_S > runner.MAX_TIMEOUT_S
