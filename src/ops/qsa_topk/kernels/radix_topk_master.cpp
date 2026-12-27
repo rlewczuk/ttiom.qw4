@@ -2430,7 +2430,9 @@ void kernel_main() {
                                     my_cnt * sizeof(uint32_t));
                                 noc_async_write_barrier();
                             }
-                            noc_semaphore_inc(row_leader_sem_noc, 1U);
+                            // Signal on sem_col_gather (not sem_row_gather) so peers advancing immediately to the
+                            // next row's Pass-1 histogram gather (sem_row_gather) cannot satisfy this wait early.
+                            noc_semaphore_inc(coord_col_sem_noc, 1U);
                         }
                     }
                 } else {
@@ -2686,8 +2688,8 @@ void kernel_main() {
                             }
                             if (active_w > 1U) {
                                 noc_async_write_barrier();
-                                row_gather_target += (active_w - 1U);
-                                noc_semaphore_wait_min(sem_row_gather, row_gather_target);
+                                col_gather_target += (active_w - 1U);
+                                noc_semaphore_wait_min(sem_col_gather, col_gather_target);
                                 l1_acquire_barrier();
                             }
                             for (uint32_t i = 0U; i < c0_cnt; ++i) {

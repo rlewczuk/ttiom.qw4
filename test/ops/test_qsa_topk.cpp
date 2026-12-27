@@ -2136,4 +2136,111 @@ TEST_SUITE("device") {
         run_traced(bf16_dev, ord_bf16, kQsaTopkBf16NegInfOrdered, QsaTopkOrder::FusedBf16);
         run_traced(fp32_dev, ord_fp32, kQsaTopkFp32NegInfOrdered, QsaTopkOrder::DescendingScore);
     }
+
+    TEST_CASE("qsa_topk: multi-row-per-group descending sort does not collide with next-row Pass-1 semaphore") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t kT = 2048U;
+        const std::uint16_t neg_inf_bf16 = 0xFF80U;
+        const float neg_inf_f32 = -std::numeric_limits<float>::infinity();
+
+        std::mt19937 rng(2612271U);
+        std::vector<std::uint16_t> bf16_host(std::size_t{kQsaTopkRows} * kT, neg_inf_bf16);
+        std::vector<float> fp32_host(std::size_t{kQsaTopkRows} * kT, neg_inf_f32);
+
+        // Fill all 32 rows with distributions that exercise multi-row-per-group (M_live = 16 and 32 -> 2 and 4 rows
+        // per group) with uneven Row-0 sort slices (some peers get 0 elements while others sort 100+ elements),
+        // alongside wide multi-bin, bf16_small_gt, and all-tied rows.
+        std::normal_distribution<float> wide_dist(0.0F, 12.0F);
+        for (std::uint32_t r = 0; r < kQsaTopkRows; ++r) {
+            const std::size_t base = std::size_t{r} * kT;
+            const std::uint32_t kind = r % 4U;
+            if (kind == 0U) {
+                // Heavily skewed multi-bin: ~250 values in one wide range + ~300 ties in a single bin so some Row-0
+                // peers finish sort immediately (my_cnt == 0) while another peer sorts a large slice.
+                for (std::uint32_t c = 0; c < kT; ++c) {
+                    float v = -10.0F;
+                    if (c < 260U) {
+                        v = 1.0F + static_cast<float>(rng() % 256U) * 0.0625F;
+                    } else if (c < 560U) {
+                        v = 0.5F;
+                    }
+                    bf16_host[base + c] = float_to_bf16_bits(v);
+                    fp32_host[base + c] = v;
+                }
+            } else if (kind == 1U) {
+                // Wide multi-bin normal distribution.
+                for (std::uint32_t c = 0; c < kT; ++c) {
+                    const float v = wide_dist(rng);
+                    bf16_host[base + c] = float_to_bf16_bits(v);
+                    fp32_host[base + c] = v;
+                }
+            } else if (kind == 2U) {
+                // bf16_small_gt (<= 64 strictly greater than tied threshold).
+                for (std::uint32_t c = 0; c < kT; ++c) {
+                    bf16_host[base + c] = float_to_bf16_bits(0.0F);
+                    fp32_host[base + c] = 0.0F;
+                }
+                for (std::uint32_t j = 0; j < 20U; ++j) {
+                    const std::uint32_t pos = 17U + j * 71U;
+                    const float v = 2.0F + static_cast<float>(j) * 0.25F;
+                    bf16_host[base + pos] = float_to_bf16_bits(v);
+                    fp32_host[base + pos] = v;
+                }
+            } else {
+                // All-tied finite score.
+                for (std::uint32_t c = 0; c < kT; ++c) {
+                    bf16_host[base + c] = float_to_bf16_bits(3.0F);
+                    fp32_host[base + c] = 3.0F;
+                }
+            }
+        }
+
+        const auto ord_bf16 = to_ordered_bf16(bf16_host);
+        const auto ord_fp32 = to_ordered_fp32(fp32_host);
+        const Tensor bf16_dev = upload_bf16_scores(dev, bf16_host, kT);
+        const Tensor fp32_dev = upload_fp32_scores(dev, fp32_host, kT);
+
+        for (const std::uint32_t m_live : {16U, 32U}) {
+            const Tensor live_dev = upload_live_rows(dev, m_live);
+            for (const std::uint32_t len_r : {1536U, 2048U}) {
+                CAPTURE(m_live);
+                CAPTURE(len_r);
+                std::vector<std::uint32_t> windows(2U * kQsaTopkRows, 0U);
+                for (std::uint32_t r = 0; r < m_live; ++r) {
+                    windows[2U * r] = 0U;
+                    windows[2U * r + 1U] = len_r;
+                }
+                const Tensor win_dev = upload_windows(dev, windows);
+
+                for (const QsaTopkOrder ord : {QsaTopkOrder::FusedBf16, QsaTopkOrder::DescendingScore}) {
+                    CAPTURE(static_cast<int>(ord));
+                    const auto ref_bf16 = full_sort_topk(
+                        ord_bf16, windows, kQsaTopkRows, kT, kQsaTopkBf16NegInfOrdered, ord, true, m_live);
+                    Tensor picks_bf16 = alloc_picks(dev);
+                    for (int iter = 0; iter < 16; ++iter) {
+                        CAPTURE(iter);
+                        qsa_topk(bf16_dev, win_dev, picks_bf16, QsaTopkConfig{.order = ord}, live_dev);
+                        REQUIRE(picks_bf16.to_vector<std::uint32_t>() == ref_bf16);
+                    }
+                }
+
+                const auto ref_fp32 = full_sort_topk(
+                    ord_fp32,
+                    windows,
+                    kQsaTopkRows,
+                    kT,
+                    kQsaTopkFp32NegInfOrdered,
+                    QsaTopkOrder::DescendingScore,
+                    true,
+                    m_live);
+                Tensor picks_fp32 = alloc_picks(dev);
+                for (int iter = 0; iter < 8; ++iter) {
+                    CAPTURE(iter);
+                    qsa_topk(
+                        fp32_dev, win_dev, picks_fp32, QsaTopkConfig{.order = QsaTopkOrder::DescendingScore}, live_dev);
+                    REQUIRE(picks_fp32.to_vector<std::uint32_t>() == ref_fp32);
+                }
+            }
+        }
+    }
 }
