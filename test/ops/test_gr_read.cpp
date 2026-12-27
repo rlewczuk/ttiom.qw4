@@ -242,8 +242,11 @@ TEST_SUITE("host") {
         CHECK(p.down.emit_inject);
         CHECK(p.up.emit_bf16);
         CHECK_FALSE(p.up.emit_fp32);
-        CHECK(p.cb_bytes == p.down.cb_bytes + p.up.cb_bytes);
+        CHECK(p.cb_bytes >= p.down.cb_bytes + p.up.cb_bytes);
         CHECK(p.cb_bytes <= dev.l1_available_bytes);
+        CHECK(p.cb_w_up_tiles == 128U);
+        CHECK(p.up_blk_n == 4U);
+        CHECK(p.cb_up_part_tiles == 16U);
     }
 
     TEST_CASE("plan_gr_read supports emit_inject=false and independent weight formats including Q8Code") {
@@ -265,7 +268,7 @@ TEST_SUITE("host") {
             CHECK(p.down.weight_format == WeightFormat::Q8Code);
             CHECK(p.up.weight_format == WeightFormat::Bf16);
             CHECK_FALSE(p.down.emit_inject);
-            CHECK(p.cb_bytes == p.down.cb_bytes + p.up.cb_bytes);
+            CHECK(p.cb_bytes >= p.down.cb_bytes + p.up.cb_bytes);
             CHECK(p.cb_bytes <= dev.l1_available_bytes);
         }
 
@@ -284,7 +287,7 @@ TEST_SUITE("host") {
                 8192, 288, dev, cfg, DataType::BFLOAT8_B, DataType::BFLOAT8_B, DataType::BFLOAT16, up_scales);
             CHECK(p.down.weight_format == WeightFormat::Q8Code);
             CHECK(p.up.weight_format == WeightFormat::Q8Code);
-            CHECK(p.cb_bytes == p.down.cb_bytes + p.up.cb_bytes);
+            CHECK(p.cb_bytes >= p.down.cb_bytes + p.up.cb_bytes);
             CHECK(p.cb_bytes <= dev.l1_available_bytes);
         }
     }
@@ -344,8 +347,8 @@ TEST_SUITE("host") {
         {
             DenseStreamDeviceInfo tight = dev;
             const GrReadPlan full = plan_gr_read(8192, 288, dev, base, DataType::BFLOAT16, DataType::BFLOAT16);
-            // Set L1 large enough for each sub-plan individually, but too small for combined.
-            tight.l1_available_bytes = full.cb_bytes - 1ULL;
+            // Set L1 large enough for each sub-plan individually, but too small for combined minimum CBs.
+            tight.l1_available_bytes = full.down.cb_bytes + full.up.cb_bytes - 1ULL;
             CHECK_THROWS_AS(
                 plan_gr_read(8192, 288, tight, base, DataType::BFLOAT16, DataType::BFLOAT16), std::invalid_argument);
         }

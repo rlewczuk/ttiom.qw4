@@ -239,14 +239,14 @@ struct GrReadDeviceOperation {
             } else {
                 add_cb(cb_in0, dp.kt_per_worker * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             }
-            add_cb(cb_w_down, dp.ring_depth * dp.blk_k * w_down_tile, w_down_fmt, w_down_tile);
+            add_cb(cb_w_down, plan.cb_w_down_tiles * w_down_tile, w_down_fmt, w_down_tile);
             add_cb(cb_down_part, dp.nt * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_down_recv, dp.total_cores * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_down_out, fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_act, up.kt * fp32_tile, tt::DataFormat::Float32, fp32_tile);
-            add_cb(cb_w_up, 4U * up.blk_n * up.kt * w_up_tile, w_up_fmt, w_up_tile);
+            add_cb(cb_w_up, plan.cb_w_up_tiles * w_up_tile, w_up_fmt, w_up_tile);
             add_cb(cb_xn, 16U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
-            add_cb(cb_up_part, 8U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_up_part, plan.cb_up_part_tiles * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_up_recv, 16U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             if (has_live_rows) {
                 add_cb(cb_live, 64U, tt::DataFormat::RawUInt32, 64U);
@@ -313,12 +313,14 @@ struct GrReadDeviceOperation {
                 dp.nt,
                 dp.kt_per_bank,
                 dp.kt_per_worker,
-                dp.blk_k,
+                plan.down_blk_k,
                 w_down_tile,
                 cb_w_up,
                 up.kt,
-                up.blk_n,
+                plan.up_blk_n,
                 w_up_tile,
+                plan.cb_w_down_tiles,
+                plan.cb_w_up_tiles,
             };
             reader.config = ReaderConfigDescriptor{};
 
@@ -361,6 +363,7 @@ struct GrReadDeviceOperation {
                 sem_down_recv,
                 sem_act,
                 sem_up_recv,
+                plan.cb_up_part_tiles,
             };
 
             const Buffer* xn_buf = args.xn.buffer();
@@ -416,10 +419,10 @@ struct GrReadDeviceOperation {
                 cb_live,
                 dp.nt,
                 dp.kt_per_worker,
-                dp.blk_k,
+                plan.down_blk_k,
                 dp.total_cores,
                 up.kt,
-                up.blk_n,
+                plan.up_blk_n,
                 up.nt_per_core,
                 up.pack_bf16 ? 1U : 0U,
                 up.pack_fp32 ? 1U : 0U,

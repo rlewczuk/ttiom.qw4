@@ -14,6 +14,11 @@ namespace ttiom::ops::detail {
 struct GrReadPlan {
     GrDownPlan down;
     GrUpMixPlan up;
+    std::uint32_t down_blk_k = 4;
+    std::uint32_t cb_w_down_tiles = 16;
+    std::uint32_t up_blk_n = 2;
+    std::uint32_t cb_w_up_tiles = 64;
+    std::uint32_t cb_up_part_tiles = 16;
     std::uint64_t cb_bytes = 0;
 };
 

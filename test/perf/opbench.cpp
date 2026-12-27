@@ -132,6 +132,7 @@
 #include "ttiom/ops/head_topk.hpp"
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_site_deferred.hpp"
+#include "ttiom/ops/gr_read.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
 #include <ttnn/operations/data_movement/transpose/transpose.hpp>
@@ -5510,16 +5511,37 @@ void add_gr_write_norm(Table& t) {
     struct Spec {
         std::string name;
         GrWriteNormMode mode;
+        GrWriteNormXnLayout xn_layout;
         double bytes;
     };
 
     // DRAM traffic at M_live = 1: residual read (32 KiB) + residual_out write (32 KiB) +
     // norm_w row-0 read (256 * 576 B = 144 KiB).
     const std::vector<Spec> specs = {
-        {"gr_write_norm/write_norm", GrWriteNormMode::WriteNorm, (32.0 + 32.0 + 144.0) * 1024.0},
-        {"gr_write_norm/write_norm_ffn_combine", GrWriteNormMode::WriteNormFfnCombine, (32.0 + 32.0 + 144.0) * 1024.0},
-        {"gr_write_norm/norm_only", GrWriteNormMode::NormOnly, (32.0 + 144.0) * 1024.0},
-        {"gr_write_norm/write_only", GrWriteNormMode::WriteOnly, (32.0 + 32.0) * 1024.0},
+        {"gr_write_norm/write_norm",
+         GrWriteNormMode::WriteNorm,
+         GrWriteNormXnLayout::Sharded64c,
+         (32.0 + 32.0 + 144.0) * 1024.0},
+        {"gr_write_norm/write_norm_16c",
+         GrWriteNormMode::WriteNorm,
+         GrWriteNormXnLayout::Sharded16c,
+         (32.0 + 32.0 + 144.0) * 1024.0},
+        {"gr_write_norm/write_norm_ffn_combine",
+         GrWriteNormMode::WriteNormFfnCombine,
+         GrWriteNormXnLayout::Sharded64c,
+         (32.0 + 32.0 + 144.0) * 1024.0},
+        {"gr_write_norm/write_norm_ffn_combine_16c",
+         GrWriteNormMode::WriteNormFfnCombine,
+         GrWriteNormXnLayout::Sharded16c,
+         (32.0 + 32.0 + 144.0) * 1024.0},
+        {"gr_write_norm/norm_only",
+         GrWriteNormMode::NormOnly,
+         GrWriteNormXnLayout::Sharded64c,
+         (32.0 + 144.0) * 1024.0},
+        {"gr_write_norm/write_only",
+         GrWriteNormMode::WriteOnly,
+         GrWriteNormXnLayout::Sharded64c,
+         (32.0 + 32.0) * 1024.0},
     };
 
     for (const auto& s : specs) {
@@ -5534,7 +5556,7 @@ void add_gr_write_norm(Table& t) {
                 const auto ds_plan = plan_dense_stream(kStreamW, kStreamW, info);
                 const auto y_mc = output_l1_memory_config(ds_plan);
                 const auto post_mc = gr_write_norm_post_l1_memory_config(info);
-                const auto xn_mc = gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded64c);
+                const auto xn_mc = gr_write_norm_xn_l1_memory_config(info, s.xn_layout);
 
                 const Tensor res = zeros(dev, {R, kTotalW}, DataType::FLOAT32, Layout::TILE);
                 const bool has_write = s.mode != GrWriteNormMode::NormOnly;
@@ -5567,6 +5589,110 @@ void add_gr_write_norm(Table& t) {
                 const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{1U}, lr_spec, &dev);
                 const GrWriteNormConfig cfg{.mode = s.mode, .eps = 1e-6f, .zero_centred = true};
                 return {.run = [=] { gr_write_norm(res, y, shared_y, post, norm_w, res_out, xn_out, cfg, live_rows); }};
+            },
+        });
+    }
+}
+
+void add_gr_read(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::DenseStreamConfig;
+    using ttiom::ops::DenseStreamLayout;
+    using ttiom::ops::DenseStreamPlacement;
+    using ttiom::ops::gr_down_post_l1_memory_config;
+    using ttiom::ops::gr_down_weight_memory_config;
+    using ttiom::ops::gr_read;
+    using ttiom::ops::gr_up_mix_output_l1_memory_config;
+    using ttiom::ops::gr_write_norm_xn_l1_memory_config;
+    using ttiom::ops::GrReadConfig;
+    using ttiom::ops::GrWriteNormXnLayout;
+    using ttiom::ops::plan_dense_stream;
+    using ttiom::ops::weight_memory_config;
+    using ttiom::ops::WeightFormat;
+
+    struct Spec {
+        std::string name;
+        DataType w_dt;
+        WeightFormat wf;
+        MathFidelity fid;
+        std::uint32_t m_live;
+    };
+
+    const std::vector<Spec> specs = {
+        {"gr_read/bfp8_l1", DataType::BFLOAT8_B, WeightFormat::Bfp8B, MathFidelity::HiFi2, 1U},
+        {"gr_read/bf16_l1", DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 1U},
+        {"gr_read/bfp8_l1_m4", DataType::BFLOAT8_B, WeightFormat::Bfp8B, MathFidelity::HiFi2, 4U},
+    };
+
+    for (const auto& s : specs) {
+        constexpr std::uint32_t K_DOWN = 8192;
+        constexpr std::uint32_t N_DOWN = 288;
+        constexpr std::uint32_t K_UP = 256;
+        constexpr std::uint32_t N_UP = 8192;
+        constexpr std::uint32_t OUT_W = 2048;
+        const double bpe = (s.w_dt == DataType::BFLOAT8_B) ? 1.0625 : 2.0;
+        const double bytes = bpe * (static_cast<double>(K_DOWN) * N_DOWN + static_cast<double>(K_UP) * N_UP);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = 60,
+            .bytes = bytes,
+            .make = [s, bytes](ttnn::MeshDevice& dev) -> Case {
+                const auto info = dense_stream_device_info(dev);
+                const auto wd_mc = gr_down_weight_memory_config(K_DOWN, N_DOWN, s.w_dt, dev);
+                DenseStreamConfig ds_cfg;
+                ds_cfg.layout = DenseStreamLayout::BankLocalNMajor;
+                ds_cfg.placement = DenseStreamPlacement::Direct16c;
+                ds_cfg.fidelity = s.fid;
+                ds_cfg.weight_format = s.wf;
+                const auto ds_plan =
+                    plan_dense_stream(K_UP, N_UP, info, ds_cfg, DataType::FLOAT32, s.w_dt, DataType::FLOAT32);
+                const auto wu_mc = weight_memory_config(ds_plan, dev);
+
+                const std::uint32_t copies = capped_copies(dev, 80U, bytes);
+                std::vector<Tensor> w_downs;
+                std::vector<Tensor> w_ups;
+                w_downs.reserve(copies);
+                w_ups.reserve(copies);
+                for (std::uint32_t c = 0; c < copies; ++c) {
+                    w_downs.push_back(zeros(dev, {N_DOWN, K_DOWN}, s.w_dt, Layout::TILE, wd_mc));
+                    w_ups.push_back(
+                        zeros(dev, {ds_plan.nt_per_bank * 32U, ds_plan.banks * K_UP}, s.w_dt, Layout::TILE, wu_mc));
+                }
+
+                const Tensor xn = zeros(
+                    dev,
+                    {R, K_DOWN},
+                    DataType::FLOAT32,
+                    Layout::TILE,
+                    gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded16c));
+                const std::optional<Tensor> post_out =
+                    zeros(dev, {128U, 32U}, DataType::FLOAT32, Layout::TILE, gr_down_post_l1_memory_config(info));
+                const std::optional<Tensor> x_bf16 = zeros(
+                    dev,
+                    {R, OUT_W},
+                    DataType::BFLOAT16,
+                    Layout::TILE,
+                    gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
+                const tt::tt_metal::TensorSpec lr_spec(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32,
+                        tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
+                        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1)));
+                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{s.m_live}, lr_spec, &dev);
+                GrReadConfig cfg;
+                cfg.emit_inject = true;
+                cfg.emit_bf16 = true;
+                cfg.emit_fp32 = false;
+                cfg.mirror_dram = false;
+                cfg.fidelity = s.fid;
+                cfg.down_weight_format = s.wf;
+                cfg.up_weight_format = s.wf;
+                const auto cursor = std::make_shared<std::size_t>(0);
+                return {.run = [=] {
+                    const std::size_t idx = (*cursor)++ % copies;
+                    gr_read(xn, w_downs[idx], w_ups[idx], post_out, x_bf16, std::nullopt, std::nullopt, cfg, live_rows);
+                }};
             },
         });
     }
@@ -8651,6 +8777,7 @@ Table benches() {
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);
+    add_gr_read(t);
     add_gr_write_norm(t);
     add_engram_add(t);
     add_wo_a(t);

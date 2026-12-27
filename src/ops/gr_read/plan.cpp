@@ -4,6 +4,8 @@
 
 #include <stdexcept>
 
+#include "ops/dense_stream/plan.hpp"
+
 namespace ttiom::ops::detail {
 
 GrReadPlan plan_gr_read(
@@ -39,11 +41,64 @@ GrReadPlan plan_gr_read(
         throw std::invalid_argument("gr_read: GrDown and GrUpMix worker grids must match");
     }
 
-    p.cb_bytes = p.down.cb_bytes + p.up.cb_bytes;
-    if (p.cb_bytes > dev.l1_available_bytes) {
+    const bool down_q8 = (p.down.weight_format == WeightFormat::Q8Code);
+    const bool up_q8 = (p.up.weight_format == WeightFormat::Q8Code);
+    const std::uint64_t w_down_tile = dense_stream_tile_bytes(w_down_dtype);
+    const std::uint64_t w_up_tile = dense_stream_tile_bytes(w_up_dtype);
+    constexpr std::uint64_t kFp32Tile = 4096ULL;
+
+    const std::uint32_t base_w_down_tiles = p.down.ring_depth * p.down.blk_k;
+    const std::uint32_t base_w_up_tiles = 4U * p.up.blk_n * p.up.kt;
+    const std::uint32_t base_up_part_tiles = 8U;
+
+    p.down_blk_k = down_q8 ? p.down.blk_k : p.down.kt_per_worker;
+    p.cb_w_down_tiles = base_w_down_tiles;
+    p.up_blk_n = up_q8 ? p.up.blk_n : 4U;
+    p.cb_w_up_tiles = base_w_up_tiles;
+    p.cb_up_part_tiles = base_up_part_tiles;
+
+    std::uint64_t cb_bytes = p.down.cb_bytes + p.up.cb_bytes;
+    if (cb_bytes > dev.l1_available_bytes) {
         throw std::invalid_argument("gr_read: circular buffers exceed available L1");
     }
 
+    // Expand CB_UP_PART to 16 tiles (all 4 scatter groups) when L1 allows.
+    const std::uint64_t extra_up_part = (16ULL - base_up_part_tiles) * kFp32Tile;
+    if (cb_bytes + extra_up_part <= dev.l1_available_bytes) {
+        p.cb_up_part_tiles = 16U;
+        cb_bytes += extra_up_part;
+    }
+
+    // Expand CB_W_UP to full 128 tiles (all of w_up per core) so NCRISC never stalls on GrDown.
+    const std::uint32_t full_w_up_tiles = p.up.nt_per_core * p.up.kt;
+    if (full_w_up_tiles > base_w_up_tiles) {
+        const std::uint64_t extra_w_up = static_cast<std::uint64_t>(full_w_up_tiles - base_w_up_tiles) * w_up_tile;
+        if (cb_bytes + extra_w_up <= dev.l1_available_bytes) {
+            p.cb_w_up_tiles = full_w_up_tiles;
+            cb_bytes += extra_w_up;
+        }
+    }
+
+    // For non-Q8 w_down, expand CB_W_DOWN to all DOWN_NT * kt_per_worker tiles (or 4 * kt_per_worker) so NCRISC
+    // pipelines multi-N DRAM bursts without backpressure or CB wraparound.
+    if (!down_q8) {
+        const std::uint32_t full_w_down_tiles = p.down.nt * p.down.kt_per_worker;
+        const std::uint32_t mid_w_down_tiles = 4U * p.down.kt_per_worker;
+        if (full_w_down_tiles > base_w_down_tiles &&
+            cb_bytes + static_cast<std::uint64_t>(full_w_down_tiles - base_w_down_tiles) * w_down_tile <=
+                dev.l1_available_bytes) {
+            p.cb_w_down_tiles = full_w_down_tiles;
+            cb_bytes += static_cast<std::uint64_t>(full_w_down_tiles - base_w_down_tiles) * w_down_tile;
+        } else if (
+            mid_w_down_tiles > base_w_down_tiles &&
+            cb_bytes + static_cast<std::uint64_t>(mid_w_down_tiles - base_w_down_tiles) * w_down_tile <=
+                dev.l1_available_bytes) {
+            p.cb_w_down_tiles = mid_w_down_tiles;
+            cb_bytes += static_cast<std::uint64_t>(mid_w_down_tiles - base_w_down_tiles) * w_down_tile;
+        }
+    }
+
+    p.cb_bytes = cb_bytes;
     return p;
 }
 

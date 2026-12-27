@@ -338,6 +338,8 @@ struct GrWriteNormDeviceOperation {
             compute.kernel_source = gr_write_norm_kernels::compute;
             compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             compute.core_ranges = worker_crs;
+            const bool y_is_bf16 = has_write && args.y->dtype() == ttnn::DataType::BFLOAT16;
+            const bool sh_is_bf16 = has_combine && args.shared_y->dtype() == ttnn::DataType::BFLOAT16;
             compute.compile_time_args = {
                 cb_res,
                 cb_y,
@@ -358,6 +360,8 @@ struct GrWriteNormDeviceOperation {
                 attrs.eps_bits,
                 std::bit_cast<std::uint32_t>(inv_g),
                 has_live ? 1U : 0U,
+                y_is_bf16 ? 1U : 0U,
+                sh_is_bf16 ? 1U : 0U,
             };
             ComputeConfigDescriptor cc{
                 .math_fidelity = MathFidelity::HiFi4,

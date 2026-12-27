@@ -28,6 +28,15 @@ inline void unpack_xy(uint32_t packed, uint32_t& x, uint32_t& y) {
     y = packed & 0xFFFFU;
 }
 
+[[gnu::noinline]] void read_fp32_tile_or_live(uint64_t src_noc, uint32_t dst, bool fast_live, uint32_t live_bytes) {
+    if (fast_live) {
+        noc_async_read(src_noc, dst, live_bytes);
+        noc_async_read(src_noc + kFp32FaceBytes, dst + kFp32FaceBytes, live_bytes);
+    } else {
+        noc_async_read(src_noc, dst, kFp32TileBytes);
+    }
+}
+
 [[gnu::noinline]] void write_fp32_tile_or_live(uint32_t src, uint64_t dst_noc, bool fast_live, uint32_t live_bytes) {
     if (fast_live) {
         noc_async_write(src, dst_noc, live_bytes);
@@ -70,8 +79,9 @@ void kernel_main() {
     constexpr uint32_t SEM_DOWN_RECV = get_compile_time_arg_val(27);
     constexpr uint32_t SEM_ACT = get_compile_time_arg_val(28);
     constexpr uint32_t SEM_UP_RECV = get_compile_time_arg_val(29);
+    constexpr uint32_t CB_UP_PART_TILES = get_compile_time_arg_val(30);
 
-    constexpr auto xn_args = TensorAccessorArgs<30>();
+    constexpr auto xn_args = TensorAccessorArgs<31>();
     constexpr auto post_args = TensorAccessorArgs<xn_args.next_compile_time_args_offset()>();
     constexpr auto out_bf16_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
     constexpr auto out_fp32_args = TensorAccessorArgs<out_bf16_args.next_compile_time_args_offset()>();
@@ -114,7 +124,14 @@ void kernel_main() {
     cb_reserve_back(CB_UP_RECV, 16);
     const uint32_t up_recv_base = get_write_ptr(CB_UP_RECV);
 
-    // 1. Read dynamic M_live once into CB_LIVE and publish to TRISC.
+    // 1. When XN_DOWN_MODE == 1 (Direct16c L1 zero-copy), publish CB_IN0 immediately so TRISC starts GrDown Phase 1
+    //    without waiting for the live_rows_table read.
+    if constexpr (XN_DOWN_MODE == 1) {
+        cb_reserve_back(CB_IN0, DOWN_KT_PER_WORKER);
+        cb_push_back(CB_IN0, DOWN_KT_PER_WORKER);
+    }
+
+    // 2. Read dynamic M_live once into CB_LIVE and publish to TRISC.
     uint32_t m_live = 32;
     if constexpr (HAS_LIVE_ROWS != 0) {
         cb_reserve_back(CB_LIVE, 1);
@@ -129,8 +146,8 @@ void kernel_main() {
     const bool fast_live = (m_live >= 1 && m_live <= 4);
     const uint32_t live_bytes = fast_live ? (m_live * kFp32RowBytes) : kFp32FaceBytes;
 
-    // 2. Load GrDown xn tiles into CB_IN0 (zero-copy when XN_DOWN_MODE == 1).
-    {
+    // 3. Load GrDown xn tiles into CB_IN0 when not zero-copy.
+    if constexpr (XN_DOWN_MODE != 1) {
         cb_reserve_back(CB_IN0, DOWN_KT_PER_WORKER);
         if constexpr (XN_DOWN_MODE == 0) {
             const auto xn_acc = TensorAccessor(xn_args, xn_addr, kFp32TileBytes);
@@ -212,12 +229,7 @@ void kernel_main() {
                 const uint32_t soff = get_arg_val<uint32_t>(xn_up_arg_base + slot * 2 + 1);
                 src_noc = get_noc_addr(sx, sy, xn_addr + soff);
             }
-            if (fast_live) {
-                noc_async_read(src_noc, dst, live_bytes);
-                noc_async_read(src_noc + kFp32FaceBytes, dst + kFp32FaceBytes, live_bytes);
-            } else {
-                noc_async_read(src_noc, dst, kFp32TileBytes);
-            }
+            read_fp32_tile_or_live(src_noc, dst, fast_live, live_bytes);
         }
     }
 
@@ -293,20 +305,39 @@ void kernel_main() {
 
     // 7. GrUpMix Phase 1: scatter completed 4-tile g groups from CB_UP_PART to destination combiners' CB_UP_RECV.
     {
+        DeviceZoneScopedN("grr_w_up_scatter");
         const uint32_t dst_slot_base = up_recv_base + up_stream_id * 4 * kFp32TileBytes;
-        for (uint32_t grp = 0; grp < 4; ++grp) {
-            const uint32_t dx = dst_x[grp];
-            const uint32_t dy = dst_y[grp];
-            cb_wait_front(CB_UP_PART, 4);
-            const uint32_t src_base = get_read_ptr(CB_UP_PART);
-            for (uint32_t t = 0; t < 4; ++t) {
-                const uint32_t src = src_base + t * kFp32TileBytes;
-                const uint32_t dst = dst_slot_base + t * kFp32TileBytes;
-                write_fp32_tile_or_live(src, get_noc_addr(dx, dy, dst), fast_live, live_bytes);
+        if constexpr (CB_UP_PART_TILES >= 16U) {
+            const uint32_t part_base = get_read_ptr(CB_UP_PART);
+            for (uint32_t grp = 0; grp < 4; ++grp) {
+                const uint32_t dx = dst_x[grp];
+                const uint32_t dy = dst_y[grp];
+                cb_wait_front(CB_UP_PART, (grp + 1U) * 4U);
+                const uint32_t src_base = part_base + grp * 4U * kFp32TileBytes;
+                for (uint32_t t = 0; t < 4; ++t) {
+                    const uint32_t src = src_base + t * kFp32TileBytes;
+                    const uint32_t dst = dst_slot_base + t * kFp32TileBytes;
+                    write_fp32_tile_or_live(src, get_noc_addr(dx, dy, dst), fast_live, live_bytes);
+                }
+                noc_semaphore_inc(get_noc_addr(dx, dy, sem_up_recv_addr), 1);
             }
-            noc_semaphore_inc(get_noc_addr(dx, dy, sem_up_recv_addr), 1);
             noc_async_writes_flushed();
-            cb_pop_front(CB_UP_PART, 4);
+            cb_pop_front(CB_UP_PART, 16);
+        } else {
+            for (uint32_t grp = 0; grp < 4; ++grp) {
+                const uint32_t dx = dst_x[grp];
+                const uint32_t dy = dst_y[grp];
+                cb_wait_front(CB_UP_PART, 4);
+                const uint32_t src_base = get_read_ptr(CB_UP_PART);
+                for (uint32_t t = 0; t < 4; ++t) {
+                    const uint32_t src = src_base + t * kFp32TileBytes;
+                    const uint32_t dst = dst_slot_base + t * kFp32TileBytes;
+                    write_fp32_tile_or_live(src, get_noc_addr(dx, dy, dst), fast_live, live_bytes);
+                }
+                noc_semaphore_inc(get_noc_addr(dx, dy, sem_up_recv_addr), 1);
+                noc_async_writes_flushed();
+                cb_pop_front(CB_UP_PART, 4);
+            }
         }
     }
 

@@ -106,7 +106,7 @@ void kernel_main() {
         const uint32_t scale_base = get_write_ptr(CB_SCALE);
         const uint32_t rx = reducer_xy >> 16;
         const uint32_t ry = reducer_xy & 0xFFFFU;
-        const uint32_t xfer_bytes = live_fast ? FP32_FACE_BYTES : FP32_TILE_BYTES;
+        const uint32_t xfer_bytes = live_fast ? (m_live * FP32_ROW_BYTES) : FP32_TILE_BYTES;
 
         // 3. Send partial to stream s reducer slot c + semaphore increment.
         {
@@ -114,8 +114,8 @@ void kernel_main() {
             cb_wait_front(CB_PART, 1);
             const uint32_t src = get_read_ptr(CB_PART);
             noc_async_write(src, get_noc_addr(rx, ry, recv_base + chunk * FP32_TILE_BYTES), xfer_bytes);
-            noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(rx, ry, get_semaphore(SEM_PARTIALS)), 1);
+            noc_async_writes_flushed();
             cb_pop_front(CB_PART, 1);
         }
 
@@ -144,22 +144,20 @@ void kernel_main() {
             if (live_fast) {
                 const uint32_t live_bytes = m_live * FP32_ROW_BYTES;
                 for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-                    cb_wait_front(CB_XN, 1);
-                    const uint32_t src = get_read_ptr(CB_XN);
+                    cb_wait_front(CB_XN, k + 1);
+                    const uint32_t src = get_read_ptr(CB_XN) + k * FP32_TILE_BYTES;
                     const uint64_t tile_noc = xn_acc.get_noc_addr(stream_tile0 + k);
                     noc_async_write(src, tile_noc, live_bytes);
                     noc_async_write(src + FP32_FACE_BYTES, tile_noc + FP32_FACE_BYTES, live_bytes);
-                    noc_async_write_barrier();
-                    cb_pop_front(CB_XN, 1);
                 }
             } else {
                 for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-                    cb_wait_front(CB_XN, 1);
-                    noc_async_write_page(stream_tile0 + k, xn_acc, get_read_ptr(CB_XN));
-                    noc_async_write_barrier();
-                    cb_pop_front(CB_XN, 1);
+                    cb_wait_front(CB_XN, k + 1);
+                    noc_async_write_page(stream_tile0 + k, xn_acc, get_read_ptr(CB_XN) + k * FP32_TILE_BYTES);
                 }
             }
+            noc_async_write_barrier();
+            cb_pop_front(CB_XN, TILES_PER_WORKER);
         } else if constexpr (XN_MODE == 2) {
             DeviceZoneScopedN("gwn_w_xn_16c");
             const uint32_t dx = xn_16c_xy >> 16;
@@ -168,25 +166,26 @@ void kernel_main() {
             if (live_fast) {
                 const uint32_t live_bytes = m_live * FP32_ROW_BYTES;
                 for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-                    cb_wait_front(CB_XN, 1);
-                    const uint32_t src = get_read_ptr(CB_XN);
+                    cb_wait_front(CB_XN, k + 1);
+                    const uint32_t src = get_read_ptr(CB_XN) + k * FP32_TILE_BYTES;
                     const uint32_t dst = dst_base + k * FP32_TILE_BYTES;
                     noc_async_write(src, get_noc_addr(dx, dy, dst), live_bytes);
                     noc_async_write(src + FP32_FACE_BYTES, get_noc_addr(dx, dy, dst + FP32_FACE_BYTES), live_bytes);
-                    noc_async_write_barrier();
-                    cb_pop_front(CB_XN, 1);
                 }
             } else {
                 for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-                    cb_wait_front(CB_XN, 1);
+                    cb_wait_front(CB_XN, k + 1);
                     noc_async_write(
-                        get_read_ptr(CB_XN), get_noc_addr(dx, dy, dst_base + k * FP32_TILE_BYTES), FP32_TILE_BYTES);
-                    noc_async_write_barrier();
-                    cb_pop_front(CB_XN, 1);
+                        get_read_ptr(CB_XN) + k * FP32_TILE_BYTES,
+                        get_noc_addr(dx, dy, dst_base + k * FP32_TILE_BYTES),
+                        FP32_TILE_BYTES);
                 }
             }
+            noc_async_write_barrier();
+            cb_pop_front(CB_XN, TILES_PER_WORKER);
         }
     }
 
+    noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

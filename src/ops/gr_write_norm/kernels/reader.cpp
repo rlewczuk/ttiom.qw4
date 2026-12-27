@@ -18,6 +18,33 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "api/tensor/tensor_accessor.h"
 
+namespace {
+
+[[gnu::noinline]] void replicate_col_to_tile(
+    const volatile tt_l1_ptr uint32_t* src,
+    volatile tt_l1_ptr uint32_t* dst,
+    uint32_t col,
+    bool live_fast,
+    uint32_t m_live) {
+    const uint32_t rows = live_fast ? m_live : 16U;
+    for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t v0 = src[r * 16 + col];
+        for (uint32_t j = 0; j < 16; ++j) {
+            dst[r * 16 + j] = v0;
+            dst[256 + r * 16 + j] = v0;
+        }
+        if (!live_fast) {
+            const uint32_t v1 = src[512 + r * 16 + col];
+            for (uint32_t j = 0; j < 16; ++j) {
+                dst[512 + r * 16 + j] = v1;
+                dst[768 + r * 16 + j] = v1;
+            }
+        }
+    }
+}
+
+}  // namespace
+
 void kernel_main() {
     constexpr uint32_t CB_RES = get_compile_time_arg_val(0);
     constexpr uint32_t CB_Y = get_compile_time_arg_val(1);
@@ -213,20 +240,7 @@ void kernel_main() {
             cb_reserve_back(CB_POST, 1);
             const auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(post_raw_ptr);
             auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_POST));
-            if (live_fast) {
-                for (uint32_t r = 0; r < m_live; ++r) {
-                    const uint32_t val = src[r * 16 + stream];
-                    for (uint32_t j = 0; j < 16; ++j) {
-                        dst[r * 16 + j] = val;
-                        dst[256 + r * 16 + j] = val;
-                    }
-                }
-            } else {
-                for (uint32_t r = 0; r < 16; ++r) {
-                    dst[r * 16] = src[r * 16 + stream];
-                    dst[512 + r * 16] = src[512 + r * 16 + stream];
-                }
-            }
+            replicate_col_to_tile(src, dst, stream, live_fast, m_live);
             cb_push_back(CB_POST, 1);
             cb_push_back(CB_Y, TILES_PER_WORKER);
             if constexpr (HAS_FFN_COMBINE == 1) {
@@ -256,12 +270,17 @@ void kernel_main() {
                 for (uint32_t i = 0; i < 16; ++i) {
                     const uint32_t v0 = static_cast<uint32_t>(src[i]) << 16;
                     const uint32_t v1 = static_cast<uint32_t>(src[256 + i]) << 16;
-                    dst[i] = v0;
-                    dst[256 + i] = v1;
                     if (live_fast) {
-                        for (uint32_t r = 1; r < m_live; ++r) {
+                        for (uint32_t r = 0; r < m_live; ++r) {
                             dst[r * 16 + i] = v0;
                             dst[256 + r * 16 + i] = v1;
+                        }
+                    } else {
+                        for (uint32_t r = 0; r < 16; ++r) {
+                            dst[r * 16 + i] = v0;
+                            dst[256 + r * 16 + i] = v1;
+                            dst[512 + r * 16 + i] = v0;
+                            dst[768 + r * 16 + i] = v1;
                         }
                     }
                 }
@@ -284,17 +303,8 @@ void kernel_main() {
             auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_SCALES));
             noc_semaphore_wait(sem, 1);
             noc_semaphore_set(sem, 0);
-            if (live_fast) {
-                // Replicate scale[r, 0] across all 32 cols of rows 0..m_live-1 for band-0 normalize.
-                auto* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_SCALE));
-                for (uint32_t r = 0; r < m_live; ++r) {
-                    const uint32_t val = sc[r * 16];
-                    for (uint32_t j = 0; j < 16; ++j) {
-                        sc[r * 16 + j] = val;
-                        sc[256 + r * 16 + j] = val;
-                    }
-                }
-            }
+            auto* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_SCALE));
+            replicate_col_to_tile(sc, sc, 0, live_fast, m_live);
             cb_push_back(CB_SCALE, 1);
         }
     }

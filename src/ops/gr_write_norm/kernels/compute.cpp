@@ -13,14 +13,11 @@
 #include "api/compute/cb_api.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
-#include "api/compute/eltwise_binary_sfpu.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
-#include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -44,6 +41,8 @@ constexpr bool ZERO_CENTRED = get_compile_time_arg_val(15) != 0;
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(16);
 constexpr uint32_t INV_G_BITS = get_compile_time_arg_val(17);
 constexpr bool HAS_LIVE_ROWS = get_compile_time_arg_val(18) != 0;
+constexpr bool Y_IS_BF16 = get_compile_time_arg_val(19) != 0;
+constexpr bool SHARED_IS_BF16 = get_compile_time_arg_val(20) != 0;
 
 constexpr uint32_t TILES_PER_WORKER = 4;
 constexpr uint32_t CHUNKS = 16;
@@ -55,9 +54,10 @@ namespace ttiom_gr_write_norm {
 
 using sfpi::dst_reg;
 using sfpi::vFloat;
+using sfpi::vInt;
 
 // Exact block_norm row_sum: one FP32 tree for every row into col 0 of that row (all 32 rows).
-inline void row_sum_all() {
+[[gnu::noipa]] inline void row_sum_all() {
 #pragma GCC unroll 2
     for (int pair = 0; pair < 32; pair += 16) {
 #pragma GCC unroll 4
@@ -79,18 +79,77 @@ inline void row_sum_all() {
     }
 }
 
-// Band-0 (rows 0..3) helper: DST0 = DST0 + DST1 (exact IEEE FP32 add on rows 0..3).
-inline void add_live4_01() {
-    constexpr int idxs[4] = {0, 1, 8, 9};
-#pragma GCC unroll 4
-    for (int i = 0; i < 4; ++i) {
-        const int r = idxs[i];
-        dst_reg[r] = vFloat(dst_reg[r]) + vFloat(dst_reg[32 + r]);
+// Generic FP32 add: DST0 = DST0 + DST1 over `rows` SFPU vectors per face.
+[[gnu::noipa]] inline void add_01(int rows) {
+    for (int r = 0; r < rows; ++r) {
+        dst_reg[0] = vFloat(dst_reg[0]) + vFloat(dst_reg[32]);
+        dst_reg++;
+    }
+}
+
+// Full-tile square: DST[dst] = DST[dst] * DST[dst] (used for full-tile sum_squares).
+[[gnu::noipa]] inline void square_tile(int rows) {
+    for (int r = 0; r < rows; ++r) {
+        vFloat x = dst_reg[0];
+        dst_reg[0] = x * x;
+        dst_reg++;
+    }
+}
+
+// Full-tile write: DST0 = (DST0 * DST1) + DST2, storing intermediate to prevent FMA fusion.
+[[gnu::noipa]] inline void write_full(int rows) {
+    for (int r = 0; r < rows; ++r) {
+        dst_reg[0] = vFloat(dst_reg[0]) * vFloat(dst_reg[32]);
+        dst_reg[0] = vFloat(dst_reg[0]) + vFloat(dst_reg[64]);
+        dst_reg++;
+    }
+}
+
+// Full-tile normalize: DST0 = (DST0 * DST1) * (ZERO_CENTRED ? (DST2 + 1.0f) : DST2).
+template <bool ZC>
+[[gnu::noipa]] inline void norm_full(int rows) {
+    for (int r = 0; r < rows; ++r) {
+        vFloat w = dst_reg[64];
+        if constexpr (ZC) {
+            w = w + vFloat(1.0f);
+        }
+        dst_reg[0] = vFloat(dst_reg[0]) * vFloat(dst_reg[32]);
+        dst_reg[0] = vFloat(dst_reg[0]) * w;
+        dst_reg++;
+    }
+}
+
+// Non-unrolled rsqrt over `rows` SFPU vectors so full-tile and band-0 share one binary implementation.
+[[gnu::noipa]] inline void rsqrt_rows(int rows) {
+    for (int r = 0; r < rows; ++r) {
+        ckernel::sfpu::calculate_rsqrt<APPROX, 1, DST_ACCUM_MODE, false>();
+    }
+}
+
+// Non-unrolled FP32->BF16 typecast over `pairs` 2-vector groups so full-tile and band-0 share one implementation.
+[[gnu::noipa]] inline void typecast_f32_bf16_pairs(int pairs) {
+    for (int p = 0; p < pairs; ++p) {
+        ckernel::sfpu::calculate_typecast_fp32_to_fp16b<APPROX, 2>();
+    }
+}
+
+// Scale by inv_g then add eps (storing intermediate to prevent FMA fusion, matching mul_unary + add_unary).
+[[gnu::noipa]] inline void mul_inv_g_add_eps(int rows) {
+    union {
+        uint32_t u;
+        float f;
+    } inv_g_c{INV_G_BITS}, eps_c{EPS_BITS};
+    const vFloat inv_g = inv_g_c.f;
+    const vFloat eps = eps_c.f;
+    for (int r = 0; r < rows; ++r) {
+        dst_reg[0] = vFloat(dst_reg[0]) * inv_g;
+        dst_reg[0] = vFloat(dst_reg[0]) + eps;
+        dst_reg++;
     }
 }
 
 // Band-0 (rows 0..3) write: DST0 = (DST0 * DST1) + DST2, storing intermediate to prevent FMA fusion.
-inline void write_live4() {
+[[gnu::noipa]] inline void write_live4() {
     constexpr int idxs[4] = {0, 1, 8, 9};
 #pragma GCC unroll 4
     for (int i = 0; i < 4; ++i) {
@@ -105,7 +164,7 @@ inline void write_live4() {
 }
 
 // Band-0 (rows 0..3) sum of squares of DST0..3 in ascending k order, then row_sum into col 0.
-inline void sum_squares_live4() {
+[[gnu::noipa]] inline void sum_squares_live4() {
     constexpr int idxs[4] = {0, 1, 8, 9};
 #pragma GCC unroll 4
     for (int i = 0; i < 4; ++i) {
@@ -139,16 +198,15 @@ inline void sum_squares_live4() {
 }
 
 // Band-0 (rows 0..3, col 0) reducer batch add: DST0 += DST1 (+ DST2 (+ DST3)) in ascending order.
-template <int BATCH>
-inline void reduce_add_live4_batch() {
+[[gnu::noipa]] inline void reduce_add_live4_batch(int batch) {
     vFloat acc = dst_reg[0];
-    if constexpr (BATCH >= 1) {
+    if (batch >= 1) {
         acc = acc + vFloat(dst_reg[32]);
     }
-    if constexpr (BATCH >= 2) {
+    if (batch >= 2) {
         acc = acc + vFloat(dst_reg[64]);
     }
-    if constexpr (BATCH >= 3) {
+    if (batch >= 3) {
         acc = acc + vFloat(dst_reg[96]);
     }
     dst_reg[0] = acc;
@@ -157,7 +215,7 @@ inline void reduce_add_live4_batch() {
 // Band-0 (rows 0..3) normalize: DST0 = (DST0 * DST1) * (ZERO_CENTRED ? (DST2 + 1.0f) : DST2).
 // DST1 (scale) and DST2 (w) are pre-replicated across all 32 cols of rows 0..m_live-1 by reader.cpp.
 template <bool ZC>
-inline void norm_live4() {
+[[gnu::noipa]] inline void norm_live4() {
     constexpr int idxs[4] = {0, 1, 8, 9};
 #pragma GCC unroll 4
     for (int i = 0; i < 4; ++i) {
@@ -179,15 +237,43 @@ inline void norm_live4() {
 
 namespace {
 
-uint32_t srca = CB_RES;
+uint32_t srca_cb = CB_RES;
+bool srca_is_bf16 = false;
 
-inline void copy(uint32_t cb, uint32_t tile, uint32_t dst) {
-    if (srca != cb) {
-        reconfig_data_format_srca(srca, cb);
-        srca = cb;
+[[gnu::noipa]] void do_copy_init(uint32_t cb) { copy_init(cb); }
+
+[[gnu::noipa]] void do_reconfig_and_copy_init(uint32_t old_cb, uint32_t new_cb) {
+    reconfig_data_format_srca(old_cb, new_cb);
+    do_copy_init(new_cb);
+}
+
+[[gnu::noipa]] void do_copy_tile(uint32_t cb, uint32_t tile, uint32_t dst) { copy_tile(cb, tile, dst); }
+
+[[gnu::noipa]] void do_pack_tile(uint32_t dst, uint32_t cb) { pack_tile(dst, cb); }
+
+inline void copy_fp32(uint32_t cb, uint32_t tile, uint32_t dst) {
+    if constexpr (Y_IS_BF16 || SHARED_IS_BF16) {
+        if (srca_is_bf16) {
+            do_reconfig_and_copy_init(srca_cb, cb);
+            srca_cb = cb;
+            srca_is_bf16 = false;
+        }
     }
-    copy_init(cb);
-    copy_tile(cb, tile, dst);
+    do_copy_tile(cb, tile, dst);
+}
+
+template <bool IS_BF16>
+inline void copy_maybe_bf16(uint32_t cb, uint32_t tile, uint32_t dst) {
+    if constexpr (IS_BF16) {
+        if (!srca_is_bf16) {
+            do_reconfig_and_copy_init(srca_cb, cb);
+            srca_cb = cb;
+            srca_is_bf16 = true;
+        }
+        do_copy_tile(cb, tile, dst);
+    } else {
+        copy_fp32(cb, tile, dst);
+    }
 }
 
 inline void write_residual(bool live_fast) {
@@ -204,53 +290,34 @@ inline void write_residual(bool live_fast) {
     }
     res.wait_front(TILES_PER_WORKER);
 
-    pack_reconfig_data_format(CB_RPRIME);
-    if (live_fast) {
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            rprime.reserve_back(1);
-            tile_regs_acquire();
-            copy(CB_Y, k, 0);
-            if constexpr (HAS_FFN_COMBINE) {
-                copy(CB_SHARED, k, 1);
-                MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::add_live4_01, 0, VectorMode::None)));
-                typecast_tile_init<f32, bf16>();
-                typecast_tile<f32, bf16>(0);
-            }
-            copy(CB_POST, 0, 1);
-            copy(CB_RES, k, 2);
+    const auto vmode = live_fast ? VectorMode::R : VectorMode::RC;
+    const int add_rows = live_fast ? 2 : 8;
+    const int tc_pairs = live_fast ? 1 : 4;
+    for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
+        rprime.reserve_back(1);
+        tile_regs_acquire();
+        copy_maybe_bf16<Y_IS_BF16>(CB_Y, k, 0);
+        if constexpr (HAS_FFN_COMBINE) {
+            copy_maybe_bf16<SHARED_IS_BF16>(CB_SHARED, k, 1);
             MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::add_01, 0, vmode, add_rows)));
+            typecast_tile_init<f32, bf16>();
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ttiom_gr_write_norm::typecast_f32_bf16_pairs, 0, vmode, tc_pairs)));
+        }
+        copy_fp32(CB_POST, 0, 1);
+        copy_fp32(CB_RES, k, 2);
+        MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        if (live_fast) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::write_live4, 0, VectorMode::None)));
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, CB_RPRIME);
-            tile_regs_release();
-            rprime.push_back(1);
+        } else {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::write_full, 0, VectorMode::RC, 8)));
         }
-    } else {
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            rprime.reserve_back(1);
-            tile_regs_acquire();
-            copy(CB_Y, k, 0);
-            if constexpr (HAS_FFN_COMBINE) {
-                copy(CB_SHARED, k, 1);
-                add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
-                typecast_tile_init<f32, bf16>();
-                typecast_tile<f32, bf16>(0);
-            }
-            copy(CB_POST, 0, 1);
-            sfpu_mul_bcast_col_init();
-            sfpu_mul_bcast_col(0, 1);
-            copy(CB_RES, k, 1);
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, CB_RPRIME);
-            tile_regs_release();
-            rprime.push_back(1);
-        }
+        tile_regs_commit();
+        tile_regs_wait();
+        do_pack_tile(0, CB_RPRIME);
+        tile_regs_release();
+        rprime.push_back(1);
     }
 
     res.pop_front(TILES_PER_WORKER);
@@ -269,36 +336,27 @@ inline void sum_squares(bool live_fast) {
 
     src.wait_front(TILES_PER_WORKER);
     part.reserve_back(1);
-    pack_reconfig_data_format(CB_PART);
     tile_regs_acquire();
     if (live_fast) {
-        if (srca != CB_SRC) {
-            reconfig_data_format_srca(srca, CB_SRC);
-            srca = CB_SRC;
-        }
-        copy_init(CB_SRC);
         for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            copy_tile(CB_SRC, k, k);
+            copy_fp32(CB_SRC, k, k);
         }
         MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::sum_squares_live4, 0, VectorMode::None)));
     } else {
-        copy(CB_SRC, 0, 0);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 0, 0);
-        for (uint32_t k = 1; k < TILES_PER_WORKER; ++k) {
-            copy(CB_SRC, k, 1);
-            mul_binary_tile_init();
-            mul_binary_tile(1, 1, 1);
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
-        }
+        copy_fp32(CB_SRC, 0, 0);
         MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::square_tile, 0, VectorMode::RC, 8)));
+        for (uint32_t k = 1; k < TILES_PER_WORKER; ++k) {
+            copy_fp32(CB_SRC, k, 1);
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::square_tile, 1, VectorMode::RC, 8)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::add_01, 0, VectorMode::RC, 8)));
+        }
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::row_sum_all, 0, VectorMode::None)));
     }
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(0, CB_PART);
+    do_pack_tile(0, CB_PART);
     tile_regs_release();
     part.push_back(1);
 }
@@ -310,58 +368,37 @@ inline void reduce(bool live_fast) {
 
     recv.wait_front(CHUNKS);
     s.reserve_back(1);
-    pack_reconfig_data_format(CB_S);
     tile_regs_acquire();
     if (live_fast) {
-        if (srca != CB_RECV) {
-            reconfig_data_format_srca(srca, CB_RECV);
-            srca = CB_RECV;
-        }
-        copy_init(CB_RECV);
-        copy_tile(CB_RECV, 0, 0);
+        copy_fp32(CB_RECV, 0, 0);
+        MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         uint32_t c = 1;
         while (c < CHUNKS) {
             const uint32_t batch = (CHUNKS - c >= 3U) ? 3U : (CHUNKS - c);
-            if (c > 1) {
-                copy_init(CB_RECV);
-            }
             for (uint32_t j = 0; j < batch; ++j) {
-                copy_tile(CB_RECV, c + j, 1 + j);
+                do_copy_tile(CB_RECV, c + j, 1 + j);
             }
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            if (batch == 3U) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_gr_write_norm::reduce_add_live4_batch<3>, 0, VectorMode::None)));
-            } else if (batch == 2U) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_gr_write_norm::reduce_add_live4_batch<2>, 0, VectorMode::None)));
-            } else {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_gr_write_norm::reduce_add_live4_batch<1>, 0, VectorMode::None)));
-            }
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ttiom_gr_write_norm::reduce_add_live4_batch, 0, VectorMode::None, static_cast<int>(batch))));
             c += batch;
         }
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, INV_G_BITS);
-        add_unary_tile(0, EPS_BITS);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::mul_inv_g_add_eps, 0, VectorMode::None, 1)));
         rsqrt_tile_init();
-        rsqrt_tile(0);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::rsqrt_rows, 0, VectorMode::None, 1)));
     } else {
-        copy(CB_RECV, 0, 0);
+        copy_fp32(CB_RECV, 0, 0);
+        MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         for (uint32_t c = 1; c < CHUNKS; ++c) {
-            copy(CB_RECV, c, 1);
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            do_copy_tile(CB_RECV, c, 1);
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::add_01, 0, VectorMode::RC, 8)));
         }
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, INV_G_BITS);
-        add_unary_tile(0, EPS_BITS);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::mul_inv_g_add_eps, 0, VectorMode::RC, 8)));
         rsqrt_tile_init();
-        rsqrt_tile(0);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::rsqrt_rows, 0, VectorMode::RC, 8)));
     }
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(0, CB_S);
+    do_pack_tile(0, CB_S);
     tile_regs_release();
     s.push_back(1);
     recv.pop_front(CHUNKS);
@@ -377,44 +414,25 @@ inline void normalize(bool live_fast) {
 
     scales.wait_front(1);
     ws.wait_front(TILES_PER_WORKER);
-    pack_reconfig_data_format(CB_XN);
-    if (live_fast) {
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            xn.reserve_back(1);
-            tile_regs_acquire();
-            copy(CB_SRC, k, 0);
-            copy(CB_SCALE, 0, 1);
-            copy(CB_W, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+    for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
+        xn.reserve_back(1);
+        tile_regs_acquire();
+        copy_fp32(CB_SRC, k, 0);
+        do_copy_tile(CB_SCALE, 0, 1);
+        do_copy_tile(CB_W, k, 2);
+        MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        if (live_fast) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ttiom_gr_write_norm::norm_live4<ZERO_CENTRED>, 0, VectorMode::None)));
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, CB_XN);
-            tile_regs_release();
-            xn.push_back(1);
+        } else {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ttiom_gr_write_norm::norm_full<ZERO_CENTRED>, 0, VectorMode::RC, 8)));
         }
-    } else {
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            xn.reserve_back(1);
-            tile_regs_acquire();
-            copy(CB_SRC, k, 0);
-            copy(CB_SCALE, 0, 1);
-            copy(CB_W, k, 2);
-            if constexpr (ZERO_CENTRED) {
-                binop_with_scalar_tile_init();
-                add_unary_tile(2, 0x3F800000U);  // 1.0f
-            }
-            sfpu_mul_bcast_col_init();
-            sfpu_mul_bcast_col(0, 1);
-            sfpu_mul_bcast_row_init();
-            sfpu_mul_bcast_row(0, 2);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, CB_XN);
-            tile_regs_release();
-            xn.push_back(1);
-        }
+        tile_regs_commit();
+        tile_regs_wait();
+        do_pack_tile(0, CB_XN);
+        tile_regs_release();
+        xn.push_back(1);
     }
     ws.pop_front(TILES_PER_WORKER);
     scales.pop_front(1);
@@ -437,6 +455,7 @@ void kernel_main() {
 
     constexpr uint32_t first_out_cb = HAS_WRITE ? CB_RPRIME : CB_PART;
     compute_kernel_hw_startup(CB_RES, first_out_cb);
+    do_copy_init(CB_RES);
 
     if constexpr (HAS_WRITE) {
         write_residual(live_fast);
