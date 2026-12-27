@@ -96,7 +96,7 @@ Rules for every device tool:
 ### Device profiler
 
 - Shared profiling environment setup, tool availability, and method map: `src/iom.kb/hardware/tenstorrent/prof/README.md`.
-- The decode segments, op by op, with traces: `segment_profile_qwen4` and its summarizer (`docs/PERF.md` § Segment profiles); prefill chunks too, with each op's host dispatch time.
+- The decode segments, op by op, with traces: `segment_profile_qwen4` (pass `--qsa-fused` in `TTIOM_SEGMENT_PROFILE_ARGS` to profile the default fused QSA decode path) and its summarizer (`docs/PERF.md` § Segment profiles); prefill chunks too, with each op's host dispatch time.
 - `TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DIR=<dir> $DEV <program>`. Always set `TT_METAL_PROFILER_DIR`, in the environment the program starts with (tt-metal reads it in static initializers): the default is `generated/` under the package root (`TT_METAL_HOME`), which is not writable.
 - `scripts/profile-summary <dir>/.logs/profile_log_device.csv`: count, mean and max duration in µs per RISC and zone. `TT_METAL_PROFILER_CPP_POST_PROCESS=1` also prints per-op device durations.
 - Zones in our own kernels: `DeviceZoneScopedN("name")` after `#include "api/debug/kernel_profiler.hpp"` (tt-metal 0.81).

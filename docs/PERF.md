@@ -31,12 +31,12 @@ Each timer is a scope on the Step Thread; an inner scope pauses the outer one, s
 | `other_ms` | the rest: request handling, events, a score window's logits copy |
 
 - **`engram_ms` in Decode** is layer 1's wait. `begin` issues both layers' reads at the step's head, and layer 1's rows are due at its `upload`, after A_0, routing, B_0 and `cold(0)` (≈ 2.3 ms); layer 14's come ≈ 40 ms later and never wait. The 48 rows a step reads are in the page cache or come from the SSD (nvme0) that also holds the pack the Promotions read with O_DIRECT (≈ 0.6–0.9 GB/s over the first ≈ 190 steps after an 8,192-token prefill). Each reader hints all rows of its task with `POSIX_FADV_WILLNEED` before its preads, so a cold step's rows are in flight at once, and `reader.part_kib` caps each Promotion read (a part, 4,177,920 B at the default 4096: 32 requests of 128 KiB; `cache.staging_mib` 1 gave 8 until PROMOTION-READS) queued ahead of them. With 16 MiB reads and serial preads a cold step waited ≈ 11.5 ms (decode 7.52 tok/s), with the hint alone 3.75 ms, with both 0.11 ms (8.42 tok/s; ENGRAM-DECODE-WAIT's `runs-log.md`). With 4,177,920 B parts it is ≈ 1 ms, with no change in decode tok/s (§ Promotions through the reader).
-- **A speed run repeated back to back finds its rows cached** (the greedy tokens are the same up to step ≈ 140–190), so its `engram_ms` is ≈ 0 whatever the reads cost. New prompts read new rows: a run after a file-scoped `POSIX_FADV_DONTNEED` on `engram.gguf` is the honest one. Prefill `engram_ms` tells them apart: ≈ 15 ms when the prompt's rows are cached, hundreds of ms when they are not.
+- **A speed run repeated back to back finds its rows cached** (the greedy tokens are the same up to step ≈ 140–190), so its `engram_ms` is ≈ 0 whatever the reads cost. New prompts read new rows: a run after a file-scoped `POSIX_FADV_DONTNEED` on the model GGUF (`--cold`) is the honest one. Prefill `engram_ms` tells them apart: ≈ 15 ms when the prompt's rows are cached, hundreds of ms when they are not.
 - **`cold_ms` and the pool size.** Decode `cold_ms` is DRAM-bound from 8 workers up: 44.7 ms per step at 14, 46.1 at 8, 48–49 at 6, 65–66 at 4 (the branch squashed into 83772b5), 42.0 at the default 16 against 42.7 at 14 (64fa5a7); prefill's scales with the workers (§ Host kernels, Pool size and placement).
 
 - **`stall_ms`** (MOE's miss path, `docs/engine.md` § Request statistics) lies inside `cold_ms`: the part of each layer's Cold wait spent past the job's resident work, waiting for Offline Experts' reads. It is not a component of its own, so `other_ms` does not subtract it; `cold_ms` − `stall_ms` is the wait the Cold Experts' compute alone would give. At the default cap with the fill done it is ≈ 0.
 
-Counts beside them: `writes`, `write_bytes`, `readbacks` (blocking reads), `readback_bytes` and `replays`, plus per-phase Expert Cache residency at `MoeStep::begin`: `resident_layers` (mean over the phase's steps of layers with all experts resident), `resident_layers_min` and `resident_experts` (last step's resident experts). Right after `cache_loaded` (at `log.level` `info` or `debug`), the engine emits one `diag` `{"device_memory": {…}}` with `MemoryReport`, Expert Cache bytes/slots, `trace_used`, `free_dram` and `largest_free_dram_block`. `ttiom-eval speed` and `batch-speed` put the per-step counters and `device_memory` fields into `summary.json` and a `Counters` table in `summary.md`. A decode step makes 2 · layers + 1 replays (an A and a B per layer, H) and layers + 1 readbacks (an L1 per layer, one T): for Qwen4's 40 layers, 81 and 41 (`perf_layers` 40). A prefill chunk makes an L1 per layer (the scores only, at 128 rows or more) plus one more per layer with a Cold pick (its x rows, `docs/architecture.md` § 3.2 step 2), and T for the prompt's last chunk. Writes are at most 1 batched P + 1 E0 + 1 E + 40 × (2 L2 + 1 L3) = 123 per step (plus 1 unbatched `dpos.counter` seed on a DPOS re-seed; previously up to 16 individual P writes, `qwen4_engine` measured `p` 11.9 before batching), plus one zero region each of E0, E and L3 on the first decode step after a prompt tail of more rows on the 32-row shape; the P, L2 and L3 writes whose bytes the device already holds are skipped (reported in `perf_writes` diags). The miss path's counts are `demand_reads` and `demand_bytes` (MOE's demand and wave reads of Offline Experts), with `demand_queue_ms` and `demand_read_ms`: sums over the reads of each read's queue and service time, so they are not shares of the wall time (reads overlap each other and the step). `demand_read_ms` ÷ `demand_reads` is the mean service time, which the drive's calibrated `record_latency_ms` at `demand_bytes` ÷ `demand_reads` bounds.
+Counts beside them: `writes`, `write_bytes`, `readbacks` (blocking reads), `readback_bytes` and `replays`, plus per-phase Expert Cache residency at `MoeStep::begin`: `resident_layers` (mean over the phase's steps of layers with all experts resident), `resident_layers_min`, `resident_experts` (last step's resident experts), and `fast_layers` (mean layers running on device-side Fast-path routing). Right after `cache_loaded` (at `log.level` `info` or `debug`), the engine emits one `diag` `{"device_memory": {…}}` with `MemoryReport`, Expert Cache bytes/slots, `trace_used`, `free_dram` and `largest_free_dram_block`. `ttiom-eval speed` and `batch-speed` put the per-step counters and `device_memory` fields into `summary.json` and a `Counters` table in `summary.md`. On all-resident 1-row decode (`40/40` Fast-path Layers, `moe.fast_path=true`, `C3-GPTQ-v1` or portable MXFP4 up to 512K), the entire 40-layer backbone plus head runs as **1 unified decode trace `U`** (`replays == 1.00`, `readbacks == 1.00` for the 520 B token record `T`, `writes == 2.01` = 1 batched `StepTables` `P` + `E` Engram write, with `DEMB` device embedding and `Q4_DPOS` device position update; `457` ops/step on `C3-GPTQ-v1`). On partially resident models (such as `UD-Q4_K_XL` or `moe.fast_path=false`), non-Fast-path Layers fall back to 2 · layers + 1 = 81 replays (A_L and B_L per layer, H), layers + 1 = 41 readbacks (L1 per layer, one T), and at most 1 batched P + 1 E0 + 1 E + 40 × (2 L2 + 1 L3) = 123 writes per step (skipping P, L2 and L3 writes whose bytes are unchanged, reported in `perf_writes` diags). A prefill chunk makes an L1 per layer (the scores only, at 128 rows or more) plus one more per layer with a Cold pick (its x rows, `docs/architecture.md` § 3.2 step 2), and T for the prompt's last chunk. The miss path's counts are `demand_reads` and `demand_bytes` (MOE's demand and wave reads of Offline Experts), with `demand_queue_ms` and `demand_read_ms`: sums over the reads of each read's queue and service time, so they are not shares of the wall time (reads overlap each other and the step). `demand_read_ms` ÷ `demand_reads` is the mean service time, which the drive's calibrated `record_latency_ms` at `demand_bytes` ÷ `demand_reads` bounds.
 
 ### Reading the numbers
 
@@ -1052,7 +1052,7 @@ CACHE's Promotions read through the reader in 4,177,920 B parts (`reader.part_ki
 - A build configured from the `default` preset (`grep CMAKE_BUILD_TYPE build/CMakeCache.txt` shows `RelWithDebInfo`; any other build type makes the runner exit 2 before it opens the device), against the installed RelWithDebInfo tt-metal packages (Tracy and the device profiler are compiled in; `dpkg-query -W tt-metalium`).
 - The Tracy tools are in `$TRACY_BIN_DIR` (set by `~/.cswtmp/remote-run/env.sh` on `ttb1` and `beha` to `$TT_METAL_SRC/build_RelWithDebInfo/tools/profiler/bin`, checked via `../iom.kb/hardware/tenstorrent/prof/scripts/env-check`); the summarizer needs it for runs with `--tracy`.
 - A quiet machine, no other device job (both locks: the ctest entry takes them).
-- Run via `cswremote` (which sources `~/.cswtmp/remote-run/env.sh`; locally, `set -a; . .cswd/machine.env; set +a` first, `docs/DEVEL.md`). `segment_profile_qwen4` passes `--tracy --model "$TTIOM_MODEL" --mode all`:
+- Run via `cswremote` (which sources `~/.cswtmp/remote-run/env.sh`; locally, `set -a; . .cswd/machine.env; set +a` first, `docs/DEVEL.md`). `segment_profile_qwen4` passes `--tracy --model "$TTIOM_MODEL" --mode all` (add `--qsa-fused` in `TTIOM_SEGMENT_PROFILE_ARGS` to profile the default fused QSA decode path):
 
 ```sh
 # build and run profiled, the default selection (the ctest entry passes --tracy)
@@ -2347,4 +2347,47 @@ Measured on `ttb1` (`build/test/perf/test_segment_profile --tracy --model "$TTIO
 | **Total (`Σ device + Σ gap`)** | **4,702** | **46.033** | **625** | **20.084 + 1.941** | **22.025** | **−52.2 %** |
 
 - **Summed wide stages (`GR + GDN + QSA + head`):** `31.733 ms → 16.159 ms` (**−49.1 %**, well beyond the −20 % target; `GDN + QSA` alone `15.143 ms → 10.228 ms`, **−32.5 %**). Profiled step wall median: **`22.269 ms`** (best `22.247 ms`, 0 dropped markers).
+
+## Default-on Numeric changes
+
+Every Exact and Reordered optimization verified by `015-QW4-PERF/INTEGRATION/FINAL-BENCH-GATE` (`docs/perf/exp/261226-INTEGRATION.md`) is default-on (`qwen4.dense_reordered` stays `false` after causing `7/33` full Long Gate failures; `qwen4.qsa.topk_desc` stays `true`). Only two Numeric changes are enabled by default, both with explicit user sign-off:
+
+| Toggle / Change | Default | Measured Gain | Accuracy Cost / Long Gate Verdict | User Sign-Off |
+|:--|:--|:--|:--|:--|
+| **`qwen4.dense_auto_bfp8`** (pre-quantized `Q6_K`/`Q5_K`/`Q4_K`/`MXFP4` GGUF dense → `bfp8_b`) | `true` | `−476.8 MB/tok` on `UD-Q4_K_XL`, `−1,341.9 MB/tok` on `UD-IQ4_XS` (no effect on BF16 dense) | Paired ΔKL and Δconf. top-1 within 95% CIs of same-file BF16 upload (`UD-Q4_K_XL` `+0.00030` KL / `−0.06 pp`, `UD-IQ4_XS` `+0.00284` KL / `+0.11 pp`) | Signed off 2026-12-16 (`docs/adr/015-qw4-perf.md`) |
+| **`C3-GPTQ-v1` Card Profile** (primary Card File: `bfp4_b` GPTQ experts, `BF16` `shared_expert`, `bfp8_b` bulk dense `HiFi2` & `lm_head` `LoFi`) | Primary Card File | **`+44.4%`** at 8K vs portable MXFP4 (`75.00` vs `51.95 tok/s`); `2.02×` faster cold load (`7.70 s` vs `15.52 s`) | Approved cross-format bar (`set` KL `0.9468×`, `spans_all` KL `0.9727×`, `set` PPL `−1.851%`, needles `66/72` facts / `15/18` chains vs MXFP4 `53/72` & `9/18`). Verified **`33/33` PASS (`0.0` Δ)** on Full 500K Long Gate vs `6f1eb7b00447-725e5543` (`29080c2b`) | Signed off 2026-12-25 (`CARD-PRIMARY-SWITCH` Q1a+Q2a, `docs/adr/015-qw4-perf.md`) |
+
+All other Numeric toggles remain runtime settings in `docs/engine.md` and stay **default-off**:
+- `qwen4.gr.deferred_norm=false` — rejected (`−2.88%` decode slowdown, `9/33` full Long Gate failures, `docs/perf/exp/261218-GR-DEFERRED-NORM.md`).
+- `qwen4.qsa.score_fp32=false` — opt-in (slower than BF16 scores, `28/33` full Long Gate, `docs/perf/exp/261221-QSA-SCORE-FP32.md`).
+- `qwen4.head.shortlist_rescore="off"` — opt-in (`+2.78%` `bfp8` / `+3.75%` `bfp4` on portable MXFP4; N/A on `C3-GPTQ-v1`; `20/20` reduced Long Gate, no full 500K Long Gate).
+- `qwen4.dense_lossy=""` / `qwen4.dense_lossy_fidelity=""` — rejected (`25/33` full Long Gate, `docs/perf/exp/261223-LOSSY-DENSE.md`).
+
+## Round log and stop-rule status
+
+### Round log (8K plain decode `--spec 0`, `ttb1`)
+
+| Round / Milestone | Model | 8K Decode (tok/s) | 8K Profiler-Off Step Wall | Ops / Step | Gain vs Prior Round | Cumulative vs `REBASELINE` |
+|:--|:--|--:|--:|--:|--:|--:|
+| `REBASELINE` (`85a1d0bb`) | Portable MXFP4 | `22.64` | `44.124 ms` | `4,702` | — | — |
+| Round 1: `CARD-PRIMARY-SWITCH` / `TIER2-PROFILE` (`fb4133f7`) | `C3-GPTQ-v1` | `56.87` | `17.369 ms` | `648` | **`+151.2%`** | `+151.2%` |
+| Round 2: `FINAL-BENCH-GATE` (`29080c2b` / `d8df13e5`) | **`C3-GPTQ-v1`** (Tier 2) | **`75.00`** | **`12.889 ms`** | **`457`** | **`+31.9%`** | **`+231.3%`** |
+| Round 2: `FINAL-BENCH-GATE` (`29080c2b` / `d8df13e5`) | **Portable MXFP4** (Tier 1) | **`51.95`** | — | — | — | **`+129.5%`** |
+
+### Final 8K & 256K stage table (`C3-GPTQ-v1`, `ttb1`, `29080c2b`, 1 unified trace `U`, `--qsa-fused`)
+
+| Stage / Group | Ops | 8K Device + Gap ms | 8K Total ms (Share) | 256K Total ms (Share) | Largest Remaining Op(s) |
+|:--|--:|--:|--:|--:|:--|
+| **GDN** (`gdn`) | 90 | `3.480 + 0.203` | **3.684** (27.8%) | **3.683** (26.4%) | `GdnProj` (`1.789 ms`), `GdnStep` (`1.190 ms` incl. `0.124 ms` gap), `gdn_out` (`0.703 ms`) |
+| **GR** (all 4 sites) | 162 | `2.887 + 0.299` | **3.186** (24.1%) | **3.184** (22.8%) | `GrRead` (`2.068 ms` incl. `0.181 ms` gap), `GrWriteNorm` (`1.117 ms`) |
+| **MoE** (`moe_hot` + `router`) | 120 | `2.703 + 0.083` | **2.786** (21.0%) | **2.782** (20.0%) | `RouterProjTopkWithShared` (`1.095 ms`), `Bfp4ExpertGateUp` (`1.043 ms`), `Bfp4ExpertDown` (`0.648 ms`) |
+| **QSA** (`qsa`) | 70 | `1.946 + 0.162` | **2.109** (15.9%) | **2.812** (20.2%) | `QsaAttentionGroups` (`0.620 ms`), `QsaProj` (`0.522 ms`), `QsaTopk` (`~0.35 → 0.751 ms`), `QsaScan` (`0.063 → 0.358 ms`) |
+| **head** (`head`) | 1 | `1.266 + 0.009` | **1.275** (9.6%) | **1.283** (9.2%) | `HeadTopk` (`bfp8 LoFi`, near DRAM roofline `~426 GB/s`) |
+| **other** (`engram, final_mix, embed, demb, dpos`) | 14 | `0.182 + 0.018` | **0.201** (1.5%) | **0.201** (1.4%) | `engram` (`0.123 ms`), `final_mix` (`0.031 ms`), `embed` (`0.029 ms`), `dpos` (`0.014 ms`), `demb` (`0.004 ms`) |
+| **Total (`U` backbone, 1 trace)** | **457** | **`12.465 + 0.775`** | **`13.240`** | **`13.945`** | Profiler-off step wall: **`12.889 ms`** (8K) / **`13.637 ms`** (256K) |
+
+### Stop-rule status
+
+- **Hard targets:** Both mandatory hard target tiers hold — **Tier 1** portable MXFP4 `51.95 / 50.47 / 49.00 tok/s` (≥ `45 / 42 / 38 tok/s`) and **Tier 2** `C3-GPTQ-v1` `75.00 / 71.98 / 69.16 tok/s` (≥ `75 / 68 / 60 tok/s`) — so the stop rule now applies.
+- **Status: NOT YET MET.** The stop rule triggers only when the last two rounds each gained `< 1%` at 8K or the user explicitly stops the Epic. Round 2 gained **`+31.9%`** at 8K (`≥ 1%`), so Round-3 follow-ups targeting the top four remaining stage-table costs (`GDN`, `GR`, `MoE`, `QSA`) are proposed unless the user explicitly stops `015-QW4-PERF`.
 
