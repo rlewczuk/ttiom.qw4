@@ -121,34 +121,9 @@ FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts
         uint32_t peers[N_CORES];
         ds_load_ct_u32<PEER_CT_OFFSET + 1U>(peers, std::make_integer_sequence<uint32_t, N_CORES>{});
 
-        // Copy local shard to our own CB_IN0 slot first and barrier so it is ready for compute, then send to peers
-        // in staggered ring order and wait only for incoming peer shards before pushing CB_IN0 (outgoing write ACKs
-        // overlap with compute and are drained by noc_async_write_barrier before writer exit).
-        {
-            const uint32_t self_packed = peers[cid];
-            const uint32_t sx = self_packed >> 16U;
-            const uint32_t sy = self_packed & 0xFFFFU;
-            if constexpr (M_LIVE <= 4U && IN0_TILE_BYTES <= 2048U) {
-                noc_async_write_one_packet_set_state(get_noc_addr(sx, sy, 0), LIVE_SPAN, WRITE_NOC);
-                for (uint32_t t = 0; t < SHARD_TILES; ++t) {
-                    const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
-                    const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
-                    noc_async_write_one_packet_with_state(src, dst, WRITE_NOC);
-                }
-            } else if constexpr (M_LIVE <= 4U) {
-                noc_async_write_one_packet_set_state(get_noc_addr(sx, sy, 0), LIVE_BYTES, WRITE_NOC);
-                for (uint32_t t = 0; t < SHARD_TILES; ++t) {
-                    const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
-                    const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
-                    noc_async_write_one_packet_with_state(src, dst, WRITE_NOC);
-                    noc_async_write_one_packet_with_state(src + FACE_BYTES, dst + FACE_BYTES, WRITE_NOC);
-                }
-            } else {
-                noc_async_write(in0_addr, get_noc_addr(sx, sy, my_dst), SHARD_BYTES, WRITE_NOC);
-            }
-            noc_async_write_barrier(WRITE_NOC);
-        }
-
+        // Send our shard to peers in staggered ring order first so peer traffic starts immediately, then copy our
+        // local shard via noc_async_read (drained independently of outgoing peer writes) and wait for incoming peer
+        // shards before pushing CB_IN0 (outgoing write ACKs overlap with compute and drain before writer exit).
         for (uint32_t step = 1U; step < N_CORES; ++step) {
             uint32_t dst_id = cid + step;
             if (dst_id >= N_CORES) {
@@ -176,6 +151,30 @@ FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts
                 noc_async_write(in0_addr, get_noc_addr(dx, dy, my_dst), SHARD_BYTES, WRITE_NOC);
             }
             noc_semaphore_inc(get_noc_addr(dx, dy, sem0_addr), 1, WRITE_NOC);
+        }
+        {
+            const uint32_t self_packed = peers[cid];
+            const uint32_t sx = self_packed >> 16U;
+            const uint32_t sy = self_packed & 0xFFFFU;
+            if constexpr (M_LIVE <= 4U && IN0_TILE_BYTES <= 2048U) {
+                noc_async_read_one_packet_set_state(get_noc_addr(sx, sy, 0), LIVE_SPAN, WRITE_NOC);
+                for (uint32_t t = 0; t < SHARD_TILES; ++t) {
+                    const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
+                    const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
+                    noc_async_read_one_packet_with_state(src, dst, WRITE_NOC);
+                }
+            } else if constexpr (M_LIVE <= 4U) {
+                noc_async_read_one_packet_set_state(get_noc_addr(sx, sy, 0), LIVE_BYTES, WRITE_NOC);
+                for (uint32_t t = 0; t < SHARD_TILES; ++t) {
+                    const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
+                    const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
+                    noc_async_read_one_packet_with_state(src, dst, WRITE_NOC);
+                    noc_async_read_one_packet_with_state(src + FACE_BYTES, dst + FACE_BYTES, WRITE_NOC);
+                }
+            } else {
+                noc_async_read(get_noc_addr(sx, sy, in0_addr), my_dst, SHARD_BYTES, WRITE_NOC);
+            }
+            noc_async_read_barrier(WRITE_NOC);
         }
         if constexpr (N_CORES > 1U) {
             noc_semaphore_wait_min(sem0, N_CORES - 1U);

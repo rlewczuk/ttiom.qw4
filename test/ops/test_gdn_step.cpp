@@ -452,6 +452,36 @@ TEST_SUITE("host") {
         CHECK(gdn_strips(gdn_step_table({}, 64), 32, 110, 2) == 2);
     }
 
+    TEST_CASE("gdn planning: gdn_grid shrinks SplitCol to 8x8 on 11x10 and keeps full grid otherwise") {
+        using namespace ttiom::ops::detail;
+        const GdnGrid split = gdn_grid(11, 10, 32, 2);
+        CHECK(split.x == 8);
+        CHECK(split.y == 8);
+        CHECK(split.cores() == 64);
+
+        // On 64 cores with max_strips=2, 1-part decode (d1/v4) deals exactly 1 unit to every core (0 idle cores).
+        for (const std::uint32_t rows : {1U, 4U}) {
+            const auto table = gdn_step_table(std::vector<GdnPart>{{0, 0, rows, rows}}, 64);
+            CHECK(gdn_strips(table, 32, split.cores(), 2) == 2);
+            for (std::uint32_t c = 0; c < split.cores(); ++c) {
+                CHECK(gdn_units(table, 32, split.cores(), c, 2).size() == 1);
+            }
+        }
+        // 4 equal parts (4 sessions): 4 units/core with strips=1 (128 units -> 2/core).
+        const auto four =
+            gdn_step_table(std::vector<GdnPart>{{0, 0, 1, 1}, {1, 1, 1, 1}, {2, 2, 1, 1}, {3, 3, 1, 1}}, 64);
+        CHECK(gdn_strips(four, 32, split.cores(), 2) == 1);
+        for (std::uint32_t c = 0; c < split.cores(); ++c) {
+            CHECK(gdn_units(four, 32, split.cores(), c, 2).size() == 2);
+        }
+
+        // Unfolded / Owner (max_strips=4), Single (max_strips=1), smaller grid, or hv>32 keep full grid.
+        CHECK(gdn_grid(11, 10, 32, 4).cores() == 110);
+        CHECK(gdn_grid(11, 10, 32, 1).cores() == 110);
+        CHECK(gdn_grid(7, 8, 32, 2).cores() == 56);
+        CHECK(gdn_grid(11, 10, 64, 2).cores() == 110);
+    }
+
     TEST_CASE("gdn planning: every unit is dealt once, in order, within gdn_max_units and the weight share") {
         using namespace ttiom::ops::detail;
         constexpr std::uint32_t kHv = 32;

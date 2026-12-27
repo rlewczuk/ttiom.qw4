@@ -166,7 +166,7 @@ GDN_INLINE void load8(word (&v)[8], uint32_t src) {
 
 // n (a multiple of 8) elements from byte address src to fp32 words at dst.
 template <bool bf16>
-GDN_INLINE void widen(l1_words dst, uint32_t src, uint32_t n) {
+__attribute__((noinline)) void widen(l1_words dst, uint32_t src, uint32_t n) {
     constexpr uint32_t esz = bf16 ? 2 : 4;
     for (uint32_t i = 0; i < n; i += 8) {
         word v[8];
@@ -183,17 +183,11 @@ GDN_INLINE void widen(l1_words dst, uint32_t src, uint32_t n) {
 // nv tile columns of 32 channels of 4 rows (byte addresses r[j] of channel 0, tap j) into compute's row layout: tap
 // j of column t in row 4t + j of faces 0 (channels 0-15) and 1 (16-31).
 template <bool bf16>
-GDN_INLINE void row_tile(l1_words dst, const uint32_t (&r)[4], uint32_t nv) {
+__attribute__((noinline)) void row_tile(l1_words dst, const uint32_t (&r)[4], uint32_t nv) {
     constexpr uint32_t esz = bf16 ? 2 : 4;
     for (uint32_t t = 0; t < nv; ++t) {
-#ifndef WATCHER_ENABLED
-#pragma GCC unroll 4
-#endif
         for (uint32_t j = 0; j < 4; ++j) {
             l1_words d = dst + (16 * ((4 * t) + j));
-#ifndef WATCHER_ENABLED
-#pragma GCC unroll 4
-#endif
             for (uint32_t h = 0; h < 4; ++h) {
                 word v[8];
                 load8<bf16>(v, r[j] + (((32 * t) + (8 * h)) * esz));
@@ -244,6 +238,77 @@ __attribute__((noinline)) void write_history(
             src + 1024, conv_state.get_noc_addr(page, (v_base + (128 * head) + (strip * width)) * 4), width * 4);
     }
 }
+
+// Multicast barrier: wait for all cores' conv_state reads before in-place history writes.
+__attribute__((noinline)) void conv_barrier_finish(
+    uint32_t sender,
+    uint32_t count_addr,
+    uint32_t go_addr,
+    uint32_t one_addr,
+    uint32_t mc_x0,
+    uint32_t mc_y0,
+    uint32_t mc_x1,
+    uint32_t mc_y1) {
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr);
+    if (sender != 0) {
+        volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count_addr);
+        noc_semaphore_wait(cnt, num_cores);
+        noc_semaphore_set(cnt, 0);
+        noc_semaphore_set_multicast_loopback_src(
+            one_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, go_addr), num_cores);
+        noc_async_write_barrier();
+    }
+    noc_semaphore_wait(go, 1);
+    noc_semaphore_set(go, 0);
+}
+
+#ifdef FOLD_NORM
+template <typename NormAcc, typename ZAcc>
+__attribute__((noinline)) void read_norm_and_z(
+    const NormAcc& norm_w_acc,
+    const ZAcc& z_acc,
+    uint32_t norm_w_l1,
+    uint32_t z_tiles_l1,
+    bool read_nw,
+    uint32_t nw_t0,
+    uint32_t nw_n,
+    uint32_t norm_mode,
+    uint32_t head,
+    uint32_t z_t0,
+    uint32_t z_n,
+    uint32_t first_row,
+    uint32_t rows) {
+    if (read_nw) {
+        for (uint32_t t = nw_t0; t < nw_t0 + nw_n; ++t) {
+            noc_async_read(norm_w_acc.get_noc_addr(t, 0), norm_w_l1 + (t * 128), 64);
+            noc_async_read(norm_w_acc.get_noc_addr(t, 512), norm_w_l1 + (t * 128) + 64, 64);
+        }
+    }
+    if (norm_mode != 1) {
+        for (uint32_t t = 0; t < z_n; ++t) {
+            const uint32_t page = (4 * head) + z_t0 + t;
+            const uint32_t dst = z_tiles_l1 + (t * 2048);
+            if (rows > 4) {
+                noc_async_read(z_acc.get_noc_addr(page), dst, 2048);
+            } else {
+                for (uint32_t zr = first_row; zr < first_row + rows; ++zr) {
+                    const uint32_t off = ((((zr >> 4) * 512) + ((zr & 15) * 16)) * 2) & ~63U;
+                    noc_async_read(z_acc.get_noc_addr(page, off), dst + off, 64);
+                    noc_async_read(z_acc.get_noc_addr(page, off + 512), dst + off + 512, 64);
+                }
+            }
+        }
+    }
+}
+
+__attribute__((noinline)) void widen_norm_w(uint32_t norm_w_l1, uint32_t nw_t0, uint32_t nw_n) {
+    for (uint32_t t = nw_t0; t < nw_t0 + nw_n; ++t) {
+        l1_words nw = reinterpret_cast<l1_words>(norm_w_l1 + 512) + (32 * t);
+        widen<true>(nw, norm_w_l1 + (t * 128), 16);
+        widen<true>(nw + 16, norm_w_l1 + (t * 128) + 64, 16);
+    }
+}
+#endif
 
 void kernel_main() {
     uint32_t arg = 0;
@@ -432,6 +497,16 @@ void kernel_main() {
     cb_push_back(cb_units_w, 1);
 
     constexpr uint32_t v_base = 2 * hk * 128;  // v's first channel
+    const bool early_hist = (n_parts == 1 && per_part <= num_cores);
+    const uint32_t count_addr = get_semaphore(sem_count);
+    const uint32_t go_addr = get_semaphore(sem_go);
+    const uint32_t one_addr = get_semaphore(sem_one);
+    if (early_hist && count == 0) {
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr) = 1;
+        noc_semaphore_inc(get_noc_addr(sender_x, sender_y, count_addr), 1);
+        conv_barrier_finish(sender, count_addr, go_addr, one_addr, mc_x0, mc_y0, mc_x1, mc_y1);
+        return;
+    }
     const l1_words window = reinterpret_cast<l1_words>(window_l1);
     for (uint32_t n = 0; n < count; ++n) {
         volatile tt_l1_ptr uint32_t* u = rec + header_words + (n * record_words);
@@ -494,26 +569,21 @@ void kernel_main() {
             }
 #endif
 #ifdef FOLD_NORM
-            if (n == 0) {
-                for (uint32_t t = 0; t < 4; ++t) {
-                    noc_async_read(norm_w_acc.get_noc_addr(t, 0), norm_w_l1 + (t * 128), 64);
-                    noc_async_read(norm_w_acc.get_noc_addr(t, 512), norm_w_l1 + (t * 128) + 64, 64);
-                }
-            }
-            if (norm_mode != 1) {
-                for (uint32_t t = 0; t < z_n; ++t) {
-                    const uint32_t page = (4 * head) + z_t0 + t;
-                    const uint32_t dst = z_tiles_l1 + (t * 2048);
-                    if (rows > 4) {
-                        noc_async_read(z_acc.get_noc_addr(page), dst, 2048);
-                    } else {
-                        for (uint32_t row = first_row; row < first_row + rows; ++row) {
-                            const uint32_t off = ((((row >> 4) * 512) + ((row & 15) * 16)) * 2) & ~63U;
-                            noc_async_read(z_acc.get_noc_addr(page, off), dst + off, 64);
-                            noc_async_read(z_acc.get_noc_addr(page, off + 512), dst + off + 512, 64);
-                        }
-                    }
-                }
+            if (!early_hist) {
+                read_norm_and_z(
+                    norm_w_acc,
+                    z_acc,
+                    norm_w_l1,
+                    z_tiles_l1,
+                    n == 0,
+                    0U,
+                    4U,
+                    norm_mode,
+                    head,
+                    z_t0,
+                    z_n,
+                    first_row,
+                    rows);
             }
 #endif
             {
@@ -523,16 +593,43 @@ void kernel_main() {
             compiler_fence();
             if (n == 0) {
                 *words(get_semaphore(sem_fed)) = 1;  // the writer's state reads may start (they would delay these)
+                if (early_hist) {
+                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr) = 1;
+                    noc_semaphore_inc(get_noc_addr(sender_x, sender_y, count_addr), 1);
+                }
             }
         }
 
+        bool qk0_pushed = false;
         {
             DeviceZoneScopedN("rd-relayout");
+            // On early_hist qk-owner cores, widen q/k for row 0 and push cb_tqk first so TRISC starts prep_qk
+            // immediately while NCRISC widens v and builds cb_wv/cb_tv.
+            if (early_hist && !shared) {
+                const uint32_t e0 = ((first_row >> 4) * 512) + ((first_row & 15) * 16);
+                for (uint32_t t = 0; t < 8; ++t) {
+                    const uint32_t src = tiles_l1 + (t * f32_tile);
+                    l1_words d = window + (3 * row_floats) + (32 * t);
+                    widen<qkv_bf16>(d, src + (e0 * (qkv_tile / 1024)), 16);
+                    widen<qkv_bf16>(d + 16, src + ((e0 + 256) * (qkv_tile / 1024)), 16);
+                }
+                const uint32_t wq0[4] = {
+                    window_l1, window_l1 + row_bytes, window_l1 + (2 * row_bytes), window_l1 + (3 * row_bytes)};
+                const uint32_t wk0[4] = {wq0[0] + 512, wq0[1] + 512, wq0[2] + 512, wq0[3] + 512};
+                cb_reserve_back(cb_tqk, 2);
+                const l1_words tq = reinterpret_cast<l1_words>(get_write_ptr(cb_tqk));
+                row_tile<false>(tq, wq0, 4);
+                row_tile<false>(tq + 1024, wk0, 4);
+                compiler_fence();
+                cb_push_back(cb_tqk, 2);
+                qk0_pushed = true;
+            }
             // the part's rows into window rows 3 …: row R of a tile is face row R & 15 of faces 2(R >> 4), + 1
             for (uint32_t t = shared ? 8 : 0; t < 8 + nv; ++t) {
                 const uint32_t col0 = t < 8 ? 32 * t : 256 + (32 * (t - 8));
                 const uint32_t src = tiles_l1 + (t * f32_tile);
-                for (uint32_t r = 0; r < rows; ++r) {
+                const uint32_t r0 = (qk0_pushed && t < 8) ? 1U : 0U;
+                for (uint32_t r = r0; r < rows; ++r) {
                     const uint32_t row = first_row + r;
                     const uint32_t e = ((row >> 4) * 512) + ((row & 15) * 16);
                     l1_words d = window + ((3 + r) * row_floats) + col0;
@@ -550,33 +647,33 @@ void kernel_main() {
             compiler_fence();
             cb_push_back(cb_wv, 1);
 #ifdef FOLD_NORM
-            if (n == 0) {
-                for (uint32_t t = 0; t < 4; ++t) {
-                    l1_words nw = reinterpret_cast<l1_words>(norm_w_l1 + 512) + (32 * t);
-                    widen<true>(nw, norm_w_l1 + (t * 128), 16);
-                    widen<true>(nw + 16, norm_w_l1 + (t * 128) + 64, 16);
-                }
+            if (!early_hist && n == 0) {
+                widen_norm_w(norm_w_l1, 0U, 4U);
             }
 #endif
         }
 
         // History: for State Slots, sets != set are read by no unit and go straight from window_l1 to conv_state;
         // slot + r == set (in place) or a no-slot commit > 0 is saved into slots_l1 and written after the barrier.
-        if (slot_plus1 != 0) {
-            const uint32_t slot = slot_plus1 - 1;
-            for (uint32_t r = 0; r < rows; ++r) {
-                const uint32_t dst_set = slot + r;
-                const uint32_t src_base = window_l1 + ((r + 1) * row_bytes);
-                if (dst_set == set) {
-                    noc_async_read(get_noc_addr(src_base), slots_l1 + (n * slot_bytes), slot_bytes);
-                    noc_async_read_barrier();
-                } else {
-                    write_history(conv_state, src_base, dst_set, head, strip, width);
+        // When early_hist is true (1 part, count <= 1 on every core), history is written directly from window_l1
+        // after the early barrier inside r == 0, overlapped with TRISC compute.
+        if (!early_hist) {
+            if (slot_plus1 != 0) {
+                const uint32_t slot = slot_plus1 - 1;
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint32_t dst_set = slot + r;
+                    const uint32_t src_base = window_l1 + ((r + 1) * row_bytes);
+                    if (dst_set == set) {
+                        noc_async_read(get_noc_addr(src_base), slots_l1 + (n * slot_bytes), slot_bytes);
+                        noc_async_read_barrier();
+                    } else {
+                        write_history(conv_state, src_base, dst_set, head, strip, width);
+                    }
                 }
+            } else if (commit > 0) {
+                noc_async_read(get_noc_addr(window_l1 + (commit * row_bytes)), slots_l1 + (n * slot_bytes), slot_bytes);
+                noc_async_read_barrier();
             }
-        } else if (commit > 0) {
-            noc_async_read(get_noc_addr(window_l1 + (commit * row_bytes)), slots_l1 + (n * slot_bytes), slot_bytes);
-            noc_async_read_barrier();
         }
 
         // per row: the taps, g and β
@@ -600,7 +697,7 @@ void kernel_main() {
             const uint32_t wq[4] = {w0, w0 + row_bytes, w0 + (2 * row_bytes), w0 + (3 * row_bytes)};
             const uint32_t wk[4] = {wq[0] + 512, wq[1] + 512, wq[2] + 512, wq[3] + 512};
             const uint32_t wv[4] = {wq[0] + 1024, wq[1] + 1024, wq[2] + 1024, wq[3] + 1024};
-            if (!shared) {
+            if (!shared && !(r == 0 && qk0_pushed)) {
                 cb_reserve_back(cb_tqk, 2);
                 const l1_words tq = reinterpret_cast<l1_words>(get_write_ptr(cb_tqk));
                 row_tile<false>(tq, wq, 4);
@@ -608,12 +705,6 @@ void kernel_main() {
                 compiler_fence();
                 cb_push_back(cb_tqk, 2);
             }
-#ifdef DEDUP_QK
-            else if (qk_rx) {
-                noc_semaphore_wait_min(words(get_semaphore(sem_qk_rx)), r + 1);
-                cb_push_back(cb_qk_rx, 2);
-            }
-#endif
             cb_reserve_back(cb_tv, 1);
             const l1_words tv = reinterpret_cast<l1_words>(get_write_ptr(cb_tv));
             row_tile<false>(tv, wv, nv);
@@ -633,7 +724,54 @@ void kernel_main() {
             }
             compiler_fence();
             cb_push_back(cb_tv, 1);
+            if (early_hist && r == 0) {
 #ifdef FOLD_NORM
+                // Launch deferred norm_w + z reads so they overlap with the conv_state barrier, history writes, and
+                // TRISC prep/recurrence.
+                const uint32_t nw_t0 = norm_mode == 3 ? z_t0 : 0U;
+                const uint32_t nw_n = norm_mode == 3 ? z_n : 4U;
+                read_norm_and_z(
+                    norm_w_acc,
+                    z_acc,
+                    norm_w_l1,
+                    z_tiles_l1,
+                    true,
+                    nw_t0,
+                    nw_n,
+                    norm_mode,
+                    head,
+                    z_t0,
+                    z_n,
+                    first_row,
+                    rows);
+#endif
+                conv_barrier_finish(sender, count_addr, go_addr, one_addr, mc_x0, mc_y0, mc_x1, mc_y1);
+                if (slot_plus1 != 0) {
+                    const uint32_t slot = slot_plus1 - 1;
+                    for (uint32_t sr = 0; sr < rows; ++sr) {
+                        write_history(conv_state, window_l1 + ((sr + 1) * row_bytes), slot + sr, head, strip, width);
+                    }
+                } else if (commit > 0) {
+                    write_history(conv_state, window_l1 + (commit * row_bytes), set, head, strip, width);
+                }
+            }
+#ifdef DEDUP_QK
+            if (qk_rx) {
+                noc_semaphore_wait_min(words(get_semaphore(sem_qk_rx)), r + 1);
+                cb_push_back(cb_qk_rx, 2);
+            }
+#endif
+#ifdef FOLD_NORM
+            if (early_hist && r == 0) {
+                noc_async_read_barrier();
+                compiler_fence();
+                const uint32_t nw_t0 = norm_mode == 3 ? z_t0 : 0U;
+                const uint32_t nw_n = norm_mode == 3 ? z_n : 4U;
+                widen_norm_w(norm_w_l1, nw_t0, nw_n);
+            }
+#endif
+#ifdef FOLD_NORM
+#if FOLD_NORM != 2
             if (norm_mode == 2) {
                 // Wait AFTER pushing cb_tqk/cb_tv so this strip's recurrence runs in parallel with strips 0..S-2.
                 if (r == 0) {
@@ -645,9 +783,6 @@ void kernel_main() {
                 const uint32_t n_in = 4 - nv;
                 const l1_words ib = reinterpret_cast<l1_words>(o_inbox_l1 + (r * 4 * 128));
                 for (uint32_t t = 0; t < n_in; ++t) {
-#ifndef WATCHER_ENABLED
-#pragma GCC unroll 16
-#endif
                     for (uint32_t k = 0; k < 16; ++k) {
                         oi[(16 * t) + k] = ib[(32 * t) + k];
                         oi[256 + (16 * t) + k] = ib[(32 * t) + 16 + k];
@@ -656,6 +791,7 @@ void kernel_main() {
                 compiler_fence();
                 cb_push_back(cb_o_in, 1);
             }
+#endif
             if (norm_mode != 1) {
                 cb_reserve_back(cb_zw, 1);
                 const l1_words zw = reinterpret_cast<l1_words>(get_write_ptr(cb_zw));
@@ -666,18 +802,12 @@ void kernel_main() {
                     widen<true>(zw + (16 * t), zsrc + (e * 2), 16);
                     widen<true>(zw + 256 + (16 * t), zsrc + ((e + 256) * 2), 16);
                     const uint32_t wo = (z_t0 + t) * 32;
-#ifndef WATCHER_ENABLED
-#pragma GCC unroll 16
-#endif
                     for (uint32_t k = 0; k < 16; ++k) {
                         zw[512 + (16 * t) + k] = nw[wo + k];
                         zw[768 + (16 * t) + k] = nw[wo + 16 + k];
                     }
                 }
                 for (uint32_t t = z_n; t < 4; ++t) {
-#ifndef WATCHER_ENABLED
-#pragma GCC unroll 16
-#endif
                     for (uint32_t k = 0; k < 16; ++k) {
                         zw[(16 * t) + k] = 0;
                         zw[256 + (16 * t) + k] = 0;
@@ -685,18 +815,17 @@ void kernel_main() {
                         zw[768 + (16 * t) + k] = 0;
                     }
                 }
+#if FOLD_NORM == 3
                 if (norm_mode == 3) {
                     const uint32_t rx_sem = strip == 1 ? sem_o_rx : sem_o_rx2;
                     const uint32_t rx_buf = o_inbox_l1 + 16384 + (strip == 1 ? 0 : 512) + (r * 16);
                     noc_semaphore_wait_min(words(get_semaphore(rx_sem)), r + 1);
                     const word peer_sum = *words(rx_buf);
-#ifndef WATCHER_ENABLED
-#pragma GCC unroll 16
-#endif
                     for (uint32_t k = 0; k < 64; ++k) {
                         zw[512 + 64 + k] = peer_sum;  // face 2, rows 4-7: entry 18
                     }
                 }
+#endif
                 compiler_fence();
                 cb_push_back(cb_zw, 1);
             }
@@ -720,30 +849,20 @@ void kernel_main() {
 
     // The barrier: every core's history reads are done; then the owned slots go to conv_state.
     DeviceZoneScopedN("rd-end");
-    const uint32_t count_addr = get_semaphore(sem_count);
-    const uint32_t go_addr = get_semaphore(sem_go);
-    const uint32_t one_addr = get_semaphore(sem_one);
-    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr);
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr) = 1;
-    noc_semaphore_inc(get_noc_addr(sender_x, sender_y, count_addr), 1);
-    if (sender != 0) {
-        volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count_addr);
-        noc_semaphore_wait(cnt, num_cores);
-        noc_semaphore_set(cnt, 0);
-        noc_semaphore_set_multicast_loopback_src(
-            one_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, go_addr), num_cores);
-        noc_async_write_barrier();
-    }
-    noc_semaphore_wait(go, 1);
-    noc_semaphore_set(go, 0);
-    for (uint32_t n = 0; n < count; ++n) {
-        volatile tt_l1_ptr uint32_t* u = rec + header_words + (n * record_words);
-        const uint32_t set = u[0], rows = u[2], commit = u[3], head = u[4], strip = u[5], slot_plus1 = u[7];
-        const bool deferred = commit > 0 || (slot_plus1 != 0 && set >= slot_plus1 - 1 && set < (slot_plus1 - 1) + rows);
-        if (!deferred) {
-            continue;
+    if (!early_hist) {
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr) = 1;
+        noc_semaphore_inc(get_noc_addr(sender_x, sender_y, count_addr), 1);
+        conv_barrier_finish(sender, count_addr, go_addr, one_addr, mc_x0, mc_y0, mc_x1, mc_y1);
+        for (uint32_t n = 0; n < count; ++n) {
+            volatile tt_l1_ptr uint32_t* u = rec + header_words + (n * record_words);
+            const uint32_t set = u[0], rows = u[2], commit = u[3], head = u[4], strip = u[5], slot_plus1 = u[7];
+            const bool deferred =
+                commit > 0 || (slot_plus1 != 0 && set >= slot_plus1 - 1 && set < (slot_plus1 - 1) + rows);
+            if (!deferred) {
+                continue;
+            }
+            write_history(conv_state, slots_l1 + (n * slot_bytes), set, head, strip, width);
         }
-        write_history(conv_state, slots_l1 + (n * slot_bytes), set, head, strip, width);
     }
     noc_async_write_barrier();
 }

@@ -91,8 +91,11 @@ void kernel_main() {
             for (uint32_t n = n_start; n < n_end; ++n) {
                 cb_wait_front(CB_OUT, 1);
                 noc_async_write_page(out_tile_base + n, out_acc, get_read_ptr(CB_OUT), 0, 0, WRITE_NOC);
-                noc_async_write_barrier(WRITE_NOC);
+                noc_async_writes_flushed(WRITE_NOC);
                 cb_pop_front(CB_OUT, 1);
+            }
+            if constexpr (IN0_IS_SHARDED != 2U) {
+                noc_async_write_barrier(WRITE_NOC);
             }
         }
     }

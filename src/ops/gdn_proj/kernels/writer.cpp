@@ -19,16 +19,17 @@ FORCE_INLINE void unpack_xy(uint32_t packed, uint32_t& x, uint32_t& y) {
     y = packed & 0xFFFFU;
 }
 
-template <bool IsL1, uint32_t ShardOff, uint32_t In0TileBytes>
+template <bool IsL1, uint32_t ShardOff, uint32_t In0TileBytes, uint32_t MLive>
 struct L1ShardGatherer {
-    static FORCE_INLINE void run(uint32_t, uint32_t, uint32_t, bool, uint32_t) {}
+    static FORCE_INLINE void run(uint32_t, uint32_t, uint32_t) {}
 };
 
-template <uint32_t ShardOff, uint32_t In0TileBytes>
-struct L1ShardGatherer<true, ShardOff, In0TileBytes> {
-    static FORCE_INLINE void run(
-        uint32_t cid, uint32_t x_addr, uint32_t cb0_base, bool fast_live, uint32_t in0_live_bytes) {
+template <uint32_t ShardOff, uint32_t In0TileBytes, uint32_t MLive>
+struct L1ShardGatherer<true, ShardOff, In0TileBytes, MLive> {
+    static FORCE_INLINE void run(uint32_t cid, uint32_t x_addr, uint32_t cb0_base) {
         constexpr uint32_t kFaceBytes = In0TileBytes / 4U;
+        constexpr uint32_t kRowBytes = kFaceBytes / 16U;
+        constexpr uint32_t kLiveSpan = kFaceBytes + MLive * kRowBytes;
         constexpr uint32_t kShardBytes = 4U * In0TileBytes;
         const uint32_t shard_xy[16] = {
             get_compile_time_arg_val(ShardOff + 0),
@@ -53,16 +54,15 @@ struct L1ShardGatherer<true, ShardOff, In0TileBytes> {
             uint32_t sx = 0;
             uint32_t sy = 0;
             unpack_xy(shard_xy[s], sx, sy);
-            const uint64_t src_noc = get_noc_addr(sx, sy, x_addr);
             const uint32_t dst_shard = cb0_base + s * kShardBytes;
-            if (fast_live) {
+            if constexpr (MLive <= 4U) {
+                noc_async_read_one_packet_set_state(get_noc_addr(sx, sy, 0), kLiveSpan);
                 for (uint32_t t = 0; t < 4U; ++t) {
                     const uint32_t toff = t * In0TileBytes;
-                    noc_async_read(src_noc + toff, dst_shard + toff, in0_live_bytes);
-                    noc_async_read(src_noc + toff + kFaceBytes, dst_shard + toff + kFaceBytes, in0_live_bytes);
+                    noc_async_read_one_packet_with_state(x_addr + toff, dst_shard + toff);
                 }
             } else {
-                noc_async_read(src_noc, dst_shard, kShardBytes);
+                noc_async_read(get_noc_addr(sx, sy, x_addr), dst_shard, kShardBytes);
             }
         }
         noc_async_read_barrier();
@@ -135,8 +135,7 @@ void kernel_main() {
         constexpr uint32_t ROW_BYTES = FACE_BYTES / 16;
         constexpr uint32_t LIVE_BYTES = M_LIVE * ROW_BYTES;
         if constexpr (IN0_IS_L1_SHARDED != 0) {
-            L1ShardGatherer<IN0_IS_L1_SHARDED != 0, kShardOff, IN0_TILE_BYTES>::run(
-                cid, in0_addr, cb0_base, M_LIVE <= 4, LIVE_BYTES);
+            L1ShardGatherer<IN0_IS_L1_SHARDED != 0, kShardOff, IN0_TILE_BYTES, M_LIVE>::run(cid, in0_addr, cb0_base);
         } else {
             constexpr uint32_t FACE_STRIDE = (LIVE_BYTES + 63U) & ~63U;
             constexpr uint32_t COMPACT_TILE_BYTES = 2 * FACE_STRIDE;

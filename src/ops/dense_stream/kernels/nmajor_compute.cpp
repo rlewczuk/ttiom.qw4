@@ -42,6 +42,7 @@ void kernel_main() {
     if (n_cnt > 0) {
         DeviceZoneScopedN("ds_nmajor_mm");
         if constexpr (NUM_BLOCKS == 1U) {
+            pack_reconfig_data_format(CB_OUT);
             for (uint32_t ni = 0; ni < n_cnt; ++ni) {
                 tile_regs_acquire();
                 for (uint32_t c = 0; c < CHUNKS_PER_N; ++c) {
@@ -62,7 +63,6 @@ void kernel_main() {
                 tile_regs_commit();
                 tile_regs_wait();
                 cb_reserve_back(CB_OUT, 1);
-                pack_reconfig_data_format(CB_OUT);
                 pack_tile(0, CB_OUT);
                 tile_regs_release();
                 cb_push_back(CB_OUT, 1);

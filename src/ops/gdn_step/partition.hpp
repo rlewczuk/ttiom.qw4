@@ -49,6 +49,17 @@ std::vector<GdnUnit> gdn_units(
 // The most units of one core for any table: ceil(32 * max_strips * H_v / cores).
 std::uint32_t gdn_max_units(std::uint32_t value_heads, std::uint32_t cores, std::uint32_t max_strips = 4);
 
+// Compute grid for gdn_step. For SplitCol (max_strips == 2) with H_v <= 32 on an >= 8x8 device grid, shrinks to a
+// contiguous 8x8 (64-core) CoreRange so 1-part decode (64 units) has zero idle cores in dispatch and the barrier.
+struct GdnGrid {
+    std::uint32_t x = 0;
+    std::uint32_t y = 0;
+    constexpr std::uint32_t cores() const { return x * y; }
+    constexpr bool operator==(const GdnGrid&) const = default;
+};
+
+GdnGrid gdn_grid(std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t value_heads, std::uint32_t max_strips);
+
 // Internal entry point with explicit norm layout selection (for opbench and layout tests).
 void gdn_step_with_layout(
     const ttnn::Tensor& qkv,

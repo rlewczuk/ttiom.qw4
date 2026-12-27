@@ -79,4 +79,11 @@ std::uint32_t gdn_max_units(std::uint32_t value_heads, std::uint32_t cores, std:
     return static_cast<std::uint32_t>(ceil_div(std::uint64_t{32} * max_strips * value_heads, cores));
 }
 
+GdnGrid gdn_grid(std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t value_heads, std::uint32_t max_strips) {
+    if (max_strips == 2 && value_heads <= 32 && grid_x >= 8 && grid_y >= 8) {
+        return {8, 8};
+    }
+    return {grid_x, grid_y};
+}
+
 }  // namespace ttiom::ops::detail

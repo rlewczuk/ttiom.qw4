@@ -119,9 +119,11 @@ std::uint32_t l1_bytes(
            kWscratchBytes;
 }
 
-std::uint32_t cores_of(const Tensor& t) {
-    const CoreCoord grid = t.device()->compute_with_storage_grid_size();
-    return static_cast<std::uint32_t>(grid.x * grid.y);
+CoreCoord grid_of(const Tensor& t, std::uint32_t hv, std::uint32_t max_strips) {
+    const CoreCoord full = t.device()->compute_with_storage_grid_size();
+    const detail::GdnGrid g =
+        detail::gdn_grid(static_cast<std::uint32_t>(full.x), static_cast<std::uint32_t>(full.y), hv, max_strips);
+    return {g.x, g.y};
 }
 
 struct GdnStepDeviceOperation {
@@ -153,8 +155,6 @@ struct GdnStepDeviceOperation {
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
             auto* dev = args.qkv.device();
-            const CoreCoord grid = dev->compute_with_storage_grid_size();
-            const std::uint32_t cores = cores_of(args.qkv);
             const auto hk = static_cast<std::uint32_t>(attrs.key_heads);
             const std::uint32_t hv = out.logical_shape()[3] / 128;
             const std::uint32_t channels = args.qkv.logical_shape()[3];
@@ -162,6 +162,8 @@ struct GdnStepDeviceOperation {
                 (attrs.fold_norm && attrs.norm_layout == detail::GdnNormLayout::Single)     ? 1U
                 : (attrs.fold_norm && attrs.norm_layout == detail::GdnNormLayout::SplitCol) ? 2U
                                                                                             : 4U;
+            const CoreCoord grid = grid_of(args.qkv, hv, max_strips);
+            const std::uint32_t cores = static_cast<std::uint32_t>(grid.x * grid.y);
             const std::uint32_t max_units = detail::gdn_max_units(hv, cores, max_strips);
             std::vector<std::pair<std::uint32_t, std::uint32_t>> coords;
             for (std::uint32_t i = 0; i < cores; ++i) {
@@ -629,8 +631,10 @@ void validate_fold(
                                                                                                 : 4U;
     const std::uint64_t l1 =
         qkv.device()->l1_size_per_core() - qkv.device()->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const CoreCoord grid = grid_of(qkv, hv, max_strips);
+    const std::uint32_t cores = static_cast<std::uint32_t>(grid.x * grid.y);
     const std::uint32_t need =
-        l1_bytes(detail::gdn_max_units(hv, cores_of(qkv), max_strips), fold_gates, fold_gates || fold_norm, fold_norm);
+        l1_bytes(detail::gdn_max_units(hv, cores, max_strips), fold_gates, fold_gates || fold_norm, fold_norm);
     require(
         need <= l1,
         "H_v " + std::to_string(hv) + " needs " + std::to_string(need) + " B of L1 a core, over " + std::to_string(l1));

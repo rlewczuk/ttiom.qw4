@@ -368,7 +368,7 @@ struct GdnProjDeviceOperation {
                 ComputeConfigDescriptor cc{
                     .math_fidelity = plan.stream_fidelity,
                     .fp32_dest_acc_en = true,
-                    .dst_full_sync_en = true,
+                    .dst_full_sync_en = (plan.ds_pass_w > 4U),
                     .unpack_to_dest_mode = {},
                     .math_approx_mode = false};
 

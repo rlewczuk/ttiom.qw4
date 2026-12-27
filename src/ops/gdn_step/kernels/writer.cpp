@@ -119,17 +119,11 @@ GDN_INLINE void load8(word (&v)[8], uint32_t src) {
 // nv tile columns of 32 channels of 4 rows (byte addresses r[j] of channel 0, tap j) into compute's row layout: tap
 // j of column t in row 4t + j of faces 0 (channels 0-15) and 1 (16-31). A copy of reader.cpp's.
 template <bool bf16>
-GDN_INLINE void row_tile(l1_words dst, const uint32_t (&r)[4], uint32_t nv) {
+__attribute__((noinline)) void row_tile(l1_words dst, const uint32_t (&r)[4], uint32_t nv) {
     constexpr uint32_t esz = bf16 ? 2 : 4;
     for (uint32_t t = 0; t < nv; ++t) {
-#ifndef WATCHER_ENABLED
-#pragma GCC unroll 4
-#endif
         for (uint32_t j = 0; j < 4; ++j) {
             l1_words d = dst + (16 * ((4 * t) + j));
-#ifndef WATCHER_ENABLED
-#pragma GCC unroll 4
-#endif
             for (uint32_t h = 0; h < 4; ++h) {
                 word v[8];
                 load8<bf16>(v, r[j] + (((32 * t) + (8 * h)) * esz));
@@ -320,19 +314,26 @@ void kernel_main() {
         }
 
     // +0 into the rows in no part: runs of zero face rows, in byte order (face f, row i at (256f + 16i) · esz)
-    for (uint32_t i = 0; i < out_tile / 4; ++i) {
-        words(zeros)[i] = 0;
-    }
-    for (uint32_t c = core; c < hv * 4; c += num_cores) {
-        uint32_t run = 0;  // face rows in the current run
-        for (uint32_t k = 0; k <= 64; ++k) {
-            const uint32_t r = (16 * (k >> 5)) + (k & 15);  // face k >> 4, row k & 15: tile row
-            const bool zero = k < 64 && ((mask >> r) & 1U) == 0;
-            if (zero) {
-                ++run;
-            } else if (run > 0) {
-                noc_async_write(zeros, out.get_noc_addr(c, (k - run) * face_row), run * face_row);
-                run = 0;
+    if (mask != ~0U) {
+        l1_words z = reinterpret_cast<l1_words>(zeros);
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 8
+#endif
+        for (uint32_t i = 0; i < out_tile / 4; ++i) {
+            z[i] = 0;
+        }
+        asm volatile("" ::: "memory");
+        for (uint32_t c = core; c < hv * 4; c += num_cores) {
+            uint32_t run = 0;  // face rows in the current run
+            for (uint32_t k = 0; k <= 64; ++k) {
+                const uint32_t r = (16 * (k >> 5)) + (k & 15);  // face k >> 4, row k & 15: tile row
+                const bool zero = k < 64 && ((mask >> r) & 1U) == 0;
+                if (zero) {
+                    ++run;
+                } else if (run > 0) {
+                    noc_async_write(zeros, out.get_noc_addr(c, (k - run) * face_row), run * face_row);
+                    run = 0;
+                }
             }
         }
     }
@@ -376,7 +377,7 @@ void kernel_main() {
             const bool write_state = slot_plus1 != 0 || r + 1 == commit;
             const uint32_t dst_set = slot_plus1 != 0 ? (slot_plus1 - 1 + r) : set;
             const uint32_t block = ((dst_set * hv) + head) * 4;
-#ifdef FOLD_NORM
+#if defined(FOLD_NORM) && FOLD_NORM == 3
             // For SplitCol (norm_mode == 3, nv == 2), cb_state_out holds 8 tiles (both columns), so send the 16-B
             // partial sum_sq to peer BEFORE writing state to DRAM, hiding peer exchange behind state writes.
             if (norm_mode == 3) {

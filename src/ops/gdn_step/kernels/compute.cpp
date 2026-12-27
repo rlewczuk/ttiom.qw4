@@ -620,12 +620,14 @@ void kernel_main() {
             cb_wait_front(cb_wqk, 2);
             has_wqk = true;
         }
-        cb_wait_front(cb_wv, 1);
         for (uint32_t r = 0; r < rows; ++r) {
             if (!shared && !qk_rx) {
                 cb_wait_front(cb_tqk, 2);
                 prep_qk(qk_tx);
                 cb_pop_front(cb_tqk, 2);
+            }
+            if (r == 0) {
+                cb_wait_front(cb_wv, 1);
             }
             cb_wait_front(cb_tv, 1);
             prep_v(nv);
