@@ -7,6 +7,7 @@
 
 #include <doctest/doctest.h>
 
+#include <sched.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -116,6 +117,45 @@ std::vector<std::string> ttiom(std::vector<std::string> args) {
     return args;
 }
 
+std::vector<int> allowed_cpus() {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) != 0) {
+        return {};
+    }
+    std::vector<int> cpus;
+    const int limit = std::min(CPU_SETSIZE, 1024);
+    for (int cpu = 0; cpu < limit; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) {
+            cpus.push_back(cpu);
+        }
+    }
+    return cpus;
+}
+
+std::optional<int> select_non_zero_step_cpu(std::span<const int> allowed, std::size_t slot) {
+    std::vector<int> non_zero;
+    for (int cpu : allowed) {
+        if (cpu > 0 && cpu <= 1023) {
+            non_zero.push_back(cpu);
+        }
+    }
+    if (non_zero.empty()) {
+        return std::nullopt;
+    }
+    return non_zero[slot % non_zero.size()];
+}
+
+void append_fake_step_cpu(std::vector<std::string>& args) {
+    static const std::vector<int> allowed = allowed_cpus();
+    static std::atomic<std::size_t> next_slot{0};
+    const std::size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed);
+    if (const std::optional<int> cpu = select_non_zero_step_cpu(allowed, slot)) {
+        args.emplace_back("--set");
+        args.push_back("threads.step_cpu=" + std::to_string(*cpu));
+    }
+}
+
 using Scenario = std::function<Outcome()>;
 
 // Runs the argv; writes `input` and closes stdin when `close` is set.
@@ -131,6 +171,12 @@ Scenario plain(std::vector<std::string> args, std::string input = "", bool close
         }
         return collect(p, deadline);
     };
+}
+
+Scenario plain_fake(std::vector<std::string> args, std::string input = "", bool close = true) {
+    args.insert(args.begin(), "--fake-backend");
+    append_fake_step_cpu(args);
+    return plain(std::move(args), std::move(input), close);
 }
 
 // ---- Bounds shared by the timed cases ----
@@ -161,7 +207,9 @@ static_assert(stop_bound_s * 4 < stop_tokens * stop_step_ms / 1000.0);
 // One long request; `act` after its first token, stamped as the event.
 Scenario after_first_token(std::function<void(Subprocess&)> act) {
     return [act = std::move(act)] {
-        Subprocess p(ttiom({"--fake-backend", "--set", "fake.step_ms=" + std::to_string(stop_step_ms)}));
+        std::vector<std::string> args{"--fake-backend", "--set", "fake.step_ms=" + std::to_string(stop_step_ms)};
+        append_fake_step_cpu(args);
+        Subprocess p(ttiom(std::move(args)));
         const auto deadline = Clock::now() + Subprocess::default_timeout();
         p.write(generate("long", stop_tokens, true));
         Clock::time_point event{};
@@ -181,7 +229,8 @@ Outcome hang_scenario(const std::vector<std::string>& sets, const std::string& i
     for (const std::string& s : sets) {
         args.insert(args.end(), {"--set", s});
     }
-    Subprocess p(ttiom(args));
+    append_fake_step_cpu(args);
+    Subprocess p(ttiom(std::move(args)));
     const auto deadline = Clock::now() + Subprocess::default_timeout();
     p.write(input);
     Outcome o = collect(p, deadline);
@@ -238,7 +287,8 @@ Outcome join_scenario(const Join& j, bool close) {
         "fake.join_every_ms=" + std::to_string(j.every_ms),
         "--set",
         std::string("fake.join_stall=") + (j.stall ? "true" : "false")};
-    Subprocess p(ttiom(args));
+    append_fake_step_cpu(args);
+    Subprocess p(ttiom(std::move(args)));
     const auto deadline = Clock::now() + Subprocess::default_timeout();
     p.write(generate("a", 4));
     const auto written = Clock::now();
@@ -255,12 +305,14 @@ Outcome join_scenario(const Join& j, bool close) {
 // queue_mutex, the watchdog's fail() waits for it, and only the exit deadline ends the process. The event is the
 // write. (Written before A's admission, the flood would block the reader before any step, and nothing would fail.)
 Outcome deadline_scenario() {
-    Subprocess p(ttiom(
-        {"--fake-backend",
-         "--set",
-         "step_timeout_ms=" + std::to_string(hang_timeout_ms),
-         "--set",
-         "fake.hang_at_step=0"}));
+    std::vector<std::string> args{
+        "--fake-backend",
+        "--set",
+        "step_timeout_ms=" + std::to_string(hang_timeout_ms),
+        "--set",
+        "fake.hang_at_step=0"};
+    append_fake_step_cpu(args);
+    Subprocess p(ttiom(std::move(args)));
     const auto deadline = Clock::now() + Subprocess::default_timeout();
     p.write(generate("a", 8));
     (void)p.wait_line(Subprocess::Stream::out, [](const std::string& l) { return is_type(l, "progress"); }, deadline);
@@ -375,14 +427,8 @@ constexpr std::int64_t hang_sessions_at_step = 20;
 // a reader preempted between a and b at load 44 let the step thread reach step 3 first.
 constexpr std::int64_t throw_step_ms = 20;  // the reader's margin: 3 steps, 60 ms, to queue b and read the marker
 Outcome throw_scenario() {
-    return plain(
-        {"--fake-backend",
-         "--set",
-         "spec=0",
-         "--set",
-         "fake.step_ms=" + std::to_string(throw_step_ms),
-         "--set",
-         "fake.throw_at_step=3"},
+    return plain_fake(
+        {"--set", "spec=0", "--set", "fake.step_ms=" + std::to_string(throw_step_ms), "--set", "fake.throw_at_step=3"},
         generate("a", 8) + generate("b", 8) + json{{"type", "cancel"}, {"id", "none"}}.dump() + "\n",
         false)();
 }
@@ -415,24 +461,22 @@ const ScenarioPool<Outcome>& runs() {
              }},
             {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
             {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
-            {"eof", plain({"--fake-backend"}, generate("a", 4) + generate("b", 4))},
+            {"eof", plain_fake({}, generate("a", 4) + generate("b", 4))},
             {"throw", throw_scenario},
-            {"warn", plain({"--fake-backend", "--set", "fake.warn_at_step=1"}, generate("a", 4))},
+            {"warn", plain_fake({"--set", "fake.warn_at_step=1"}, generate("a", 4))},
             {"unknown_key", plain({"--fake-backend", "--set", "no.such_key=1"})},
             {"wrong_type", plain({"--fake-backend", "--set", "context_length=\"x\""})},
             {"out_of_range", plain({"--fake-backend", "--set", "context_length=1048577"})},
-            {"skip_inactive", plain({"--fake-backend", "--set", "moe.skip.mass_budget=0.2"}, generate("a", 4))},
-            {"tier_inactive", plain({"--fake-backend", "--set", "moe.reproducible_tier=host"}, generate("a", 4))},
+            {"skip_inactive", plain_fake({"--set", "moe.skip.mass_budget=0.2"}, generate("a", 4))},
+            {"tier_inactive", plain_fake({"--set", "moe.reproducible_tier=host"}, generate("a", 4))},
             {"tier_reproducible",
-             plain(
-                 {"--fake-backend", "--set", "moe.reproducible_tier=host", "--set", "reproducible=true"},
-                 generate("a", 4))},
-            {"tier_frozen", plain({"--fake-backend", "--set", "moe.reproducible_tier=frozen"}, generate("a", 4))},
+             plain_fake({"--set", "moe.reproducible_tier=host", "--set", "reproducible=true"}, generate("a", 4))},
+            {"tier_frozen", plain_fake({"--set", "moe.reproducible_tier=frozen"}, generate("a", 4))},
             {"skip_out_of_range", plain({"--fake-backend", "--set", "moe.skip.threshold=1.5"})},
             {"fake_model_unknown", plain({"--fake-backend", "--set", "fake.model=qwen4"})},
             {"fake_qwen",
-             plain(
-                 {"--fake-backend", "--set", "fake.eos_after=2", "--set", "perf.sync_segments=true"},
+             plain_fake(
+                 {"--set", "fake.eos_after=2", "--set", "perf.sync_segments=true"},
                  json{
                      {"type", "generate"},
                      {"id", "user"},
@@ -1087,6 +1131,71 @@ TEST_SUITE("process") {
         CHECK(o.err[0].value("type", "") == "fatal");
         CHECK(o.err[0].value("code", "") == "startup_failed");
         CHECK(o.err[0].value("message", "").starts_with("reader: "));
+    }
+
+    TEST_CASE("step_cpu selector: round-robin over allowed non-0 CPUs and clean fallback on CPU-0-only") {
+        const std::vector<int> mixed{0, 1, 2, 3};
+        CHECK(select_non_zero_step_cpu(mixed, 0) == 1);
+        CHECK(select_non_zero_step_cpu(mixed, 1) == 2);
+        CHECK(select_non_zero_step_cpu(mixed, 2) == 3);
+        CHECK(select_non_zero_step_cpu(mixed, 3) == 1);
+        CHECK(select_non_zero_step_cpu(mixed, 4) == 2);
+
+        const std::vector<int> non_zero_only{2, 5};
+        CHECK(select_non_zero_step_cpu(non_zero_only, 0) == 2);
+        CHECK(select_non_zero_step_cpu(non_zero_only, 1) == 5);
+        CHECK(select_non_zero_step_cpu(non_zero_only, 2) == 2);
+
+        const std::vector<int> zero_only{0};
+        CHECK_FALSE(select_non_zero_step_cpu(zero_only, 0).has_value());
+        CHECK_FALSE(select_non_zero_step_cpu({}, 0).has_value());
+
+        const std::vector<int> allowed = allowed_cpus();
+        REQUIRE_FALSE(allowed.empty());
+        CHECK(std::is_sorted(allowed.begin(), allowed.end()));
+        for (int cpu : allowed) {
+            CHECK(cpu >= 0);
+            CHECK(cpu <= 1023);
+        }
+
+        const bool has_non_zero = select_non_zero_step_cpu(allowed, 0).has_value();
+        for (const std::string_view name :
+             {"sigterm",
+              "stdout_closed",
+              "hang",
+              "hang_sessions",
+              "join",
+              "join_stall",
+              "deadline",
+              "throw",
+              "eof",
+              "warn",
+              "skip_inactive",
+              "tier_inactive",
+              "tier_reproducible",
+              "tier_frozen",
+              "fake_qwen"}) {
+            CAPTURE(name);
+            const Outcome& o = run(std::string(name));
+            REQUIRE_FALSE(o.err.empty());
+            REQUIRE(o.err[0].value("type", "") == "config");
+            const int step_cpu = o.err[0].at("config").at("threads.step_cpu").get<int>();
+            const std::string source = o.err[0].at("source").at("threads.step_cpu").get<std::string>();
+            if (has_non_zero) {
+                CHECK(step_cpu != 0);
+                CHECK(std::find(allowed.begin(), allowed.end(), step_cpu) != allowed.end());
+                CHECK(source == "set");
+            } else {
+                CHECK(source == "default");
+            }
+        }
+        for (const std::string_view name : {"print_config", "print_config_drafter"}) {
+            CAPTURE(name);
+            const Outcome& o = run(std::string(name));
+            REQUIRE(o.out.size() == 1);
+            REQUIRE(o.out[0].value("type", "") == "config");
+            CHECK(o.out[0].at("source").at("threads.step_cpu") == "default");
+        }
     }
 
     TEST_CASE("watchdog: steps under the timeout never fire") {
