@@ -430,7 +430,7 @@ TEST_SUITE("config") {
         CHECK(c.get_bool("moe.host_fill"));
         CHECK(c.get_bool("moe.fused_experts"));
         CHECK(c.get_bool("qwen4.dense_stream"));
-        CHECK(c.get_bool("qwen4.dense_reordered"));
+        CHECK_FALSE(c.get_bool("qwen4.dense_reordered"));
         CHECK(c.get_bool("qwen4.dense_auto_bfp8"));
         CHECK_FALSE(c.get_bool("qwen4.dense_q8_codes"));
         CHECK(c.get_string("qwen4.dense_lossy").empty());
@@ -984,7 +984,8 @@ TEST_SUITE("config") {
         CHECK_FALSE(qwen_dense({"moe.fused_experts=false"}).moe_fused_experts);
         CHECK(qwen_dense({}).dense_stream);
         CHECK_FALSE(qwen_dense({"qwen4.dense_stream=false"}).dense_stream);
-        CHECK(qwen_dense({}).dense_reordered);
+        CHECK_FALSE(qwen_dense({}).dense_reordered);
+        CHECK(qwen_dense({"qwen4.dense_reordered=true"}).dense_reordered);
         CHECK_FALSE(qwen_dense({"qwen4.dense_reordered=false"}).dense_reordered);
         CHECK(qwen_dense({}).dense_auto_bfp8);
         CHECK_FALSE(qwen_dense({"qwen4.dense_auto_bfp8=false"}).dense_auto_bfp8);
@@ -1012,7 +1013,7 @@ TEST_SUITE("config") {
         const Config d = with_sets({});
         const json de = event_of(d);
         CHECK(de["config"]["qwen4.dense_stream"] == true);
-        CHECK(de["config"]["qwen4.dense_reordered"] == true);
+        CHECK(de["config"]["qwen4.dense_reordered"] == false);
         CHECK(de["config"]["qwen4.dense_auto_bfp8"] == true);
         CHECK(de["config"]["qwen4.dense_q8_codes"] == false);
         CHECK(de["config"]["qwen4.dense_lossy"] == "");

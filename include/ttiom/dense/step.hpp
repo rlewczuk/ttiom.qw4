@@ -87,7 +87,7 @@ struct Config {
     // Dense plan policy (qwen4.dense_*; 015-QW4-PERF/WEIGHTS/DENSE-PLAN): raw canonical config strings; Recipe parses
     // them into dense::DensePolicy.
     bool dense_stream = true;
-    bool dense_reordered = true;
+    bool dense_reordered = false;
     bool dense_auto_bfp8 = true;
     bool dense_q8_codes = false;
     std::string dense_lossy;

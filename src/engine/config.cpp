@@ -144,11 +144,11 @@ const std::vector<KeyDef>& engine_keys() {
         // PERF § 6C shortlist + exact FP32 CPU rescore (Numeric, default off): uploads lm_head as bfp8_b or bfp4_b
         // and rescores top-64 candidates on CPU against a host BF16 lm_head copy.
         {"qwen4.head.shortlist_rescore", Kind::enumeration, "off", 0, 0, {"off", "bfp8", "bfp4"}},
-        // Dense plan policy (015-QW4-PERF/WEIGHTS/DENSE-PLAN, INTEGRATION/UNIFIED-TRACE-RETUNE): dense_stream and
-        // dense_reordered (Reordered whole-K / 16-core L1-input mixer & PLE kv_proj) default on; lossy controls
-        // default off/empty and record unavailable requests as fallback with their reason.
+        // Dense plan policy (015-QW4-PERF/WEIGHTS/DENSE-PLAN): dense_stream defaults on for supported standalone
+        // projections; dense_reordered and lossy controls default off/empty and record unavailable requests as
+        // fallback with their reason.
         {"qwen4.dense_stream", Kind::boolean, true},
-        {"qwen4.dense_reordered", Kind::boolean, true},
+        {"qwen4.dense_reordered", Kind::boolean, false},
         {"qwen4.dense_auto_bfp8", Kind::boolean, true},
         {"qwen4.dense_q8_codes", Kind::boolean, false},
         {"qwen4.dense_lossy", Kind::lossy_families, ""},

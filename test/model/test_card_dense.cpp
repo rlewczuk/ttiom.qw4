@@ -1296,9 +1296,8 @@ TEST_SUITE("card_dense") {
             return report.dense_plan->matrices[0];
         };
 
-        // AC4: report.dense_plan reports FusedGrDown for GR down, BankOrder for GR up / QSA / GDN / ple.kv_proj
-        // (Reordered under default dense_reordered=true), and zero "bank-order consumer unavailable" fallbacks on those
-        // sites.
+        // AC4: report.dense_plan reports FusedGrDown for GR down, BankOrder for GR up / QSA / GDN, Interleaved for
+        // ple.kv_proj, and zero "bank-order consumer unavailable" fallbacks on those sites.
         for (const std::string_view name :
              {"layers.1.attn_hyper_connection.down_inject.weight",
               "layers.1.mlp_hyper_connection.down_inject.weight",
@@ -1325,13 +1324,11 @@ TEST_SUITE("card_dense") {
             const auto& mp = find_reported(name);
             CAPTURE(name);
             CHECK(mp.layout.kind == dense::LayoutKind::BankOrder);
-            CHECK(mp.fallback_reason.find("bank-order consumer unavailable") == std::string::npos);
+            CHECK(mp.fallback_reason.empty());
         }
         {
             const auto& mp = find_reported("layers.1.ple.kv_proj.weight");
-            CHECK(mp.layout.kind == dense::LayoutKind::BankOrder);
-            CHECK(mp.layout.k_order == dense::KOrder::Reordered);
-            CHECK(mp.fallback_reason.empty());
+            CHECK(mp.layout.kind == dense::LayoutKind::Interleaved);
         }
 
         const dense::Weights& w = recipe.weights();
@@ -2379,21 +2376,11 @@ TEST_SUITE("card_dense") {
             check_rows_parity(c_out.ix_qk, p_out.ix_qk, 64U, (kIxNh + kIxNkv) * kIxHd, "qsa.ix_qk prefill");
         }
 
-        // 3. Fused Engram (ple.kv_proj.weight, BankOrder Reordered under default dense_reordered=true) at decode
-        // (R=32) and prefill (R=64).
+        // 3. Fused Engram (ple.kv_proj.weight) at decode (R=32) and prefill (R=64).
         for (const std::uint32_t R : {32U, 64U}) {
             const ttnn::Tensor x = make_bf16_4d(R, kHidden, 77U + R);
-            ttnn::Tensor py = ttnn::zeros(
-                ttnn::Shape({1, 1, R, kKHc + kHidden}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
-            ttnn::Tensor cy = ttnn::zeros(
-                ttnn::Shape({1, 1, R, kKHc + kHidden}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
-            ops::DenseStreamConfig pcfg{};
-            pcfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
-            pcfg.placement = ops::DenseStreamPlacement::Direct16c;
-            pcfg.fidelity = tt::tt_metal::MathFidelity::HiFi4;
-            pcfg.m_live = R == 32U ? 1U : 32U;
-            ops::dense_stream(x, pw.at(1, "ple.kv_proj.weight"), py, pcfg);
-            ops::dense_stream(x, cw.at(1, "ple.kv_proj.weight"), cy, pcfg);
+            const ttnn::Tensor py = ttnn::matmul(x, pw.at(1, "ple.kv_proj.weight"));
+            const ttnn::Tensor cy = ttnn::matmul(x, cw.at(1, "ple.kv_proj.weight"));
             tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
             check_rows_parity(cy, py, R, kKHc + kHidden, "engram.ple_kv");
         }

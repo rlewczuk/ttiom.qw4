@@ -728,7 +728,7 @@ TEST_SUITE("qwen4-config") {
         CHECK(d.source("qwen4.dense_stream") == Source::default_value);
         CHECK(d.get_bool("qwen4.dense_auto_bfp8"));
         CHECK(d.source("qwen4.dense_auto_bfp8") == Source::default_value);
-        CHECK(d.get_bool("qwen4.dense_reordered"));
+        CHECK_FALSE(d.get_bool("qwen4.dense_reordered"));
         CHECK(d.source("qwen4.dense_reordered") == Source::default_value);
         CHECK_FALSE(d.get_bool("qwen4.dense_q8_codes"));
         CHECK(d.source("qwen4.dense_q8_codes") == Source::default_value);
