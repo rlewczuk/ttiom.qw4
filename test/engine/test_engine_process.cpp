@@ -12,31 +12,34 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <future>
 #include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <regex>
-#include <sstream>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include "scenario_pool.hpp"
+#include "subprocess.hpp"
 #include "support/byte_codec.hpp"
 #include "support/engine_harness.hpp"
 #include "support/mini_gguf.hpp"
 #include "support/thread_masks.hpp"
-#include "subprocess.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/fake_backend.hpp"
@@ -49,12 +52,15 @@ using nlohmann::json;
 using ttiom::engine::Backend;
 using ttiom::engine::TimedBackend;
 using ttiom::engine::Watchdog;
+using ttiom::test::ScenarioPool;
 using ttiom::test::Subprocess;
 using Clock = Subprocess::Clock;
 
 namespace {
 
-// ---- Subprocess scenarios: all started at once on first use (each start costs ~0.3 s, most of it a sleep) ----
+// ---- Subprocess scenarios: run on a bounded ScenarioPool on first use (each start runs libtt_metal/Tracy init) ----
+
+constexpr std::size_t kScenarioMaxConcurrency = 4;
 
 struct Outcome {
     Subprocess::Finished f;
@@ -130,7 +136,7 @@ Scenario plain(std::vector<std::string> args, std::string input = "", bool close
 // ---- Bounds shared by the timed cases ----
 // Most bounds sit on the engine's own figures (the fatal's "no progress for N ms", events' t), which a late read
 // cannot change; a bound on the test's clock starts at the last line read, as a late read only shortens it. The
-// slack is for ~30 subprocesses and their reader threads at once on a machine loaded far above its 16 cores.
+// slack covers concurrent host tests and their reader threads on a machine loaded far above its 16 cores.
 
 // The hang scenarios' step_timeout_ms (hang, hang_sessions, deadline).
 constexpr std::int64_t hang_timeout_ms = 1000;
@@ -381,10 +387,14 @@ Outcome throw_scenario() {
         false)();
 }
 
-// Every scenario, started at once; the hang first, being the longest.
-std::map<std::string, std::shared_future<Outcome>>& runs() {
-    static std::map<std::string, std::shared_future<Outcome>> futures = [] {
-        const std::vector<std::pair<std::string, Scenario>> scenarios = {
+// Every scenario on a bounded worker pool: longest scenarios plus `hang` (Case 1) in the first batch so the
+// ~6 s scenarios overlap with the short ones and no test case waits >10 s.
+const ScenarioPool<Outcome>& runs() {
+    static const ScenarioPool<Outcome> pool = [] {
+        std::vector<ScenarioPool<Outcome>::Task> scenarios = {
+            {"join_stall", [] { return join_scenario(join_stalled, false); }},
+            {"deadline", deadline_scenario},
+            {"join", [] { return join_scenario(join_long, true); }},
             {"hang",
              [] {
                  return hang_scenario(
@@ -403,9 +413,6 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
                       "fake.hang_at_step=" + std::to_string(hang_sessions_at_step)},
                      input);
              }},
-            {"join", [] { return join_scenario(join_long, true); }},
-            {"join_stall", [] { return join_scenario(join_stalled, false); }},
-            {"deadline", deadline_scenario},
             {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
             {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
             {"eof", plain({"--fake-backend"}, generate("a", 4) + generate("b", 4))},
@@ -453,17 +460,13 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
             {"calibrate_seconds_zero", plain({"--calibrate-reader", "--calibrate-seconds", "0"})},
             {"calibrate_seconds_alone", plain({"--calibrate-seconds", "5"})},
         };
-        std::map<std::string, std::shared_future<Outcome>> f;
-        for (const auto& [name, run] : scenarios) {
-            f[name] = std::async(std::launch::async, run).share();
-        }
-        return f;
+        return ScenarioPool<Outcome>(std::move(scenarios), kScenarioMaxConcurrency);
     }();
-    return futures;
+    return pool;
 }
 
 const Outcome& run(const std::string& name) {
-    const Outcome& o = runs().at(name).get();
+    const Outcome& o = runs().get(name);
     MESSAGE(name << ": " << o.f.seconds << " s spawn to exit");
     REQUIRE_MESSAGE(o.parse_error.empty(), o.parse_error);
     CHECK_MESSAGE(o.strict_error.empty(), o.strict_error);
@@ -504,8 +507,8 @@ double ready_to_fatal(const Outcome& o, const json& fatal) {
 
 // A hang scenario's timing: the watchdog fires one timeout into the hung step (the fatal's N), after the steps before
 // it (`before_s`, on the engine clock), and the process exits promptly after the fatal. Not bounded on the test's
-// clock from the last line before the hang: that span also holds the scheduling of ~30 processes at once (4.0 and
-// 4.4 s at load 89-97, with the watchdog on time).
+// clock from the last line before the hang: that span also holds OS scheduling under host load (4.0 and 4.4 s
+// observed at load 89-97, with the watchdog on time).
 void check_hang_timing(const std::string& name, const Outcome& o, double before_s) {
     const json& fatal = o.err.back();
     const double idle_s = check_fatal_idle(fatal, hang_timeout_s);
@@ -1003,11 +1006,11 @@ TEST_SUITE("process") {
     }
 
     TEST_CASE("--version and --help: exit 0, plain text") {
-        const auto& v = runs().at("version").get();
+        const auto& v = runs().get("version");
         CHECK(v.f.exit_code == 0);
         REQUIRE(v.f.out.size() == 1);
         CHECK(std::regex_match(v.f.out[0].text, std::regex(R"(ttiom \S+ \(\S+, tt-metal \S+\))")));
-        const auto& h = runs().at("help").get();
+        const auto& h = runs().get("help");
         CHECK(h.f.exit_code == 0);
         std::string text;
         for (const auto& l : h.f.out) {
@@ -1216,6 +1219,72 @@ TEST_SUITE("process") {
             std::this_thread::sleep_for(150ms);
         }
         CHECK(fired.count() == 0);
+    }
+
+    TEST_CASE("scenario pool: bounds concurrency across 39 tasks, preserves first-batch order, propagates exceptions") {
+        constexpr std::size_t kTasks = 39;
+
+        std::atomic<std::size_t> active{0};
+        std::atomic<std::size_t> peak{0};
+        std::mutex mu;
+        std::condition_variable cv;
+        std::size_t first_batch_entered = 0;
+        std::atomic<bool> later_started_early{false};
+        std::atomic<bool> first_batch_timed_out{false};
+
+        std::vector<ScenarioPool<int>::Task> tasks;
+        tasks.reserve(kTasks);
+        for (std::size_t i = 0; i < kTasks; ++i) {
+            tasks.push_back({
+                .name = "s" + std::to_string(i),
+                .run = [&, i]() -> int {
+                    const std::size_t cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    std::size_t prev = peak.load(std::memory_order_relaxed);
+                    while (cur > prev && !peak.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {
+                    }
+                    struct Guard {
+                        std::atomic<std::size_t>& a;
+                        ~Guard() { a.fetch_sub(1, std::memory_order_acq_rel); }
+                    } guard{active};
+
+                    if (i < kScenarioMaxConcurrency) {
+                        std::unique_lock lock(mu);
+                        ++first_batch_entered;
+                        if (first_batch_entered == kScenarioMaxConcurrency) {
+                            cv.notify_all();
+                        } else if (!cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                                       return first_batch_entered == kScenarioMaxConcurrency;
+                                   })) {
+                            first_batch_timed_out.store(true, std::memory_order_relaxed);
+                        }
+                    } else {
+                        std::lock_guard lock(mu);
+                        if (first_batch_entered < kScenarioMaxConcurrency) {
+                            later_started_early.store(true, std::memory_order_relaxed);
+                        }
+                    }
+
+                    if (i == 19) {
+                        throw std::runtime_error("boom-19");
+                    }
+                    return static_cast<int>(i * 3 + 1);
+                },
+            });
+        }
+
+        ScenarioPool<int> pool(std::move(tasks), kScenarioMaxConcurrency);
+        for (std::size_t i = 0; i < kTasks; ++i) {
+            const std::string name = "s" + std::to_string(i);
+            if (i == 19) {
+                CHECK_THROWS_WITH_AS(pool.get(name), "boom-19", std::runtime_error);
+            } else {
+                CHECK(pool.get(name) == static_cast<int>(i * 3 + 1));
+            }
+        }
+        CHECK_FALSE(first_batch_timed_out.load(std::memory_order_relaxed));
+        CHECK_FALSE(later_started_early.load(std::memory_order_relaxed));
+        CHECK(peak.load(std::memory_order_relaxed) <= kScenarioMaxConcurrency);
+        CHECK(peak.load(std::memory_order_relaxed) > 1);
     }
 }
 
