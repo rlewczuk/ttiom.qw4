@@ -71,8 +71,8 @@ struct QsaTopkL1Layout {
     std::uint32_t bcast_bytes = 0;
     std::uint32_t out_ids_off = 0;
     std::uint32_t out_ids_bytes = 0;
-    std::uint32_t out_keys_off = 0;
-    std::uint32_t out_keys_bytes = 0;
+    std::uint32_t split_hist_off = 0;
+    std::uint32_t split_hist_bytes = 0;
     std::uint32_t meta_off = 0;
     std::uint32_t meta_bytes = 0;
     std::uint32_t win_stage_off = 0;

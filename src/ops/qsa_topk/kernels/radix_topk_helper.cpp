@@ -27,6 +27,8 @@ constexpr uint32_t kOpReduceHistHi = 3U;
 constexpr uint32_t kOpCount = 4U;
 constexpr uint32_t kOpEmit = 5U;
 constexpr uint32_t kOpConvertOnly = 6U;
+constexpr uint32_t kOpSortPacked = 7U;
+constexpr uint32_t kOpSplitSmallGt = 8U;
 
 constexpr uint32_t kReduceU32 = 0U;
 constexpr uint32_t kReduceU16Swar = 1U;
@@ -34,6 +36,12 @@ constexpr uint32_t kReduceU16ToU32 = 2U;
 
 // Strict-aliasing-safe 32-bit word view for buffers also accessed as uint16_t (BF16 pairs, u16 SWAR histograms).
 using u32_alias = uint32_t __attribute__((__may_alias__));
+
+struct OutPair {
+    uint32_t id;
+    uint32_t key;
+};
+static_assert(sizeof(OutPair) == 8U);
 
 FORCE_INLINE void l1_release_fence() { asm volatile("fence" ::: "memory"); }
 
@@ -98,6 +106,30 @@ FORCE_INLINE void hist_pass1_slice(uint32_t scores_l1, uint32_t lead_skip, uint3
             ++i;
         }
         u32_alias* p32 = reinterpret_cast<u32_alias*>(keys + i);
+        for (; i + 3U < end; i += 4U, p32 += 2U) {
+            const uint32_t pair0 = p32[0];
+            const uint32_t pair1 = p32[1];
+            const uint16_t k0 = bf16_to_ordered(static_cast<uint16_t>(pair0 & 0xFFFFU));
+            const uint16_t k1 = bf16_to_ordered(static_cast<uint16_t>(pair0 >> 16U));
+            const uint16_t k2 = bf16_to_ordered(static_cast<uint16_t>(pair1 & 0xFFFFU));
+            const uint16_t k3 = bf16_to_ordered(static_cast<uint16_t>(pair1 >> 16U));
+            if constexpr (StoreInPlace) {
+                p32[0] = static_cast<uint32_t>(k0) | (static_cast<uint32_t>(k1) << 16U);
+                p32[1] = static_cast<uint32_t>(k2) | (static_cast<uint32_t>(k3) << 16U);
+            }
+            if (k0 > Traits::kNegInfOrdered) {
+                ++hist[k0 >> 8U];
+            }
+            if (k1 > Traits::kNegInfOrdered) {
+                ++hist[k1 >> 8U];
+            }
+            if (k2 > Traits::kNegInfOrdered) {
+                ++hist[k2 >> 8U];
+            }
+            if (k3 > Traits::kNegInfOrdered) {
+                ++hist[k3 >> 8U];
+            }
+        }
         for (; i + 1U < end; i += 2U, ++p32) {
             const uint32_t pair = *p32;
             const uint16_t k0 = bf16_to_ordered(static_cast<uint16_t>(pair & 0xFFFFU));
@@ -159,6 +191,26 @@ FORCE_INLINE void hist_refine_slice(
                     ++i;
                 }
                 const u32_alias* p32 = reinterpret_cast<const u32_alias*>(keys + i);
+                for (; i + 3U < end; i += 4U, p32 += 2U) {
+                    const uint32_t pair0 = p32[0];
+                    const uint32_t pair1 = p32[1];
+                    const uint32_t k0 = pair0 & 0xFFFFU;
+                    const uint32_t k1 = pair0 >> 16U;
+                    const uint32_t k2 = pair1 & 0xFFFFU;
+                    const uint32_t k3 = pair1 >> 16U;
+                    if ((k0 & 0xFF00U) == pref16) {
+                        ++hist[k0 & 0xFFU];
+                    }
+                    if ((k1 & 0xFF00U) == pref16) {
+                        ++hist[k1 & 0xFFU];
+                    }
+                    if ((k2 & 0xFF00U) == pref16) {
+                        ++hist[k2 & 0xFFU];
+                    }
+                    if ((k3 & 0xFF00U) == pref16) {
+                        ++hist[k3 & 0xFFU];
+                    }
+                }
                 for (; i + 1U < end; i += 2U, ++p32) {
                     const uint32_t pair = *p32;
                     const uint32_t k0 = pair & 0xFFFFU;
@@ -330,11 +382,11 @@ FORCE_INLINE uint32_t emit_slice(
     uint32_t g_base,
     uint32_t out_off,
     uint32_t& rem_t,
-    uint32_t* out_ids,
-    uint32_t* out_keys) {
+    uint32_t* out_ids) {
     using Traits = KeyTraits<IsFp32>;
     using key_t = typename Traits::key_t;
     const key_t* keys = reinterpret_cast<const key_t*>(scores_l1) + lead_skip;
+    OutPair* out_pairs = reinterpret_cast<OutPair*>(out_ids);
     const key_t th = static_cast<key_t>(thresh);
     uint32_t emitted = 0U;
     uint32_t rt = rem_t;
@@ -347,9 +399,10 @@ FORCE_INLINE uint32_t emit_slice(
                     if (k == th) {
                         --rt;
                     }
-                    out_ids[out_off + emitted] = g_base + i;
                     if constexpr (OrderDesc) {
-                        out_keys[out_off + emitted] = static_cast<uint32_t>(k);
+                        out_pairs[out_off + emitted] = OutPair{g_base + i, static_cast<uint32_t>(k)};
+                    } else {
+                        out_ids[out_off + emitted] = g_base + i;
                     }
                     ++emitted;
                 }
@@ -364,9 +417,10 @@ FORCE_INLINE uint32_t emit_slice(
                     if (k0 == th) {
                         --rt;
                     }
-                    out_ids[out_off + emitted] = g_base + i;
                     if constexpr (OrderDesc) {
-                        out_keys[out_off + emitted] = k0;
+                        out_pairs[out_off + emitted] = OutPair{g_base + i, k0};
+                    } else {
+                        out_ids[out_off + emitted] = g_base + i;
                     }
                     ++emitted;
                 }
@@ -374,9 +428,10 @@ FORCE_INLINE uint32_t emit_slice(
                     if (k1 == th) {
                         --rt;
                     }
-                    out_ids[out_off + emitted] = g_base + i + 1U;
                     if constexpr (OrderDesc) {
-                        out_keys[out_off + emitted] = k1;
+                        out_pairs[out_off + emitted] = OutPair{g_base + i + 1U, k1};
+                    } else {
+                        out_ids[out_off + emitted] = g_base + i + 1U;
                     }
                     ++emitted;
                 }
@@ -387,9 +442,10 @@ FORCE_INLINE uint32_t emit_slice(
                     if (k == th) {
                         --rt;
                     }
-                    out_ids[out_off + emitted] = g_base + i;
                     if constexpr (OrderDesc) {
-                        out_keys[out_off + emitted] = static_cast<uint32_t>(k);
+                        out_pairs[out_off + emitted] = OutPair{g_base + i, static_cast<uint32_t>(k)};
+                    } else {
+                        out_ids[out_off + emitted] = g_base + i;
                     }
                     ++emitted;
                 }
@@ -405,10 +461,88 @@ FORCE_INLINE uint32_t emit_slice(
                 if (k == th) {
                     --rt;
                 }
-                out_ids[out_off + emitted] = g_base + i;
                 if constexpr (OrderDesc) {
-                    out_keys[out_off + emitted] = static_cast<uint32_t>(k);
+                    out_pairs[out_off + emitted] = OutPair{g_base + i, static_cast<uint32_t>(k)};
+                } else {
+                    out_ids[out_off + emitted] = g_base + i;
                 }
+                ++emitted;
+            }
+        }
+    }
+    rem_t = rt;
+    return emitted;
+}
+
+FORCE_INLINE uint32_t emit_slice_packed_bf16(
+    uint32_t scores_l1,
+    uint32_t lead_skip,
+    uint32_t begin,
+    uint32_t end,
+    uint32_t thresh,
+    uint32_t local_base,
+    uint32_t out_off,
+    uint32_t& rem_t,
+    uint32_t* out_packed) {
+    using Traits = KeyTraits<false>;
+    const uint16_t* keys = reinterpret_cast<const uint16_t*>(scores_l1) + lead_skip;
+    const uint16_t th = static_cast<uint16_t>(thresh);
+    uint32_t emitted = 0U;
+    uint32_t rt = rem_t;
+    if (th > Traits::kNegInfOrdered) {
+        uint32_t i = begin;
+        if (i < end && ((lead_skip + i) & 1U) != 0U) {
+            const uint32_t k = keys[i];
+            if (k >= th && (k > th || rt > 0U)) {
+                if (k == th) {
+                    --rt;
+                }
+                out_packed[out_off + emitted] = (k << 16U) | ((local_base + i) ^ 0xFFFFU);
+                ++emitted;
+            }
+            ++i;
+        }
+        const u32_alias* p32 = reinterpret_cast<const u32_alias*>(keys + i);
+        for (; i + 1U < end; i += 2U, ++p32) {
+            const uint32_t pair = *p32;
+            const uint32_t k0 = pair & 0xFFFFU;
+            const uint32_t k1 = pair >> 16U;
+            if (k0 >= th && (k0 > th || rt > 0U)) {
+                if (k0 == th) {
+                    --rt;
+                }
+                out_packed[out_off + emitted] = (k0 << 16U) | ((local_base + i) ^ 0xFFFFU);
+                ++emitted;
+            }
+            if (k1 >= th && (k1 > th || rt > 0U)) {
+                if (k1 == th) {
+                    --rt;
+                }
+                out_packed[out_off + emitted] = (k1 << 16U) | ((local_base + i + 1U) ^ 0xFFFFU);
+                ++emitted;
+            }
+        }
+        if (i < end) {
+            const uint32_t k = keys[i];
+            if (k >= th && (k > th || rt > 0U)) {
+                if (k == th) {
+                    --rt;
+                }
+                out_packed[out_off + emitted] = (k << 16U) | ((local_base + i) ^ 0xFFFFU);
+                ++emitted;
+            }
+        }
+        rem_t = rt;
+        return emitted;
+    }
+    for (uint32_t i = begin; i < end; ++i) {
+        const uint32_t k = keys[i];
+        if (k > Traits::kNegInfOrdered) {
+            if (k > th || (k == th && rt > 0U)) {
+                if (k == th) {
+                    --rt;
+                }
+                out_packed[out_off + emitted] = (k << 16U) | ((local_base + i) ^ 0xFFFFU);
                 ++emitted;
             }
         }
@@ -499,6 +633,70 @@ FORCE_INLINE void reduce_hist_u16_to_u32_range(
     }
 }
 
+FORCE_INLINE uint32_t filter_and_sort_packed_bf16_range(
+    const uint32_t* packed, uint32_t begin, uint32_t end, uint32_t k_lo, uint32_t k_hi, uint32_t* filt) {
+    const uint32_t lo32 = k_lo << 16U;
+    const uint32_t span32 = ((k_hi - k_lo) << 16U) | 0xFFFFU;
+    uint32_t m = 0U;
+    uint32_t i = begin;
+    for (; i + 3U < end; i += 4U) {
+        const uint32_t p0 = packed[i];
+        const uint32_t p1 = packed[i + 1U];
+        const uint32_t p2 = packed[i + 2U];
+        const uint32_t p3 = packed[i + 3U];
+        if ((p0 - lo32) <= span32) {
+            filt[m++] = p0;
+        }
+        if ((p1 - lo32) <= span32) {
+            filt[m++] = p1;
+        }
+        if ((p2 - lo32) <= span32) {
+            filt[m++] = p2;
+        }
+        if ((p3 - lo32) <= span32) {
+            filt[m++] = p3;
+        }
+    }
+    for (; i < end; ++i) {
+        const uint32_t p = packed[i];
+        if ((p - lo32) <= span32) {
+            filt[m++] = p;
+        }
+    }
+    if (k_lo == k_hi || m <= 1U) {
+        return m;
+    }
+    if (m <= 32U) {
+        for (uint32_t j = 1U; j < m; ++j) {
+            const uint32_t cur = filt[j];
+            uint32_t k = j;
+            while (k > 0U && filt[k - 1U] < cur) {
+                filt[k] = filt[k - 1U];
+                --k;
+            }
+            filt[k] = cur;
+        }
+    } else {
+        constexpr uint32_t kGaps[4] = {23U, 8U, 3U, 1U};
+        for (uint32_t g = 0U; g < 4U; ++g) {
+            const uint32_t gap = kGaps[g];
+            if (gap >= m) {
+                continue;
+            }
+            for (uint32_t j = gap; j < m; ++j) {
+                const uint32_t cur = filt[j];
+                uint32_t k = j;
+                while (k >= gap && filt[k - gap] < cur) {
+                    filt[k] = filt[k - gap];
+                    k -= gap;
+                }
+                filt[k] = cur;
+            }
+        }
+    }
+    return m;
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -514,8 +712,7 @@ void kernel_main() {
     constexpr uint32_t HIST_ROW_OFF = get_compile_time_arg_val(7);
     constexpr uint32_t NC_HIST_OFF = get_compile_time_arg_val(8);
     constexpr uint32_t OUT_IDS_OFF = get_compile_time_arg_val(9);
-    constexpr uint32_t OUT_KEYS_OFF = get_compile_time_arg_val(10);
-    constexpr uint32_t SYNC_OFF = get_compile_time_arg_val(11);
+    constexpr uint32_t SYNC_OFF = get_compile_time_arg_val(10);
 
     constexpr bool kIsFp32 = (IS_FP32 != 0U);
     constexpr bool kOrderDesc = (ORDER_DESC != 0U);
@@ -526,7 +723,6 @@ void kernel_main() {
     const uint32_t hist_row_l1 = base_l1 + HIST_ROW_OFF;
     const uint32_t nc_hist_l1 = base_l1 + NC_HIST_OFF;
     const uint32_t out_ids_l1 = base_l1 + OUT_IDS_OFF;
-    const uint32_t out_keys_l1 = base_l1 + OUT_KEYS_OFF;
     const uint32_t sync_l1 = base_l1 + SYNC_OFF;
 
     volatile tt_l1_ptr uint32_t* sem_m2h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_M2H));
@@ -539,7 +735,6 @@ void kernel_main() {
     u32_alias* hnc_u16_words = reinterpret_cast<u32_alias*>(nc_hist_l1);
     uint32_t* nc_active = reinterpret_cast<uint32_t*>(nc_active_l1);
     uint32_t* out_ids = reinterpret_cast<uint32_t*>(out_ids_l1);
-    uint32_t* out_keys = reinterpret_cast<uint32_t*>(out_keys_l1);
 
     auto signal_master = [&](uint32_t val) {
         l1_release_fence();
@@ -672,13 +867,80 @@ void kernel_main() {
             const uint32_t g_base = sync[5];
             const uint32_t nc_out_off = sync[6];
             uint32_t rem_t = sync[7];
-            sync[10] = emit_slice<kIsFp32, kOrderDesc>(
-                scores_l1, lead_skip, half, tile_n, thresh, g_base, nc_out_off, rem_t, out_ids, out_keys);
+            const uint32_t emit_mode = sync[8];
+            if constexpr (kOrderDesc && !kIsFp32) {
+                if (emit_mode == 1U) {
+                    sync[10] = emit_slice<false, false>(
+                        scores_l1, lead_skip, half, tile_n, thresh, g_base, nc_out_off, rem_t, out_ids);
+                } else if (emit_mode == 2U) {
+                    sync[10] = emit_slice_packed_bf16(
+                        scores_l1, lead_skip, half, tile_n, thresh, g_base, nc_out_off, rem_t, out_ids);
+                } else {
+                    sync[10] = emit_slice<false, true>(
+                        scores_l1, lead_skip, half, tile_n, thresh, g_base, nc_out_off, rem_t, out_ids);
+                }
+            } else {
+                sync[10] = emit_slice<kIsFp32, kOrderDesc>(
+                    scores_l1, lead_skip, half, tile_n, thresh, g_base, nc_out_off, rem_t, out_ids);
+            }
         } else if (op == kOpConvertOnly) {
             const uint32_t lead_skip = sync[1];
             const uint32_t half = sync[2];
             const uint32_t tile_n = sync[3];
             convert_slice<kIsFp32>(scores_l1, lead_skip, half, tile_n);
+        } else if (op == kOpSortPacked) {
+            const uint32_t begin = sync[1];
+            const uint32_t end = sync[2];
+            const uint32_t k_lo = sync[3];
+            const uint32_t k_hi = sync[4];
+            uint32_t* filt = reinterpret_cast<uint32_t*>(base_l1 + sync[5]);
+            sync[10] = filter_and_sort_packed_bf16_range(out_ids, begin, end, k_lo, k_hi, filt);
+        } else if (op == kOpSplitSmallGt) {
+            const uint32_t begin = sync[1];
+            const uint32_t end = sync[2];
+            const uint32_t thresh = sync[3];
+            const uint32_t start_r = sync[4];
+            uint32_t* gt_dst = reinterpret_cast<uint32_t*>(base_l1 + sync[5]);
+            uint32_t* eq_dst = reinterpret_cast<uint32_t*>(base_l1 + sync[6]);
+            uint32_t n_gt = 0U;
+            uint32_t n_eq = 0U;
+            uint32_t i = begin;
+            for (; i + 3U < end; i += 4U) {
+                const uint32_t p0 = out_ids[i];
+                const uint32_t p1 = out_ids[i + 1U];
+                const uint32_t p2 = out_ids[i + 2U];
+                const uint32_t p3 = out_ids[i + 3U];
+                if ((p0 >> 16U) > thresh) {
+                    gt_dst[n_gt++] = p0;
+                } else {
+                    eq_dst[n_eq++] = start_r + ((p0 & 0xFFFFU) ^ 0xFFFFU);
+                }
+                if ((p1 >> 16U) > thresh) {
+                    gt_dst[n_gt++] = p1;
+                } else {
+                    eq_dst[n_eq++] = start_r + ((p1 & 0xFFFFU) ^ 0xFFFFU);
+                }
+                if ((p2 >> 16U) > thresh) {
+                    gt_dst[n_gt++] = p2;
+                } else {
+                    eq_dst[n_eq++] = start_r + ((p2 & 0xFFFFU) ^ 0xFFFFU);
+                }
+                if ((p3 >> 16U) > thresh) {
+                    gt_dst[n_gt++] = p3;
+                } else {
+                    eq_dst[n_eq++] = start_r + ((p3 & 0xFFFFU) ^ 0xFFFFU);
+                }
+            }
+            for (; i < end; ++i) {
+                const uint32_t p = out_ids[i];
+                if ((p >> 16U) > thresh) {
+                    gt_dst[n_gt++] = p;
+                } else {
+                    eq_dst[n_eq++] = start_r + ((p & 0xFFFFU) ^ 0xFFFFU);
+                }
+            }
+            sync[9] = n_gt;
+            sync[10] = n_eq;
         }
 
         signal_master(step);

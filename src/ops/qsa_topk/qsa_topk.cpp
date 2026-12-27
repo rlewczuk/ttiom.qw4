@@ -193,7 +193,7 @@ struct QsaTopkDeviceOperation {
                 l1.counts_all_off,
                 l1.bcast_off,
                 l1.out_ids_off,
-                l1.out_keys_off,
+                l1.split_hist_off,
                 l1.meta_off,
                 l1.win_stage_off,
                 l1.sync_off,
@@ -223,7 +223,6 @@ struct QsaTopkDeviceOperation {
                 l1.hist_row_off,
                 l1.nc_hist_off,
                 l1.out_ids_off,
-                l1.out_keys_off,
                 l1.sync_off,
             };
             helper.config = DataMovementConfigDescriptor{

@@ -351,7 +351,12 @@ TEST_SUITE("host") {
         constexpr std::uint64_t kP150aL1 = 1350ULL << 10U;
 
         for (const DataType dt : {DataType::BFLOAT16, DataType::FLOAT32}) {
-            for (const QsaTopkOrder ord : {QsaTopkOrder::AscendingId, QsaTopkOrder::DescendingScore}) {
+            for (const QsaTopkOrder ord :
+                 {QsaTopkOrder::AscendingId, QsaTopkOrder::DescendingScore, QsaTopkOrder::FusedBf16}) {
+                if (ord == QsaTopkOrder::FusedBf16 && dt == DataType::FLOAT32) {
+                    CHECK_THROWS_AS(plan_qsa_topk(11U, 10U, kP150aL1, dt, ord), std::invalid_argument);
+                    continue;
+                }
                 const QsaTopkPlan p = plan_qsa_topk(11U, 10U, kP150aL1, dt, ord);
                 CHECK(p.grid_w == 8U);
                 CHECK(p.grid_h == 8U);
@@ -359,7 +364,7 @@ TEST_SUITE("host") {
                 CHECK(p.worker_grid.ranges().size() == 1U);
                 CHECK(p.worker_grid.num_cores() == 64U);
                 CHECK(p.is_fp32 == (dt == DataType::FLOAT32));
-                CHECK(p.order_desc == (ord == QsaTopkOrder::DescendingScore));
+                CHECK(p.order_desc == (ord != QsaTopkOrder::AscendingId));
 
                 const auto& l = p.l1;
                 struct Region {
@@ -375,7 +380,7 @@ TEST_SUITE("host") {
                     {l.counts_all_off, l.counts_all_bytes},
                     {l.bcast_off, l.bcast_bytes},
                     {l.out_ids_off, l.out_ids_bytes},
-                    {l.out_keys_off, l.out_keys_bytes},
+                    {l.split_hist_off, l.split_hist_bytes},
                     {l.meta_off, l.meta_bytes},
                     {l.win_stage_off, l.win_stage_bytes},
                     {l.sync_off, l.sync_bytes},
@@ -390,6 +395,9 @@ TEST_SUITE("host") {
                 CHECK(cursor == l.total_aligned_bytes);
                 CHECK(l.cb_alloc_bytes == l.total_aligned_bytes + kQsaTopkAlignBytes);
                 CHECK(l.cb_alloc_bytes <= kP150aL1);
+                const std::uint32_t min_bcast =
+                    ((p.grid_w * 4U + 4U) * 4U + kQsaTopkAlignBytes - 1U) / kQsaTopkAlignBytes * kQsaTopkAlignBytes;
+                CHECK(l.bcast_bytes >= min_bcast);
                 if (!p.is_fp32) {
                     CHECK(l.active_bytes == 0U);
                     CHECK(l.cb_alloc_bytes < (64U << 10U));
@@ -398,14 +406,25 @@ TEST_SUITE("host") {
                     CHECK(l.cb_alloc_bytes < (192U << 10U));
                 }
                 if (!p.order_desc) {
-                    CHECK(l.out_keys_bytes == 0U);
+                    CHECK(l.out_ids_bytes == kQsaTopkK * sizeof(std::uint32_t));
+                    CHECK(l.split_hist_bytes == 0U);
                 } else {
-                    CHECK(l.out_keys_bytes == kQsaTopkK * 4U);
+                    CHECK(l.out_ids_bytes == kQsaTopkK * 2U * sizeof(std::uint32_t));
+                    CHECK(l.split_hist_bytes == kQsaTopkHistBins * sizeof(std::uint16_t));
                 }
             }
         }
 
-        // Smaller / non-pow2 grids clamp down to largest power-of-2 <= min(8, dim).
+        // Smaller / non-pow2 grids clamp down to largest power-of-2 <= min(8, dim), and 8x1 bcast still fits Row-0
+        // partition table.
+        {
+            const QsaTopkPlan p8x1 = plan_qsa_topk(8U, 1U, kP150aL1, DataType::BFLOAT16, QsaTopkOrder::FusedBf16);
+            CHECK(p8x1.grid_w == 8U);
+            CHECK(p8x1.grid_h == 1U);
+            const std::uint32_t min_bcast_8x1 =
+                ((8U * 4U + 4U) * 4U + kQsaTopkAlignBytes - 1U) / kQsaTopkAlignBytes * kQsaTopkAlignBytes;
+            CHECK(p8x1.l1.bcast_bytes >= min_bcast_8x1);
+        }
         CHECK(plan_qsa_topk(7U, 5U, kP150aL1, DataType::BFLOAT16, QsaTopkOrder::AscendingId).grid_w == 4U);
         CHECK(plan_qsa_topk(7U, 5U, kP150aL1, DataType::BFLOAT16, QsaTopkOrder::AscendingId).grid_h == 4U);
         CHECK(plan_qsa_topk(1U, 1U, kP150aL1, DataType::BFLOAT16, QsaTopkOrder::AscendingId).total_cores == 1U);
@@ -1873,5 +1892,248 @@ TEST_SUITE("device") {
                 }
             }
         }
+    }
+
+    TEST_CASE("qsa_topk: DescendingScore and FusedBf16 parallel emission regimes, 8K/256K, and CQ0 trace replay") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t kT = 65536U;
+        const std::uint16_t neg_inf_bf16 = 0xFF80U;
+        const std::uint16_t nan_bf16 = 0x7FC0U;
+        const float neg_inf_f32 = -std::numeric_limits<float>::infinity();
+        const float nan_f32 = std::numeric_limits<float>::quiet_NaN();
+
+        std::mt19937 rng(261227U);
+        std::vector<std::uint16_t> bf16_host(std::size_t{kQsaTopkRows} * kT, neg_inf_bf16);
+        std::vector<float> fp32_host(std::size_t{kQsaTopkRows} * kT, neg_inf_f32);
+
+        // Row 0: single high-byte bin (BF16 0x3F80..0x3FFF -> ordered 0xBF80..0xBFFF, triggers single_hi_fast) + ties +
+        // -inf/NaN.
+        for (std::uint32_t c = 0; c < kT; ++c) {
+            if ((c % 41U) == 0U) {
+                bf16_host[c] = neg_inf_bf16;
+                fp32_host[c] = neg_inf_f32;
+            } else if ((c % 59U) == 0U) {
+                bf16_host[c] = nan_bf16;
+                fp32_host[c] = nan_f32;
+            } else {
+                const std::uint16_t bits = static_cast<std::uint16_t>(0x3F80U + (rng() & 0x7FU));
+                bf16_host[c] = bits;
+                fp32_host[c] = bf16_bits_to_float(bits);
+            }
+        }
+
+        // Row 1: 3 high-byte bins (2.0..15.9) with straddling ties + -inf/NaN.
+        for (std::uint32_t c = 0; c < kT; ++c) {
+            const std::size_t idx = std::size_t{1U} * kT + c;
+            if ((c % 37U) == 1U) {
+                bf16_host[idx] = neg_inf_bf16;
+                fp32_host[idx] = neg_inf_f32;
+            } else if ((c % 53U) == 2U) {
+                bf16_host[idx] = nan_bf16;
+                fp32_host[idx] = nan_f32;
+            } else if ((c % 97U) == 0U) {
+                const float v = 8.0F + static_cast<float>(c % 16U) * 0.5F;
+                bf16_host[idx] = float_to_bf16_bits(v);
+                fp32_host[idx] = v;
+            } else if ((c % 7U) == 0U) {
+                bf16_host[idx] = float_to_bf16_bits(4.5F);
+                fp32_host[idx] = 4.5F;
+            } else {
+                const float v = 2.0F + static_cast<float>(c % 15U) * 0.125F;
+                bf16_host[idx] = float_to_bf16_bits(v);
+                fp32_host[idx] = v;
+            }
+        }
+
+        // Row 2: wide-range multi-bin (20+ high bytes, positive and negative, -0.0/+0.0) + -inf/NaN.
+        std::normal_distribution<float> wide_dist(0.0F, 18.0F);
+        for (std::uint32_t c = 0; c < kT; ++c) {
+            const std::size_t idx = std::size_t{2U} * kT + c;
+            if ((c % 43U) == 3U) {
+                bf16_host[idx] = neg_inf_bf16;
+                fp32_host[idx] = neg_inf_f32;
+            } else if ((c % 61U) == 4U) {
+                bf16_host[idx] = nan_bf16;
+                fp32_host[idx] = nan_f32;
+            } else {
+                const float v = wide_dist(rng);
+                bf16_host[idx] = float_to_bf16_bits(v);
+                fp32_host[idx] = v;
+            }
+        }
+        bf16_host[std::size_t{2U} * kT + 10U] = 0x8000U;
+        bf16_host[std::size_t{2U} * kT + 11U] = 0x0000U;
+        fp32_host[std::size_t{2U} * kT + 10U] = -0.0F;
+        fp32_host[std::size_t{2U} * kT + 11U] = 0.0F;
+
+        // Row 3: all-tied finite score (3.5F) + -inf/NaN.
+        for (std::uint32_t c = 0; c < kT; ++c) {
+            const std::size_t idx = std::size_t{3U} * kT + c;
+            if ((c % 29U) == 5U) {
+                bf16_host[idx] = neg_inf_bf16;
+                fp32_host[idx] = neg_inf_f32;
+            } else if ((c % 47U) == 6U) {
+                bf16_host[idx] = nan_bf16;
+                fp32_host[idx] = nan_f32;
+            } else {
+                bf16_host[idx] = float_to_bf16_bits(3.5F);
+                fp32_host[idx] = 3.5F;
+            }
+        }
+
+        // Row 4: heavily-tied threshold (0.0F) with <= 64 strictly greater scores (exercises bf16_small_gt fast path)
+        // + -inf/NaN.
+        for (std::uint32_t c = 0; c < kT; ++c) {
+            const std::size_t idx = std::size_t{4U} * kT + c;
+            if ((c % 31U) == 7U) {
+                bf16_host[idx] = neg_inf_bf16;
+                fp32_host[idx] = neg_inf_f32;
+            } else if ((c % 67U) == 8U) {
+                bf16_host[idx] = nan_bf16;
+                fp32_host[idx] = nan_f32;
+            } else {
+                bf16_host[idx] = float_to_bf16_bits(0.0F);
+                fp32_host[idx] = 0.0F;
+            }
+        }
+        for (std::uint32_t j = 0; j < 24U; ++j) {
+            const std::uint32_t pos = 130U + j * 83U;
+            const float v = 1.0F + static_cast<float>(j % 11U) * 1.25F;
+            bf16_host[std::size_t{4U} * kT + pos] = float_to_bf16_bits(v);
+            fp32_host[std::size_t{4U} * kT + pos] = v;
+        }
+
+        const auto ord_bf16 = to_ordered_bf16(bf16_host);
+        const auto ord_fp32 = to_ordered_fp32(fp32_host);
+        const Tensor bf16_dev = upload_bf16_scores(dev, bf16_host, kT);
+        const Tensor fp32_dev = upload_fp32_scores(dev, fp32_host, kT);
+
+        // 1. Eager parity across short (<= 512), 8K (2,048), and 256K (65,536) windows for M_live in {1, 2, 4}.
+        for (const std::uint32_t m_live : {1U, 2U, 4U}) {
+            const Tensor live_dev = upload_live_rows(dev, m_live);
+            for (const std::uint32_t len_r : {128U, 512U, 2048U, 65536U}) {
+                CAPTURE(m_live);
+                CAPTURE(len_r);
+                std::vector<std::uint32_t> windows(2U * kQsaTopkRows, 0U);
+                for (std::uint32_t r = 0; r < m_live; ++r) {
+                    windows[2U * r] = 0U;
+                    windows[2U * r + 1U] = len_r;
+                }
+                const Tensor win_dev = upload_windows(dev, windows);
+
+                for (const QsaTopkOrder ord : {QsaTopkOrder::DescendingScore, QsaTopkOrder::FusedBf16}) {
+                    CAPTURE(static_cast<int>(ord));
+                    Tensor picks_bf16 = alloc_picks(dev);
+                    qsa_topk(bf16_dev, win_dev, picks_bf16, QsaTopkConfig{.order = ord}, live_dev);
+                    const auto ref_bf16 = full_sort_topk(
+                        ord_bf16, windows, kQsaTopkRows, kT, kQsaTopkBf16NegInfOrdered, ord, true, m_live);
+                    CHECK(picks_bf16.to_vector<std::uint32_t>() == ref_bf16);
+                }
+
+                Tensor picks_fp32 = alloc_picks(dev);
+                qsa_topk(
+                    fp32_dev, win_dev, picks_fp32, QsaTopkConfig{.order = QsaTopkOrder::DescendingScore}, live_dev);
+                const auto ref_fp32 = full_sort_topk(
+                    ord_fp32,
+                    windows,
+                    kQsaTopkRows,
+                    kT,
+                    kQsaTopkFp32NegInfOrdered,
+                    QsaTopkOrder::DescendingScore,
+                    true,
+                    m_live);
+                CHECK(picks_fp32.to_vector<std::uint32_t>() == ref_fp32);
+            }
+        }
+
+        // 1b. Non-zero start_r + bf16_small_gt (Row 4) across 8K (2,048) and 256K-scale windows.
+        {
+            const std::uint32_t m_live = 5U;
+            const Tensor live_dev = upload_live_rows(dev, m_live);
+            for (const std::pair<std::uint32_t, std::uint32_t> win :
+                 {std::pair{123U, 2048U}, std::pair{0U, 2048U}, std::pair{123U, 16384U}}) {
+                CAPTURE(win.first);
+                CAPTURE(win.second);
+                std::vector<std::uint32_t> windows(2U * kQsaTopkRows, 0U);
+                for (std::uint32_t r = 0; r < m_live; ++r) {
+                    windows[2U * r] = win.first;
+                    windows[2U * r + 1U] = win.second;
+                }
+                const Tensor win_dev = upload_windows(dev, windows);
+                for (const QsaTopkOrder ord : {QsaTopkOrder::DescendingScore, QsaTopkOrder::FusedBf16}) {
+                    CAPTURE(static_cast<int>(ord));
+                    Tensor picks_bf16 = alloc_picks(dev);
+                    qsa_topk(bf16_dev, win_dev, picks_bf16, QsaTopkConfig{.order = ord}, live_dev);
+                    const auto ref_bf16 = full_sort_topk(
+                        ord_bf16, windows, kQsaTopkRows, kT, kQsaTopkBf16NegInfOrdered, ord, true, m_live);
+                    CHECK(picks_bf16.to_vector<std::uint32_t>() == ref_bf16);
+                }
+            }
+        }
+
+        // 2. Multi-iteration CQ0 trace replay for DescendingScore (BF16 & FP32) and FusedBf16 (BF16) cycling across
+        //    single-hi fast path, multi-bin parallel path, short windows, 8K, and 256K.
+        struct TraceStep {
+            std::uint32_t m_live;
+            std::uint32_t len_r;
+        };
+        const std::vector<TraceStep> trace_steps = {
+            {1U, 2048U},
+            {4U, 65536U},
+            {2U, 300U},
+            {4U, 2048U},
+            {1U, 65536U},
+        };
+        std::vector<std::vector<std::uint32_t>> step_wins;
+        std::vector<Tensor> step_win_srcs;
+        std::vector<Tensor> step_live_srcs;
+        for (const auto& s : trace_steps) {
+            std::vector<std::uint32_t> w(2U * kQsaTopkRows, 0U);
+            for (std::uint32_t r = 0; r < s.m_live; ++r) {
+                w[2U * r] = 0U;
+                w[2U * r + 1U] = s.len_r;
+            }
+            step_win_srcs.push_back(upload_windows(dev, w));
+            step_live_srcs.push_back(upload_live_rows(dev, s.m_live));
+            step_wins.push_back(std::move(w));
+        }
+
+        auto run_traced = [&](const Tensor& scores_dev,
+                              const std::vector<std::uint32_t>& ord_host,
+                              std::uint32_t neg_inf_ord,
+                              QsaTopkOrder ord) {
+            Tensor tr_win = upload_windows(dev, step_wins[0]);
+            Tensor tr_live = upload_live_rows(dev, trace_steps[0].m_live);
+            Tensor tr_picks = alloc_picks(dev);
+
+            // Warm program cache.
+            qsa_topk(scores_dev, tr_win, tr_picks, QsaTopkConfig{.order = ord}, tr_live);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
+
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            qsa_topk(scores_dev, tr_win, tr_picks, QsaTopkConfig{.order = ord}, tr_live);
+            ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+
+            for (std::size_t idx = 0; idx < trace_steps.size(); ++idx) {
+                CAPTURE(idx);
+                CAPTURE(trace_steps[idx].m_live);
+                CAPTURE(trace_steps[idx].len_r);
+                ttnn::copy(step_win_srcs[idx], tr_win);
+                ttnn::copy(step_live_srcs[idx], tr_live);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
+
+                ttiom::test::dense::expect_no_allocation(dev, [&]() {
+                    ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), /*blocking=*/true);
+                });
+                const auto ref = full_sort_topk(
+                    ord_host, step_wins[idx], kQsaTopkRows, kT, neg_inf_ord, ord, true, trace_steps[idx].m_live);
+                CHECK(tr_picks.to_vector<std::uint32_t>() == ref);
+            }
+            ttnn::operations::trace::release_trace(&dev, tid);
+        };
+
+        run_traced(bf16_dev, ord_bf16, kQsaTopkBf16NegInfOrdered, QsaTopkOrder::DescendingScore);
+        run_traced(bf16_dev, ord_bf16, kQsaTopkBf16NegInfOrdered, QsaTopkOrder::FusedBf16);
+        run_traced(fp32_dev, ord_fp32, kQsaTopkFp32NegInfOrdered, QsaTopkOrder::DescendingScore);
     }
 }
