@@ -134,11 +134,14 @@ class StrataOracle:
             self.heat[layer] = (counts[layer].astype(np.float64) * sc).astype(f32)
         loads = []
         for layer in range(L):  # L4503-4507: hottest of the profile first, then by index (stable)
-            order = sorted(range(E), key=lambda e, c=counts[layer]: -int(c[e]))
-            loads += [(layer, e) for e in order[: slots[layer] - spare[layer]]]
-        # ttiom: load order across layers by scaled heat, descending; ties by layer, then expert
-        loads.sort(key=lambda le: (-float(self.heat[le]), le[0], le[1]))
-        for a, b in zip(loads, loads[1:], strict=False):
+            full = slots[layer] == E
+            order = list(range(E)) if full else sorted(range(E), key=lambda e, c=counts[layer]: -int(c[e]))
+            loads += [(full, layer, e) for e in order[: slots[layer] - spare[layer]]]
+        # ttiom: partial-residency loads first by descending scaled heat (ties by layer, then expert),
+        # followed by 100%-resident layers strictly in ascending (layer, expert) order.
+        loads.sort(key=lambda fle: (fle[0], 0.0 if fle[0] else -float(self.heat[fle[1], fle[2]]), fle[1], fle[2]))
+        loads_le = [(layer, e) for _, layer, e in loads]
+        for a, b in zip(loads_le, loads_le[1:], strict=False):
             self.cov["load_order_ties"] += int(self.heat[a] == self.heat[b])
         self.hot = np.zeros((L, E), bool)  # Decision 5: Cold until its Result
         self.empty = np.zeros(L, np.int64)  # slots left empty by failed loads
@@ -149,7 +152,7 @@ class StrataOracle:
         self.cand: list[tuple[np.ndarray, np.ndarray]] = []
         self.promos: dict[int, tuple[int, int, int, bool]] = {}
         placed = []
-        for i, (layer, e) in enumerate(loads, start=1):
+        for i, (layer, e) in enumerate(loads_le, start=1):
             self.promos[i] = (layer, e, -1, True)
             self.loads_left[layer] += 1
             placed.append((i, layer, e))

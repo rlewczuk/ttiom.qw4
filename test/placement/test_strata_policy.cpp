@@ -182,6 +182,64 @@ TEST_SUITE("policy") {
         CHECK(s.loads.size() == 40 * 384);
     }
 
+    TEST_CASE("100%-resident layers emit loads in ascending expert-id order while preserving heat") {
+        std::vector<std::uint64_t> counts(std::size_t{40} * 384, 0);
+        counts[383] = 300;
+        counts[5] = 200;
+        counts[384 + 10] = 500;
+        for (std::size_t l = 2; l < 40; ++l) {
+            counts[l * 384 + 383] = 1;
+        }
+        StrataPolicy strata;
+        const CardPlacement s =
+            strata.initial(uniform(std::uint64_t{400} * 40 * 20'000'000), profile("full-order", counts)).cards.at(0);
+        REQUIRE(s.slots == std::vector<std::uint16_t>(40, 384));
+        REQUIRE(s.spare == std::vector<std::uint8_t>(40, 0));
+        REQUIRE(s.loads.size() == 40 * 384);
+        for (std::size_t l = 0; l < 40; ++l) {
+            for (std::size_t e = 0; e < 384; ++e) {
+                const std::size_t idx = l * 384 + e;
+                const Promotion want{
+                    static_cast<std::uint32_t>(idx + 1), static_cast<std::uint16_t>(l), static_cast<Expert>(e), -1};
+                CHECK(s.loads[idx] == want);
+            }
+        }
+        CHECK(strata.heat()[383] == 307.2f);
+        CHECK(strata.heat()[5] == 204.8f);
+        CHECK(strata.heat()[0] == 0.0f);
+        CHECK(strata.heat()[384 + 10] == 512.0f);
+    }
+
+    TEST_CASE("mixed full and partial layers keep partial loads heat-ordered and full loads ascending") {
+        std::vector<std::uint64_t> counts(std::size_t{40} * 384, 0);
+        counts[383] = 500;      // layer 0 (full): heat 512.0
+        counts[384 + 7] = 300;  // layer 1 (partial): heat 307.2
+        counts[384 + 2] = 200;  // layer 1 (partial): heat 204.8
+        StrataPolicy strata;
+        // 40 * 375 + 10 slots: layer 0 gets 375 + 9 = 384 (full), layer 1 gets 375 + 1 = 376 (partial, 1 spare),
+        // layers 2..39 get 375 (partial, 1 spare).
+        const CardPlacement s =
+            strata.initial(uniform((std::uint64_t{40} * 375 + 10) * 20'000'000), profile("mixed-full", counts))
+                .cards.at(0);
+        REQUIRE(s.slots[0] == 384);
+        REQUIRE(s.spare[0] == 0);
+        REQUIRE(s.slots[1] == 376);
+        REQUIRE(s.spare[1] == 1);
+        const std::size_t partial_loads = 375 + 38 * 374;
+        REQUIRE(s.loads.size() == partial_loads + 384);
+        // Partial layers come first, ordered by descending heat.
+        CHECK(s.loads[0] == Promotion{1, 1, 7, -1});
+        CHECK(s.loads[1] == Promotion{2, 1, 2, -1});
+        // Full layer 0 follows in strict ascending expert-id order 0..383.
+        for (std::size_t e = 0; e < 384; ++e) {
+            const std::size_t idx = partial_loads + e;
+            const Promotion want{static_cast<std::uint32_t>(idx + 1), 0, static_cast<Expert>(e), -1};
+            CHECK(s.loads[idx] == want);
+        }
+        CHECK(strata.heat()[383] == 512.0f);
+        CHECK(strata.heat()[384 + 7] == 307.2f);
+    }
+
     TEST_CASE("loads are filled by count, ties to the lower id, and ordered by scaled heat") {
         // Layer 0: experts 5 and 3 count 100, expert 7 counts 300; every other expert 0.
         // Layer 1: expert 2 counts 50, expert 9 counts 50. Layers 2-39: all 0.

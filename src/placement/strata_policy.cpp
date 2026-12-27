@@ -79,6 +79,7 @@ InitialPlacement place(const Budgets& all, const UsageProfile& profile, double h
     InitialPlacement out;
     out.heat.resize(layers * static_cast<std::size_t>(n_exp));
     struct Load {
+        bool full;
         float heat;
         std::uint16_t layer;
         Expert expert;
@@ -96,20 +97,28 @@ InitialPlacement place(const Budgets& all, const UsageProfile& profile, double h
             heat[e] = static_cast<float>(static_cast<double>(counts[e]) * scale);
         }
         // L4501-4517: the most-counted experts first (stable: lower ids on ties); one slot kept spare
-        // by a layer with experts on both sides.
+        // by a layer with experts on both sides. When a layer is 100% resident (no eviction), keep
+        // ascending expert-id order so slot-ordered reductions stay invariant to the usage profile.
+        const bool full = slots[l] == n_exp;
         std::vector<int> order(static_cast<std::size_t>(n_exp));
         std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[a] > counts[b]; });
-        const bool spare = keep_spare && slots[l] >= 2 && slots[l] < n_exp;
+        if (!full) {
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[a] > counts[b]; });
+        }
+        const bool spare = keep_spare && slots[l] >= 2 && !full;
         out.placement.slots.push_back(static_cast<std::uint16_t>(slots[l]));
         out.placement.spare.push_back(spare ? 1 : 0);
         for (int i = 0; i < slots[l] - (spare ? 1 : 0); ++i) {
-            loads.push_back({heat[order[i]], static_cast<std::uint16_t>(l), static_cast<Expert>(order[i])});
+            loads.push_back({full, heat[order[i]], static_cast<std::uint16_t>(l), static_cast<Expert>(order[i])});
         }
     }
-    // ttiom: Strata places at load time; here the hottest load first, ties by layer, then expert.
+    // ttiom: Strata places at load time; partial-residency loads go first by descending heat (ties by
+    // layer, then expert), followed by 100%-resident layers strictly in ascending (layer, expert) order.
     std::sort(loads.begin(), loads.end(), [](const Load& a, const Load& b) {
-        if (a.heat != b.heat) {
+        if (a.full != b.full) {
+            return !a.full;
+        }
+        if (!a.full && a.heat != b.heat) {
             return a.heat > b.heat;
         }
         return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
