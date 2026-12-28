@@ -173,6 +173,7 @@ public:
         }
         const FusedLayerConfig& fc = fused_layers_.at(layer);
         const bool is_q8 = (fc.weight_format == ops::WeightFormat::Q8Code);
+        const bool allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4;
         return dense::ConcurrentSharedExpert{
             .x = use_l1_ ? &*env_.buffers.ffn_x_l1 : &x_,
             .w_gate = &env_.weight(layer, kGate),
@@ -181,6 +182,7 @@ public:
             .shared_gate = router_gate_ ? &*env_.buffers.shared_gate : &g_,
             .out = use_l1_ ? &*env_.buffers.shared_y_l1 : &shared_y_,
             .m_live = 1U,
+            .allow_half_live = allow_half_live,
             .fidelity = fc.fidelity,
             .weight_format = fc.weight_format,
             .w_gate_scales = is_q8 ? &env_.scale(layer, kGate) : nullptr,
@@ -197,6 +199,7 @@ public:
             cfg.fidelity = fc.fidelity;
             cfg.m_live = 1U;
             cfg.weight_format = fc.weight_format;
+            cfg.allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4;
             ops::ExpertSharedScales scales;
             if (fc.weight_format == ops::WeightFormat::Q8Code) {
                 scales.w_gate_scales = env_.scale(layer, kGate);

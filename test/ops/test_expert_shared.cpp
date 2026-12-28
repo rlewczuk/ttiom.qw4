@@ -648,26 +648,26 @@ TEST_SUITE("device") {
         SharedFixture fx(dev);
 
         const std::vector<float> x_bf16 = read_rm_fp32(fx.x_dram);
-        const std::vector<float> ref4_bf16 = fp64_shared_ref(
+        const std::vector<float> ref16_bf16 = fp64_shared_ref(
             x_bf16,
             read_rm_fp32(fx.wg_bf16_interleaved),
             read_rm_fp32(fx.wu_bf16_interleaved),
             read_rm_fp32(fx.wd_bf16_interleaved),
             fx.g_vals,
-            4U);
-        const std::vector<float> ref4_bfp8 = fp64_shared_ref(
+            16U);
+        const std::vector<float> ref16_bfp8 = fp64_shared_ref(
             x_bf16,
             read_rm_fp32(fx.wg_bfp8_interleaved),
             read_rm_fp32(fx.wu_bfp8_interleaved),
             read_rm_fp32(fx.wd_bfp8_interleaved),
             fx.g_vals,
-            4U);
+            16U);
         const std::vector<float> base_bfp8 = run_baseline_shared_expert(
             dev, fx.x_dram, fx.wg_bfp8_interleaved, fx.wu_bfp8_interleaved, fx.wd_bfp8_interleaved, fx.gate_1col);
 
         Tensor out_dram = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH});
 
-        for (const std::uint32_t m_live : {1U, 2U, 4U}) {
+        for (const std::uint32_t m_live : {1U, 2U, 4U, 6U, 8U, 16U}) {
             CAPTURE(m_live);
             const Tensor live_dev = upload_live_rows(dev, m_live);
 
@@ -682,7 +682,7 @@ TEST_SUITE("device") {
                 {},
                 live_dev);
             const std::vector<float> got_bf16_dyn = read_rm_fp32(out_dram);
-            const Metrics m_bf16 = compare_rows(got_bf16_dyn, ref4_bf16, m_live, kH);
+            const Metrics m_bf16 = compare_rows(got_bf16_dyn, ref16_bf16, m_live, kH);
             INFO("bf16 m_live=" << m_live << " pcc=" << m_bf16.pcc << " rel_l2=" << m_bf16.rel_l2);
             CHECK(m_bf16.pcc >= 0.99999);
             CHECK(m_bf16.rel_l2 <= 5e-3);
@@ -712,7 +712,7 @@ TEST_SUITE("device") {
                 {},
                 live_dev);
             const std::vector<float> got_bfp8 = read_rm_fp32(out_dram);
-            const Metrics m_bfp8_fp64 = compare_rows(got_bfp8, ref4_bfp8, m_live, kH);
+            const Metrics m_bfp8_fp64 = compare_rows(got_bfp8, ref16_bfp8, m_live, kH);
             const Metrics m_bfp8_base = compare_rows(got_bfp8, base_bfp8, m_live, kH);
             INFO(
                 "bfp8 m_live=" << m_live << " vs_fp64(pcc=" << m_bfp8_fp64.pcc << ", rel_l2=" << m_bfp8_fp64.rel_l2

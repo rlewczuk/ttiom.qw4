@@ -2036,7 +2036,7 @@ TEST_SUITE("device") {
         }};
 
         for (const auto& fc : fmt_cases) {
-            for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 32U}) {
+            for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 6U, 8U, 16U, 32U}) {
                 CAPTURE(fc.name);
                 CAPTURE(m_live);
                 const auto ref = alloc_outs();

@@ -218,7 +218,7 @@ HostRefResult ref_qsa_prep(
     std::uint32_t total_kv_rows,
     const QsaPrepConfig& cfg,
     std::uint32_t m_live) {
-    const std::uint32_t active_rows = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaPrepRows;
+    const std::uint32_t active_rows = (m_live >= 1U && m_live <= 16U) ? m_live : kQsaPrepRows;
     const bool q_rep = (q_norm.size() == kQsaPrepQWidth);
     const bool k_rep = (k_norm.size() == kQsaPrepKvWidth);
 
@@ -1258,7 +1258,7 @@ TEST_SUITE("device") {
         std::vector<float> q_out_single_m32;
         for (const auto m_opt : m_cases) {
             const std::uint32_t active_rows =
-                (m_opt.has_value() && *m_opt >= 1U && *m_opt <= 4U) ? *m_opt : kQsaPrepRows;
+                (m_opt.has_value() && *m_opt >= 1U && *m_opt <= 16U) ? *m_opt : kQsaPrepRows;
             const Tensor q_out = ttnn::zeros(
                 ttnn::Shape({1, kQsaPrepQHeads, kQsaPrepRows, kQsaPrepHeadDim}),
                 DataType::FLOAT32,
@@ -1464,7 +1464,7 @@ TEST_SUITE("device") {
         std::vector<std::uint32_t> v_words_single_m32;
         for (const auto m_opt : m_cases) {
             const std::uint32_t active_rows =
-                (m_opt.has_value() && *m_opt >= 1U && *m_opt <= 4U) ? *m_opt : kQsaPrepRows;
+                (m_opt.has_value() && *m_opt >= 1U && *m_opt <= 16U) ? *m_opt : kQsaPrepRows;
             // Mask kv_rows >= active_rows to skip_row for write_tile_rows reference.
             std::vector<std::uint32_t> ref_kv_rows = kv_rows_all;
             for (std::uint32_t g = 0; g < kQsaPrepKvHeads; ++g) {
@@ -1806,7 +1806,7 @@ TEST_SUITE("device") {
             const ttnn::Shape st_shape({sc.sessions, 2U, S, kQsaPrepHeadDim});
             const auto tables = ttiom::models::qwen4::qsa_tables_rows(
                 sc.rows, static_cast<int>(kQsaPrepRows), static_cast<int>(sc.sessions), S, 4);
-            const std::uint32_t active_rows = (sc.m_live >= 1U && sc.m_live <= 4U) ? sc.m_live : kQsaPrepRows;
+            const std::uint32_t active_rows = (sc.m_live >= 1U && sc.m_live <= 16U) ? sc.m_live : kQsaPrepRows;
 
             const auto k_poison = make_poison_words(total, static_cast<std::uint8_t>(0x30U + sc.sessions));
             const auto v_poison = make_poison_words(total, static_cast<std::uint8_t>(0x60U + sc.sessions));
@@ -2076,7 +2076,7 @@ TEST_SUITE("device") {
             const std::array<std::uint32_t, 7> m_seq = {1U, 2U, 3U, 4U, 5U, 16U, 32U};
             for (std::size_t step = 0; step < m_seq.size(); ++step) {
                 const std::uint32_t m_live = m_seq[step];
-                const std::uint32_t active_rows = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaPrepRows;
+                const std::uint32_t active_rows = (m_live >= 1U && m_live <= 16U) ? m_live : kQsaPrepRows;
                 const auto q_h =
                     make_random_floats(kQsaPrepRows * kQsaPrepQWidth, 720U + static_cast<std::uint32_t>(step), 0.6f);
                 const auto k_h =
@@ -2792,7 +2792,7 @@ TEST_SUITE("device") {
             std::vector<std::uint32_t> pooled_rows(kQsaPrepRows, pooled_rows_total);
             std::vector<std::uint32_t> tail_rows(kQsaPrepRows, tail_rows_total);
 
-            const std::uint32_t active = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaPrepRows;
+            const std::uint32_t active = (m_live >= 1U && m_live <= 16U) ? m_live : kQsaPrepRows;
             for (std::uint32_t r = 0; r < active; ++r) {
                 const std::uint32_t u = r % N;
                 const std::uint32_t p = (4U * (2U + r) + phase) % S;
@@ -2924,7 +2924,7 @@ TEST_SUITE("device") {
                 lr,
                 ix_args);
 
-            const std::uint32_t active_rows = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaPrepRows;
+            const std::uint32_t active_rows = (m_live >= 1U && m_live <= 16U) ? m_live : kQsaPrepRows;
             auto eq_f32_head_rows = [&](const Tensor& a, const Tensor& b, std::uint32_t heads, std::uint32_t dim) {
                 const auto va = a.to_vector<float>();
                 const auto vb = b.to_vector<float>();

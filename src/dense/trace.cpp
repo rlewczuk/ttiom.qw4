@@ -69,16 +69,16 @@ std::vector<SegmentId> capture_order(
     bool drafter_fill,
     int h_variants,
     const std::function<std::vector<int>(int layer)>& ab_variants,
-    bool unified) {
+    const std::vector<int>& unified_variants) {
     if (layers < 0) {
         throw std::invalid_argument("capture_order: layers must be non-negative");
     }
     if (h_variants < 1 || h_variants > 2) {
         throw std::invalid_argument("capture_order: h_variants must be 1 or 2");
     }
-    const auto check_variants = [](const std::vector<int>& vs, const char* what, int min_v = 0) {
+    const auto check_variants = [](const std::vector<int>& vs, const char* what, int min_v = 0, int max_v = -1) {
         for (std::size_t i = 0; i < vs.size(); ++i) {
-            if (vs[i] < min_v) {
+            if (vs[i] < min_v || (max_v >= 0 && vs[i] > max_v)) {
                 throw std::invalid_argument(std::string("capture_order: invalid ") + what + " variant");
             }
             for (std::size_t j = 0; j < i; ++j) {
@@ -103,6 +103,7 @@ std::vector<SegmentId> capture_order(
             ab_per_layer[static_cast<std::size_t>(L)] = std::move(vs);
         }
     }
+    check_variants(unified_variants, "U", /*min_v=*/1, /*max_v=*/kMaxUnifiedFastVariants);
 
     std::vector<SegmentId> order;
     for (int L = 0; L < layers; ++L) {
@@ -130,10 +131,10 @@ std::vector<SegmentId> capture_order(
             }
         }
     }
-    if (unified) {
-        order.push_back({.kind = SegmentId::Kind::U, .layer = layers, .variant = 0});
+    for (const int fv : unified_variants) {
+        order.push_back({.kind = SegmentId::Kind::U, .layer = layers, .variant = unified_variant(fv, 0)});
         if (h_variants > 1) {
-            order.push_back({.kind = SegmentId::Kind::U, .layer = layers, .variant = 1});
+            order.push_back({.kind = SegmentId::Kind::U, .layer = layers, .variant = unified_variant(fv, 1)});
         }
     }
     if (!drafter_b_variants.empty()) {
@@ -147,6 +148,24 @@ std::vector<SegmentId> capture_order(
         }
     }
     return order;
+}
+
+std::vector<SegmentId> capture_order(
+    int layers,
+    const std::function<std::vector<int>(int layer)>& b_variants,
+    const std::vector<int>& drafter_b_variants,
+    bool drafter_fill,
+    int h_variants,
+    const std::function<std::vector<int>(int layer)>& ab_variants,
+    bool unified) {
+    return capture_order(
+        layers,
+        b_variants,
+        drafter_b_variants,
+        drafter_fill,
+        h_variants,
+        ab_variants,
+        unified ? std::vector<int>{1} : std::vector<int>{});
 }
 
 bool replays(int R, bool replay_on, bool eager_set) { return R == kDecodeRows && replay_on && !eager_set; }
@@ -216,10 +235,10 @@ void Traces::capture(
     bool drafter_fill,
     int h_variants,
     const std::function<std::vector<int>(int layer)>& ab_variants,
-    bool unified) {
+    const std::vector<int>& unified_variants) {
     namespace trace = ttnn::operations::trace;
     const std::vector<SegmentId> order =
-        capture_order(layers_, b_variants, drafter_b_variants, drafter_fill, h_variants, ab_variants, unified);
+        capture_order(layers_, b_variants, drafter_b_variants, drafter_fill, h_variants, ab_variants, unified_variants);
     release_all();
     stats_ = TraceStats{.bytes = {}, .total_bytes = 0, .region_bytes = trace_region_bytes(device_)};
     captured_ids_.reserve(order.size());
@@ -277,6 +296,24 @@ void Traces::capture(
         keep(id, trace_id);
         stats_.add(id, device_.get_trace_buffers_size() - before);
     }
+}
+
+void Traces::capture(
+    const std::function<void(SegmentId)>& run,
+    const std::function<std::vector<int>(int layer)>& b_variants,
+    const std::vector<int>& drafter_b_variants,
+    bool drafter_fill,
+    int h_variants,
+    const std::function<std::vector<int>(int layer)>& ab_variants,
+    bool unified) {
+    capture(
+        run,
+        b_variants,
+        drafter_b_variants,
+        drafter_fill,
+        h_variants,
+        ab_variants,
+        unified ? std::vector<int>{1} : std::vector<int>{});
 }
 
 void Traces::keep(SegmentId id, ttnn::MeshTraceId trace_id) {

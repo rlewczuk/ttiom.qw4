@@ -906,7 +906,8 @@ TEST_CASE("qwen4_fast_path_multi_row") {
                 CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0);
                 const auto& seq = ttiom::dense::testing::last_step_sequence(stack);
                 REQUIRE(!seq.empty());
-                CHECK(seq.front() == "AB_0v3");
+                CHECK(seq.back() == "Uv5");
+                CHECK(delta.replays == 1U);
             }
             const std::span<const float> logits = stack.logits();
             REQUIRE(logits.size() == static_cast<std::size_t>(4) * static_cast<std::size_t>(kVocab));
@@ -1006,7 +1007,8 @@ TEST_CASE("qwen4_fast_path_multi_row") {
                 CHECK(fast_cnt == kLayers);
                 CHECK(delta.readbacks == 0);
                 CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0);
-                CHECK(ttiom::dense::testing::last_step_sequence(stack).front() == "AB_0v2");
+                CHECK(ttiom::dense::testing::last_step_sequence(stack).back() == "Uv3");
+                CHECK(delta.replays == 1U);
             }
             const std::span<const float> logits = stack.logits();
             for (int r = 0; r < 2; ++r) {
@@ -1041,7 +1043,8 @@ TEST_CASE("qwen4_fast_path_multi_row") {
                 CHECK(fast_cnt == kLayers);
                 CHECK(delta.readbacks == 0);
                 CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0);
-                CHECK(ttiom::dense::testing::last_step_sequence(stack).front() == "AB_0v3");
+                CHECK(ttiom::dense::testing::last_step_sequence(stack).back() == "Uv5");
+                CHECK(delta.replays == 1U);
             }
             const std::span<const float> logits = stack.logits();
             for (int r = 0; r < 4; ++r) {

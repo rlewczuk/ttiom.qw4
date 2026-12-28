@@ -161,7 +161,14 @@ void kernel_main() {
     if constexpr (HAS_LIVE_ROWS != 0U) {
         m_live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(live_scratch);
     }
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool fast_live = (m_live >= 1U && m_live <= 16U);
+#else
     const bool fast_live = (m_live >= 1U && m_live <= 4U);
+#endif
 
     cb_reserve_back(CB_META, 1);
     volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_META));

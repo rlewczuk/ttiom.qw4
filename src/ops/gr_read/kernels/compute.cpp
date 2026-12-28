@@ -143,6 +143,7 @@ void kernel_main() {
     }
     uint32_t m_live = 32;
     bool fast_live = false;
+    bool half_live = false;
     cb_wait_front(CB_IN0, DOWN_KT_PER_WORKER);
     {
         DeviceZoneScopedN("grr_c_down_p1");
@@ -183,7 +184,8 @@ void kernel_main() {
                     const uint32_t lr_addr = get_tile_address(CB_LIVE, 0);
                     m_live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lr_addr);
                     fast_live = (m_live >= 1U && m_live <= 4U);
-                    if (fast_live) {
+                    half_live = (m_live >= 1U && m_live <= 16U);
+                    if (half_live) {
                         do_matmul_init_shape(CB_IN0, CB_W_DOWN, 1, 1, true);
                     }
                 }
@@ -213,10 +215,11 @@ void kernel_main() {
         const uint32_t lr_addr = get_tile_address(CB_LIVE, 0);
         m_live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lr_addr);
         fast_live = (m_live >= 1U && m_live <= 4U);
+        half_live = (m_live >= 1U && m_live <= 16U);
     }
 #endif
     const int sfpu_rows = fast_live ? 2 : 8;
-    const auto sfpu_vmode = fast_live ? VectorMode::R : VectorMode::RC;
+    const auto sfpu_vmode = half_live ? VectorMode::R : VectorMode::RC;
 
     // ---- GrDown Phase 2: fixed-order FP32 reduction + SiLU / 2*sigmoid ----
     if (reduce_n < DOWN_NT) {
@@ -260,10 +263,10 @@ void kernel_main() {
     do_matmul_init_shape(CB_ACT, CB_W_UP, 1, 1, false);
 #else
     if constexpr (UP_BLK_N == 4U) {
-        do_matmul_init_shape(CB_ACT, CB_W_UP, 4, UP_KT, fast_live);
+        do_matmul_init_shape(CB_ACT, CB_W_UP, 4, UP_KT, half_live);
         UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(CB_W_UP, UP_KT)));
     } else {
-        do_matmul_init_shape(CB_ACT, CB_W_UP, 1, 1, fast_live);
+        do_matmul_init_shape(CB_ACT, CB_W_UP, 1, 1, half_live);
     }
 #endif
     pack_reconfig_data_format(CB_UP_PART);

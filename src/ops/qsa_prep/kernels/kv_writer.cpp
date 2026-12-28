@@ -116,7 +116,7 @@ void kernel_main() {
     if constexpr (HAS_LIVE_ROWS == 1) {
         m_live = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(live_l1)[0];
     }
-    const uint32_t active_rows = (m_live >= 1U && m_live <= 4U) ? m_live : 32U;
+    const uint32_t active_rows = (m_live >= 1U && m_live <= 16U) ? m_live : 32U;
 
     const auto* kv_ptr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(kv_rows_l1) + head * 32U;
     uint8_t valid_r[32];

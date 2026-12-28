@@ -79,6 +79,19 @@ TEST_CASE("segment B's variants: B_L is variant 0, the others are named B_Lv<n>;
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::AB, .layer = 7, .variant = 3}) == "AB_7v3");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U, .layer = 40}) == "U");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U, .layer = 40, .variant = 1}) == "Uv1");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U, .layer = 40, .variant = 2}) == "Uv2");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U, .layer = 40, .variant = 9}) == "Uv9");
+    CHECK(ttiom::dense::unified_variant(1, 0) == 0);
+    CHECK(ttiom::dense::unified_variant(1, 1) == 1);
+    CHECK(ttiom::dense::unified_variant(3, 0) == 4);
+    CHECK(ttiom::dense::unified_variant(3, 1) == 5);
+    CHECK(ttiom::dense::unified_variant(5, 1) == 9);
+    CHECK(ttiom::dense::unified_fast_variant(0) == 1);
+    CHECK(ttiom::dense::unified_head_variant(0) == 0);
+    CHECK(ttiom::dense::unified_fast_variant(5) == 3);
+    CHECK(ttiom::dense::unified_head_variant(5) == 1);
+    CHECK(ttiom::dense::unified_fast_variant(9) == 5);
+    CHECK(ttiom::dense::unified_head_variant(9) == 1);
     for (const SegmentId id : segment_order(kLayers)) {
         CHECK(id.variant == 0);
     }
@@ -244,6 +257,30 @@ TEST_CASE("capture_order: preserves A_0, B_0, ..., H, Hv1 when b_variants return
                            "AB_2",
                            "AB_2v3"});
 
+    // Multi-variant unified U: fast_v in {1, 3, 4} with h_variants=2 -> U, Uv1, Uv4, Uv5, Uv6, Uv7.
+    CHECK(
+        names(capture_order(
+            2,
+            [](int) { return std::vector<int>{1, 3, 4}; },
+            {},
+            false,
+            2,
+            [](int) { return std::vector<int>{1, 3, 4}; },
+            std::vector<int>{1, 3, 4})) ==
+        std::vector<std::string>{"A_0",   "A_1", "H",    "B_0v1",  "B_0v3",  "B_0v4", "B_1v1",  "B_1v3",
+                                 "B_1v4", "Hv1", "AB_0", "AB_0v3", "AB_0v4", "AB_1",  "AB_1v3", "AB_1v4",
+                                 "U",     "Uv1", "Uv4",  "Uv5",    "Uv6",    "Uv7"});
+    CHECK(
+        names(capture_order(
+            1,
+            [](int) { return std::vector<int>{1, 5}; },
+            {},
+            false,
+            1,
+            [](int) { return std::vector<int>{1, 5}; },
+            std::vector<int>{1, 5})) ==
+        std::vector<std::string>{"A_0", "H", "B_0v1", "B_0v5", "AB_0", "AB_0v5", "U", "Uv8"});
+
     // Zero layers (H only).
     CHECK(names(capture_order(0)) == std::vector<std::string>{"H"});
 
@@ -261,4 +298,7 @@ TEST_CASE("capture_order: preserves A_0, B_0, ..., H, Hv1 when b_variants return
         (void)capture_order(1, {}, {}, false, 1, [](int) { return std::vector<int>{1, 1}; }), std::invalid_argument);
     CHECK_THROWS_AS(
         (void)capture_order(1, {}, {}, false, 1, [](int) { return std::vector<int>{3, 3}; }), std::invalid_argument);
+    CHECK_THROWS_AS((void)capture_order(1, {}, {}, false, 1, {}, std::vector<int>{0}), std::invalid_argument);
+    CHECK_THROWS_AS((void)capture_order(1, {}, {}, false, 1, {}, std::vector<int>{6}), std::invalid_argument);
+    CHECK_THROWS_AS((void)capture_order(1, {}, {}, false, 1, {}, std::vector<int>{2, 2}), std::invalid_argument);
 }

@@ -173,7 +173,15 @@ void kernel_main() {
         const uint32_t v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(live_scratch)[0];
         m_live = (v >= 1U && v <= 32U) ? v : 32U;
     }
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
     const bool fast_live = (m_live >= 1U && m_live <= 4U);
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool half_live = (m_live >= 1U && m_live <= 16U);
+#else
+    const bool half_live = fast_live;
+#endif
 
     volatile tt_l1_ptr uint16_t* raw_idx = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_base);
     volatile tt_l1_ptr uint16_t* group_of = raw_idx + (IDX_PAGE_BYTES / 2U);
@@ -235,7 +243,8 @@ void kernel_main() {
         cb_reserve_back(CB_X, KT);
         const uint32_t x_base = get_write_ptr(CB_X);
         constexpr uint32_t kXXferBytes = KT * kBf16TileBytes;
-        const uint32_t wgt_xfer_bytes = fast_live ? (((active * 16U) + 63U) & ~63U) : (active * 128U);
+        const uint32_t wgt_xfer_bytes =
+            fast_live ? (((active * 16U) + 63U) & ~63U) : (half_live ? (active * 64U) : (active * 128U));
 
         auto read_x_and_wgt_local = [&]() {
             // Overlap sender's own item 0 block 0 w_up read with x + group_weights read!
@@ -247,10 +256,10 @@ void kernel_main() {
 
             if constexpr (X_IS_L1_SHARDED != 0U) {
                 constexpr uint32_t kNumShards = KT / X_TILES_PER_SHARD;
-                issue_l1_x_reads<X_SHARD_XY_OFFSET, 0U, kNumShards, X_TILES_PER_SHARD>(x_addr, x_base, fast_live);
+                issue_l1_x_reads<X_SHARD_XY_OFFSET, 0U, kNumShards, X_TILES_PER_SHARD>(x_addr, x_base, half_live);
             } else {
                 const auto x_acc = TensorAccessor(x_args, x_addr, kBf16TileBytes);
-                if (fast_live) {
+                if (half_live) {
                     constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
                     for (uint32_t k = 0U; k < KT; ++k) {
                         noc_async_read(x_acc.get_noc_addr(k), x_base + (k * kBf16TileBytes), kHalfTileBytes);
@@ -280,6 +289,23 @@ void kernel_main() {
                         const uint32_t s_off = j * 64U;
                         for (uint32_t r = 0U; r < 4U; ++r) {
                             wgt_raw[(u * 4U) + r] = (r < m_live) ? scratch_u32[s_off + (r * 16U)] : 0U;
+                        }
+                    }
+                }
+            } else if (half_live) {
+                const uint32_t wgt_read_bytes = m_live * kFp32RowBytes;  // <= 1024 B (Face 0)
+                for (uint32_t u0 = 0U; u0 < active; u0 += 8U) {
+                    const uint32_t batch = (active - u0 < 8U) ? (active - u0) : 8U;
+                    for (uint32_t j = 0U; j < batch; ++j) {
+                        const uint32_t g = group_of[u0 + j];
+                        noc_async_read(wgt_acc.get_noc_addr(g), wgt_scratch + (j * kFp32FaceBytes), wgt_read_bytes);
+                    }
+                    noc_async_read_barrier();
+                    for (uint32_t j = 0U; j < batch; ++j) {
+                        const uint32_t u = u0 + j;
+                        const uint32_t s_off = j * 256U;
+                        for (uint32_t r = 0U; r < 16U; ++r) {
+                            wgt_raw[(u * 16U) + r] = (r < m_live) ? scratch_u32[s_off + (r * 16U)] : 0U;
                         }
                     }
                 }
@@ -334,7 +360,7 @@ void kernel_main() {
                 const uint64_t mc_wgt = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wgt_raw_base);
                 const uint64_t mc_valid = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr);
 
-                if (fast_live) {
+                if (half_live) {
                     constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
                     for (uint32_t k = 0U; k < KT; ++k) {
                         const uint32_t tile_addr = x_base + (k * kBf16TileBytes);
@@ -458,6 +484,10 @@ void kernel_main() {
         if (fast_live) {
             for (uint32_t r = 0U; r < 4U; ++r) {
                 fill_row16(wtile + (r * 16U), wgt_raw[(u * 4U) + r]);
+            }
+        } else if (half_live) {
+            for (uint32_t r = 0U; r < 16U; ++r) {
+                fill_row16(wtile + (r * 16U), wgt_raw[(u * 16U) + r]);
             }
         } else {
             for (uint32_t r = 0U; r < 16U; ++r) {

@@ -56,6 +56,32 @@ using sfpi::dst_reg;
 using sfpi::vFloat;
 using sfpi::vInt;
 
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
+
+#if TTIOM_ALLOW_HALF_LIVE
+// Exact block_norm row_sum on rows 0..15 (Faces 0 and 1) into col 0.
+[[gnu::noipa]] inline void row_sum_half_live() {
+#pragma GCC unroll 4
+    for (int g = 0; g < 8; g += 2) {
+        const int left = g;
+        const int right = 8 + g;
+        vFloat s =
+            (vFloat(dst_reg[left]) + vFloat(dst_reg[left + 1])) + (vFloat(dst_reg[right]) + vFloat(dst_reg[right + 1]));
+        vFloat t = sfpi::subvec_shflror1(s);
+        t = sfpi::subvec_shflror1(t);
+        t = sfpi::subvec_shflror1(t);
+        t = sfpi::subvec_shflror1(t);
+        s = s + t;
+        t = sfpi::subvec_shflror1(s);
+        t = sfpi::subvec_shflror1(t);
+        s = s + t;
+        dst_reg[left] = s + sfpi::subvec_shflror1(s);
+    }
+}
+#endif
+
 // Exact block_norm row_sum: one FP32 tree for every row into col 0 of that row (all 32 rows).
 [[gnu::noipa]] inline void row_sum_all() {
 #pragma GCC unroll 2
@@ -276,7 +302,7 @@ inline void copy_maybe_bf16(uint32_t cb, uint32_t tile, uint32_t dst) {
     }
 }
 
-inline void write_residual(bool live_fast) {
+inline void write_residual(bool live_fast, bool half_live) {
     DeviceZoneScopedN("gwn_c_write");
     CircularBuffer res(CB_RES);
     CircularBuffer ys(CB_Y);
@@ -290,7 +316,7 @@ inline void write_residual(bool live_fast) {
     }
     res.wait_front(TILES_PER_WORKER);
 
-    const auto vmode = live_fast ? VectorMode::R : VectorMode::RC;
+    const auto vmode = half_live ? VectorMode::R : VectorMode::RC;
     const int add_rows = live_fast ? 2 : 8;
     const int tc_pairs = live_fast ? 1 : 4;
     for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
@@ -311,7 +337,7 @@ inline void write_residual(bool live_fast) {
         if (live_fast) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::write_live4, 0, VectorMode::None)));
         } else {
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::write_full, 0, VectorMode::RC, 8)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::write_full, 0, vmode, 8)));
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -329,7 +355,7 @@ inline void write_residual(bool live_fast) {
 }
 
 template <uint32_t CB_SRC>
-inline void sum_squares(bool live_fast) {
+inline void sum_squares(bool live_fast, bool half_live) {
     DeviceZoneScopedN("gwn_c_sum_sq");
     CircularBuffer src(CB_SRC);
     CircularBuffer part(CB_PART);
@@ -344,15 +370,24 @@ inline void sum_squares(bool live_fast) {
         MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::sum_squares_live4, 0, VectorMode::None)));
     } else {
+        const auto vmode = half_live ? VectorMode::R : VectorMode::RC;
         copy_fp32(CB_SRC, 0, 0);
         MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::square_tile, 0, VectorMode::RC, 8)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::square_tile, 0, vmode, 8)));
         for (uint32_t k = 1; k < TILES_PER_WORKER; ++k) {
             copy_fp32(CB_SRC, k, 1);
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::square_tile, 1, VectorMode::RC, 8)));
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::add_01, 0, VectorMode::RC, 8)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::square_tile, 1, vmode, 8)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::add_01, 0, vmode, 8)));
         }
+#if TTIOM_ALLOW_HALF_LIVE
+        if (half_live) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::row_sum_half_live, 0, VectorMode::None)));
+        } else {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::row_sum_all, 0, VectorMode::None)));
+        }
+#else
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::row_sum_all, 0, VectorMode::None)));
+#endif
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -361,7 +396,7 @@ inline void sum_squares(bool live_fast) {
     part.push_back(1);
 }
 
-inline void reduce(bool live_fast) {
+inline void reduce(bool live_fast, bool half_live) {
     DeviceZoneScopedN("gwn_c_reduce");
     CircularBuffer recv(CB_RECV);
     CircularBuffer s(CB_S);
@@ -386,15 +421,16 @@ inline void reduce(bool live_fast) {
         rsqrt_tile_init();
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::rsqrt_rows, 0, VectorMode::None, 1)));
     } else {
+        const auto vmode = half_live ? VectorMode::R : VectorMode::RC;
         copy_fp32(CB_RECV, 0, 0);
         MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         for (uint32_t c = 1; c < CHUNKS; ++c) {
             do_copy_tile(CB_RECV, c, 1);
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::add_01, 0, VectorMode::RC, 8)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::add_01, 0, vmode, 8)));
         }
-        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::mul_inv_g_add_eps, 0, VectorMode::RC, 8)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::mul_inv_g_add_eps, 0, vmode, 8)));
         rsqrt_tile_init();
-        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::rsqrt_rows, 0, VectorMode::RC, 8)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::rsqrt_rows, 0, vmode, 8)));
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -405,7 +441,7 @@ inline void reduce(bool live_fast) {
 }
 
 template <uint32_t CB_SRC>
-inline void normalize(bool live_fast) {
+inline void normalize(bool live_fast, bool half_live) {
     DeviceZoneScopedN("gwn_c_norm");
     CircularBuffer src(CB_SRC);
     CircularBuffer ws(CB_W);
@@ -414,6 +450,7 @@ inline void normalize(bool live_fast) {
 
     scales.wait_front(1);
     ws.wait_front(TILES_PER_WORKER);
+    const auto vmode = half_live ? VectorMode::R : VectorMode::RC;
     for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
         xn.reserve_back(1);
         tile_regs_acquire();
@@ -425,8 +462,7 @@ inline void normalize(bool live_fast) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ttiom_gr_write_norm::norm_live4<ZERO_CENTRED>, 0, VectorMode::None)));
         } else {
-            MATH((_llk_math_eltwise_unary_sfpu_params_(
-                ttiom_gr_write_norm::norm_full<ZERO_CENTRED>, 0, VectorMode::RC, 8)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_gr_write_norm::norm_full<ZERO_CENTRED>, 0, vmode, 8)));
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -445,12 +481,18 @@ void kernel_main() {
     const uint32_t is_reducer = get_arg_val<uint32_t>(0);
 
     bool live_fast = false;
+    bool half_live = false;
     if constexpr (HAS_LIVE_ROWS) {
         cb_wait_front(CB_LIVE_SCRATCH, 1);
         const uint32_t lr_addr = get_tile_address(CB_LIVE_SCRATCH, 0);
         const uint32_t m_live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lr_addr);
         cb_pop_front(CB_LIVE_SCRATCH, 1);
         live_fast = (m_live >= 1U && m_live <= 4U);
+#if TTIOM_ALLOW_HALF_LIVE
+        half_live = (m_live >= 1U && m_live <= 16U);
+#else
+        half_live = live_fast;
+#endif
     }
 
     constexpr uint32_t first_out_cb = HAS_WRITE ? CB_RPRIME : CB_PART;
@@ -458,15 +500,15 @@ void kernel_main() {
     do_copy_init(CB_RES);
 
     if constexpr (HAS_WRITE) {
-        write_residual(live_fast);
+        write_residual(live_fast, half_live);
     }
 
     if constexpr (HAS_NORM) {
         constexpr uint32_t CB_SRC = HAS_WRITE ? CB_RPRIME : CB_RES;
-        sum_squares<CB_SRC>(live_fast);
+        sum_squares<CB_SRC>(live_fast, half_live);
         if (is_reducer != 0) {
-            reduce(live_fast);
+            reduce(live_fast, half_live);
         }
-        normalize<CB_SRC>(live_fast);
+        normalize<CB_SRC>(live_fast, half_live);
     }
 }

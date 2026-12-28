@@ -73,7 +73,14 @@ void kernel_main() {
         noc_async_read_barrier();
         m_live = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_ptr)[0];
     }
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool live_fast = (m_live >= 1 && m_live <= 16);
+#else
     const bool live_fast = (m_live >= 1 && m_live <= 4);
+#endif
 
     // 2. Write residual_out to DRAM as tiles arrive in cb_rprime.
     if constexpr (HAS_WRITE == 1) {

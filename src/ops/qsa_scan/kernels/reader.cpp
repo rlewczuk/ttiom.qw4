@@ -110,7 +110,7 @@ void kernel_main() {
                 const uint32_t m_live = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(scratch + 128U);
                 if (m_live == 0U) {
                     write_rows = 0U;
-                } else if (m_live <= 4U) {
+                } else if (m_live <= 16U) {
                     write_rows = m_live;
                 }
             }
@@ -225,7 +225,7 @@ void kernel_main() {
             const auto q_acc = TensorAccessor(q_args, q_addr, kBf16TileBytes);
             cb_reserve_back(CB_Q, kQTiles);
             const uint32_t q_base = get_write_ptr(CB_Q);
-            const uint32_t q_read_bytes = (global_write_rows <= 4U) ? 1024U : kBf16TileBytes;
+            const uint32_t q_read_bytes = (global_write_rows <= 16U) ? 1024U : kBf16TileBytes;
             for (uint32_t i = 0; i < kQTiles; ++i) {
                 noc_async_read(q_acc.get_noc_addr(i), q_base + i * kBf16TileBytes, q_read_bytes);
             }

@@ -388,6 +388,7 @@ struct Bfp4ExpertDownWithSharedDeviceOperation {
         MathFidelity shared_fidelity = MathFidelity::HiFi4;
         std::uint32_t shared_m_live = 1U;
         std::optional<WeightFormat> shared_weight_format = std::nullopt;
+        bool shared_allow_half_live = true;
     };
     struct tensor_args_t {
         const Tensor& h;
@@ -430,7 +431,8 @@ struct Bfp4ExpertDownWithSharedDeviceOperation {
                 ExpertSharedConfig{
                     .fidelity = attrs.shared_fidelity,
                     .m_live = attrs.shared_m_live == 0U ? 1U : attrs.shared_m_live,
-                    .weight_format = attrs.shared_weight_format},
+                    .weight_format = attrs.shared_weight_format,
+                    .allow_half_live = attrs.shared_allow_half_live},
                 args.live_rows_table,
                 shared_cores,
                 args.shared_scales);
@@ -477,6 +479,7 @@ struct Bfp4ExpertDownWithSharedDeviceOperation {
                                                    : 0xFFFFFFFFU,
             args.live_rows_table.has_value(),
             args.live_rows_table.has_value() ? 0U : attrs.shared_m_live,
+            attrs.shared_allow_half_live,
             args.h.tensor_spec(),
             args.w_routed_down.tensor_spec(),
             args.idx.tensor_spec(),
@@ -612,8 +615,12 @@ tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
 
     // BRISC (NOC_1): h multicast + out writer.
     // Writer runs on NOC_1: multicast start is (max_x, max_y), end is (min_x, min_y).
+    const bool allow_half_live = has_live_rows ? (p.g > 32U) : (p.m_live > 4U && p.m_live <= 16U);
+    const std::string half_live_prefix =
+        allow_half_live ? "#define TTIOM_ALLOW_HALF_LIVE 1\n" : "#define TTIOM_ALLOW_HALF_LIVE 0\n";
+
     KernelDescriptor writer;
-    writer.kernel_source = bfp4_expert_down_kernels::writer;
+    writer.kernel_source = half_live_prefix + bfp4_expert_down_kernels::writer;
     writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     writer.core_ranges = worker_crs;
     writer.compile_time_args = {
@@ -678,7 +685,7 @@ tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
 
     // TRISC: compute (zero runtime args).
     KernelDescriptor compute;
-    compute.kernel_source = bfp4_expert_down_kernels::compute;
+    compute.kernel_source = half_live_prefix + bfp4_expert_down_kernels::compute;
     compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     compute.core_ranges = worker_crs;
     compute.compile_time_args = {
@@ -787,7 +794,8 @@ void bfp4_expert_down_with_shared(
             .down_m_live = live_rows_table.has_value() ? 0U : down_plan.m_live,
             .shared_fidelity = shared_plan.fidelity,
             .shared_m_live = live_rows_table.has_value() ? 0U : shared_plan.m_live,
-            .shared_weight_format = shared_plan.weight_format},
+            .shared_weight_format = shared_plan.weight_format,
+            .shared_allow_half_live = shared_cfg.allow_half_live},
         Bfp4ExpertDownWithSharedDeviceOperation::tensor_args_t{
             .h = h,
             .w_routed_down = w_routed_down,

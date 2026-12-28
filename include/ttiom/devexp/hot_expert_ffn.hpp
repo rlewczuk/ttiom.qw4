@@ -42,6 +42,7 @@ public:
         const ttnn::Tensor* shared_gate = nullptr;
         ttnn::Tensor* out = nullptr;
         std::uint32_t m_live = 1U;
+        bool allow_half_live = true;
         std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;
         std::optional<ops::WeightFormat> weight_format = std::nullopt;
         const ttnn::Tensor* w_gate_scales = nullptr;

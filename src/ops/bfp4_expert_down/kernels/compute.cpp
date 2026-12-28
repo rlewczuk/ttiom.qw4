@@ -45,7 +45,13 @@ void kernel_main() {
     const uint32_t active = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_addr)[0];
     const uint32_t m_live = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_addr)[1];
     cb_pop_front(CB_META, 1);
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
     const bool fast_live = (m_live >= 1U && m_live <= 4U);
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool half_live = (m_live >= 1U && m_live <= 16U);
+#endif
 
     DeviceZoneScopedN("bfp4_ed_compute");
     for (uint32_t col_pass = 0; col_pass < MAX_COLS; ++col_pass) {
@@ -97,6 +103,18 @@ void kernel_main() {
                     1,
                     0,
                     VectorMode::R)));
+#if TTIOM_ALLOW_HALF_LIVE
+            } else if (half_live) {
+                MATH((SFPU_BINARY_CALL(
+                    DST_SYNC_MODE,
+                    true,
+                    calculate_sfpu_binary,
+                    (APPROX, ckernel::BinaryOp::ADD, 8, true, ckernel::DstRoundingMode::NearestEven),
+                    0,
+                    1,
+                    0,
+                    VectorMode::R)));
+#endif
             } else {
                 add_binary_tile<ckernel::DstRoundingMode::NearestEven>(0, 1, 0);
             }

@@ -64,11 +64,20 @@ void kernel_main() {
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(live_ptr) = m_live;
     cb_push_back(CB_LIVE, 1);
 
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool half_live = (m_live <= 16U);
+#else
+    const bool half_live = (m_live <= 4U);
+#endif
+
     // 1. Gather x (64 BF16 tiles) into CB_X.
     cb_reserve_back(CB_X, 64U);
     const uint32_t x_dst_base = get_write_ptr(CB_X);
     if constexpr (X_IS_L1_SHARDED != 0U) {
-        if (m_live <= 4U) {
+        if (half_live) {
             constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
             for (uint32_t step = 0; step < 16U; ++step) {
                 const uint32_t s = (cid + step) & 15U;
@@ -130,13 +139,15 @@ void kernel_main() {
         const auto gate_acc = TensorAccessor(gate_args, gate_addr, kFp32TileBytes);
         if (m_live <= 4U) {
             noc_async_read(gate_acc.get_noc_addr(0U), g_ptr, 256U, WRITE_NOC);
+        } else if (half_live) {
+            noc_async_read(gate_acc.get_noc_addr(0U), g_ptr, m_live * 64U, WRITE_NOC);
         } else {
             noc_async_read_page(0U, gate_acc, g_ptr, 0, WRITE_NOC);
         }
         noc_async_read_barrier(WRITE_NOC);
         invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* g_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(g_ptr);
-        const uint32_t rows = (m_live <= 4U) ? 4U : 32U;
+        const uint32_t rows = (m_live <= 4U) ? 4U : (half_live ? m_live : 32U);
         for (uint32_t r = 0U; r < rows; ++r) {
             const uint32_t face_row_base = (r < 16U) ? (r * 16U) : (512U + (r - 16U) * 16U);
             const uint32_t val = g_words[face_row_base];
@@ -159,7 +170,7 @@ void kernel_main() {
         const uint32_t sem_h_addr = get_semaphore(SEM_H);
         auto* sem_h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h_addr);
 
-        const uint32_t h_xfer_bytes = (m_live <= 4U) ? (kBf16TileBytes / 2U) : kBf16TileBytes;
+        const uint32_t h_xfer_bytes = half_live ? (kBf16TileBytes / 2U) : kBf16TileBytes;
         for (uint32_t step = 0; step < 16U; ++step) {
             const uint32_t peer = (cid + step) & 15U;
             const uint32_t pxy = get_common_arg_val<uint32_t>(peer);

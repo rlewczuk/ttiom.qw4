@@ -167,7 +167,7 @@ HostRefResult ref_qsa_index_prep(
     std::uint32_t pooled_num_rows,
     const QsaIndexPrepConfig& cfg,
     std::uint32_t m_live) {
-    const std::uint32_t active_rows = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaIndexPrepRows;
+    const std::uint32_t active_rows = (m_live >= 1U && m_live <= 16U) ? m_live : kQsaIndexPrepRows;
     const std::uint32_t tail_num_rows = static_cast<std::uint32_t>(tail_state_before.size() / kQsaIndexPrepHeadDim);
     const bool q_norm_per_head = (ix_q_norm.size() == kQsaIndexPrepQWidth);
 
@@ -1072,7 +1072,7 @@ TEST_SUITE("device") {
                     if (use_l1 && m_opt.has_value() && (*m_opt == 2U || *m_opt == 3U || *m_opt == 5U)) {
                         continue;  // Keep L1 sweep focused on M_live = 1, 4, 32, nullopt.
                     }
-                    const std::uint32_t active = (m_opt.has_value() && *m_opt >= 1U && *m_opt <= 4U) ? *m_opt : 32U;
+                    const std::uint32_t active = (m_opt.has_value() && *m_opt >= 1U && *m_opt <= 16U) ? *m_opt : 32U;
                     std::optional<Tensor> lr_t;
                     if (m_opt.has_value()) {
                         lr_t = upload_u32(dev, {*m_opt}, ttnn::Shape({1}), tbl_mc);
@@ -1276,7 +1276,7 @@ TEST_SUITE("device") {
                 qrows, kQsaIndexPrepRows, static_cast<int>(sets), S, static_cast<int>(tail_slots));
 
             // Poison padded table entries for r >= active_rows when m_live in [1..4] to prove they are ignored.
-            const std::uint32_t active = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaIndexPrepRows;
+            const std::uint32_t active = (m_live >= 1U && m_live <= 16U) ? m_live : kQsaIndexPrepRows;
             if (active < kQsaIndexPrepRows && poison_padded_ix_qk) {
                 for (std::uint32_t r = active; r < kQsaIndexPrepRows; ++r) {
                     tbl.pooled_rows[r] = 0U;  // would clobber row 0 if active_rows gating failed!
@@ -1532,7 +1532,7 @@ TEST_SUITE("device") {
             const std::uint32_t tail_num_rows = sets * tail_slots;
             const std::uint32_t pooled_num_rows = sets * (S / 4U) + 32U;
             const std::uint32_t m_live = m_live_opt.value_or(kQsaIndexPrepRows);
-            const std::uint32_t active = (m_live >= 1U && m_live <= 4U) ? m_live : kQsaIndexPrepRows;
+            const std::uint32_t active = (m_live >= 1U && m_live <= 16U) ? m_live : kQsaIndexPrepRows;
 
             const auto tbl = ttiom::models::qwen4::qsa_tables_rows(
                 qrows, kQsaIndexPrepRows, static_cast<int>(sets), S, static_cast<int>(tail_slots));
@@ -1932,7 +1932,7 @@ TEST_SUITE("device") {
                     rs.m_live);
                 tail_host = ref.tail_state_after;
 
-                const std::uint32_t active = (rs.m_live >= 1U && rs.m_live <= 4U) ? rs.m_live : kQsaIndexPrepRows;
+                const std::uint32_t active = (rs.m_live >= 1U && rs.m_live <= 16U) ? rs.m_live : kQsaIndexPrepRows;
                 check_ix_q16_rows(ix_q16_out.to_vector<bfloat16>(), ref.ix_q_bf16, active, 1U, rs.label);
                 check_fp32_bitwise(tail_state.to_vector<float>(), tail_host, rs.label);
 

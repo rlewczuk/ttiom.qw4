@@ -138,6 +138,7 @@ struct GrWriteNormDeviceOperation {
         GrWriteNormMode mode = GrWriteNormMode::WriteNorm;
         std::uint32_t eps_bits = std::bit_cast<std::uint32_t>(1e-6f);
         bool zero_centred = true;
+        bool allow_half_live = true;
     };
     struct tensor_args_t {
         const Tensor& residual;
@@ -260,10 +261,12 @@ struct GrWriteNormDeviceOperation {
             }
 
             const Buffer& fallback_buf = *args.residual.buffer();
+            const std::string half_live_prefix =
+                attrs.allow_half_live ? "#define TTIOM_ALLOW_HALF_LIVE 1\n" : "#define TTIOM_ALLOW_HALF_LIVE 0\n";
 
             // NCRISC (NOC_0): reader.
             KernelDescriptor reader;
-            reader.kernel_source = gr_write_norm_kernels::reader;
+            reader.kernel_source = half_live_prefix + gr_write_norm_kernels::reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             reader.core_ranges = worker_crs;
             reader.compile_time_args = {
@@ -304,7 +307,7 @@ struct GrWriteNormDeviceOperation {
 
             // BRISC (NOC_1): writer.
             KernelDescriptor writer;
-            writer.kernel_source = gr_write_norm_kernels::writer;
+            writer.kernel_source = half_live_prefix + gr_write_norm_kernels::writer;
             writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             writer.core_ranges = worker_crs;
             writer.compile_time_args = {
@@ -335,7 +338,7 @@ struct GrWriteNormDeviceOperation {
             // TRISC: compute.
             constexpr float inv_g = 1.0f / static_cast<float>(detail::kGrWriteNormStreamWidth);
             KernelDescriptor compute;
-            compute.kernel_source = gr_write_norm_kernels::compute;
+            compute.kernel_source = half_live_prefix + gr_write_norm_kernels::compute;
             compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             compute.core_ranges = worker_crs;
             const bool y_is_bf16 = has_write && args.y->dtype() == ttnn::DataType::BFLOAT16;
@@ -720,6 +723,7 @@ struct GrWriteNormDeviceOperation {
             attrs.mode,
             attrs.eps_bits,
             attrs.zero_centred,
+            attrs.allow_half_live,
             args.residual.memory_config(),
             args.y.has_value(),
             args.y.has_value() ? args.y->dtype() : ttnn::DataType::INVALID,
@@ -756,6 +760,7 @@ void gr_write_norm(
         .mode = cfg.mode,
         .eps_bits = std::bit_cast<std::uint32_t>(cfg.eps),
         .zero_centred = cfg.zero_centred,
+        .allow_half_live = cfg.allow_half_live,
     };
     GrWriteNormDeviceOperation::tensor_args_t args{
         .residual = residual,

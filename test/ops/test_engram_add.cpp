@@ -657,7 +657,7 @@ TEST_SUITE("device") {
         const Tensor wc_d = upload_tile(dev, wc_h, 1, kWide, DataType::BFLOAT16);
         const Tensor cw_d = upload_tile(dev, cw_h, kTaps, kWide, DataType::BFLOAT16);
 
-        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U}) {
+        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 6U, 8U, 16U}) {
             const auto key_h = make_random_floats(R * kWide, 1200 + m_live);
             const auto val_h = make_random_floats(R * kWidth, 1300 + m_live);
             const auto str_h = make_random_floats(R * kWide, 1400 + m_live);

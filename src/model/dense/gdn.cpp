@@ -281,7 +281,7 @@ public:
             }};
             const int live_rows = env_.live_rows_override.value_or(env_.shape.rows);
             const std::uint32_t m_live =
-                (live_rows >= 1 && live_rows <= 4) ? static_cast<std::uint32_t>(live_rows) : 32U;
+                (live_rows >= 1 && live_rows <= 16) ? static_cast<std::uint32_t>(live_rows) : 32U;
             if (qkv_fid == z_fid) {
                 ops::gdn_proj(x, blocks, tt::tt_metal::MathFidelity::HiFi4, m_live, logical_tiles);
             } else {

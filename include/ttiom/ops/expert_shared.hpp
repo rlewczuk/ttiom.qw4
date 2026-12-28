@@ -27,6 +27,7 @@ struct ExpertSharedConfig {
     std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;  // default: HiFi4 (bf16/q8), HiFi2 (bfp8_b)
     std::uint32_t m_live = 1U;                                          // active decode rows in [1, 32]
     std::optional<WeightFormat> weight_format = std::nullopt;           // inferred from w_gate dtype when unset
+    bool allow_half_live = true;  // compile-time gate for 5..16-row half-tile paths (false strips them for <=4-row)
 };
 
 struct ExpertSharedScales {

@@ -697,7 +697,8 @@ struct HotExpertFfn::State {
                         ops::ExpertSharedConfig{
                             .fidelity = shared->fidelity,
                             .m_live = shared->m_live,
-                            .weight_format = shared->weight_format},
+                            .weight_format = shared->weight_format,
+                            .allow_half_live = shared->allow_half_live},
                         live,
                         shared_scales);
                 } else {
@@ -747,7 +748,8 @@ struct HotExpertFfn::State {
                         ops::ExpertSharedConfig{
                             .fidelity = shared->fidelity,
                             .m_live = shared->m_live,
-                            .weight_format = shared->weight_format},
+                            .weight_format = shared->weight_format,
+                            .allow_half_live = shared->allow_half_live},
                         live,
                         shared_scales);
                 } else {
@@ -882,7 +884,7 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
             if (!s.views.contains(G)) {
                 s.views.emplace(G, s.make_views(G));
             }
-            if (use_l1_h && (G == 8 || G == 16 || G == 32) && !s.h_l1_views.contains(G)) {
+            if (use_l1_h && (G == 8 || G == 16 || G == 32 || G == 64 || G == 128) && !s.h_l1_views.contains(G)) {
                 const mt::MemoryConfig h_l1_mc(
                     mt::TensorMemoryLayout::BLOCK_SHARDED,
                     mt::BufferType::L1,

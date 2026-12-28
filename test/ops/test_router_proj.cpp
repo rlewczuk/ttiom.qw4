@@ -473,7 +473,7 @@ TEST_SUITE("device") {
         ttnn::softmax_in_place(router_probs_dev, -1, ttnn::SoftmaxDefaultProgramConfig{}, mm_cfg, true);
         const auto router_probs_host = router_probs_dev.to_vector<float>();
 
-        for (const std::uint32_t m_live : {1U, 2U, 4U, 16U}) {
+        for (const std::uint32_t m_live : {1U, 2U, 4U, 6U, 8U, 16U}) {
             CAPTURE(m_live);
             const Tensor probs_out = make_dirty_fp32_out(dev, kRouterProjTile, kRouterProjExperts);
             const Tensor sg_out = make_dirty_fp32_out(dev, kRouterProjTile, 1U);
@@ -533,7 +533,7 @@ TEST_SUITE("device") {
         const Tensor w_packed_bfp8 = pack_device_weight_router_proj(dev, w_inter_bfp8);
 
         for (const MathFidelity fid : {MathFidelity::HiFi4, MathFidelity::HiFi2}) {
-            for (const std::uint32_t m_live : {1U, 2U, 4U, 16U}) {
+            for (const std::uint32_t m_live : {1U, 2U, 4U, 6U, 8U, 16U}) {
                 CAPTURE(fid);
                 CAPTURE(m_live);
                 const Tensor probs_out = make_dirty_fp32_out(dev, kRouterProjTile, kRouterProjExperts);
@@ -588,7 +588,7 @@ TEST_SUITE("device") {
             const Tensor w_inter = upload_tile_tensor(dev, w_host, kRouterProjK, kRouterProjN, w_dt);
             const Tensor w_packed = pack_device_weight_router_proj(dev, w_inter);
 
-            for (const std::uint32_t m_live : {1U, 2U, 4U, 16U}) {
+            for (const std::uint32_t m_live : {1U, 2U, 4U, 6U, 8U, 16U}) {
                 CAPTURE(w_dt);
                 CAPTURE(m_live);
                 const Tensor probs_dram = make_dirty_fp32_out(dev, kRouterProjTile, kRouterProjExperts);
@@ -628,13 +628,13 @@ TEST_SUITE("device") {
         auto w_host = make_merged_router_weight_host(1202U, 0.04F);
         // Bias the first 64 elements of rows 0..3 so the O(1) shared_gate dot product sits well away from zero
         // (matching Qwen4's typical [-2.5, -0.5] shared_gate range) and ULP bounds are strictly meaningful.
-        for (std::uint32_t r = 0U; r < 4U; ++r) {
+        for (std::uint32_t r = 0U; r < 16U; ++r) {
             for (std::uint32_t k = 0U; k < 64U; ++k) {
                 x_host[std::size_t{r} * kRouterProjK + k] = static_cast<float>(bfloat16(-0.5F));
                 w_host[std::size_t{k} * kRouterProjN + kRouterProjExperts] = static_cast<float>(bfloat16(0.0625F));
             }
         }
-        const auto ref = host_router_proj_fp64(x_host, w_host, 4U);
+        const auto ref = host_router_proj_fp64(x_host, w_host, 16U);
 
         const Tensor x_dram = upload_tile_tensor(dev, x_host, kRouterProjTile, kRouterProjK, DataType::BFLOAT16);
         const Tensor x_l1 = ttnn::to_memory_config(x_dram, gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
@@ -646,7 +646,7 @@ TEST_SUITE("device") {
             x_dram, w_inter, false, false, std::nullopt, DataType::FLOAT32, std::nullopt, std::nullopt, mm_cfg);
         const auto mm_host = mm_out.to_vector<float>();
 
-        for (const std::uint32_t m_live : {1U, 4U}) {
+        for (const std::uint32_t m_live : {1U, 4U, 6U, 8U, 16U}) {
             CAPTURE(m_live);
             const Tensor probs_out = make_dirty_fp32_out(dev, kRouterProjTile, kRouterProjExperts);
             const Tensor sg_out = make_dirty_fp32_out(dev, kRouterProjTile, 1U);
@@ -729,7 +729,7 @@ TEST_SUITE("device") {
                 ttnn::Shape({1, 1, kRouterProjTile, 1U}),
                 TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), MemoryConfig{})));
 
-        for (const std::uint32_t m_live : {1U, 2U, 4U, 1U}) {
+        for (const std::uint32_t m_live : {1U, 2U, 4U, 6U, 8U, 16U, 1U}) {
             CAPTURE(m_live);
             const Tensor lr_host = Tensor::from_vector(std::vector<std::uint32_t>{m_live}, lr_spec);
             ttnn::copy_to_device(lr_host, live_rows);
@@ -1098,8 +1098,8 @@ TEST_SUITE("device") {
             ttnn::copy_to_device(Tensor::from_vector(std::vector<std::uint32_t>{m}, lr_spec), live_rows);
         };
 
-        // 1. Bitwise parity across m_live_cap {1, 4}, m_live {1..4}, G {0, 8, 16, 32}, pad/clear flags,
-        //    BF16/BFP8_b weights, L1/DRAM x, and duplicate slots (layer 39).
+        // 1. Bitwise parity across m_live_cap {1, 4, 8, 16}, m_live {1..16}, G {0, 8, 16, 32, 64, 128}, pad/clear
+        //    flags, BF16/BFP8_b weights, L1/DRAM x, and duplicate slots (layer 39).
         struct Case {
             const char* name;
             std::uint32_t layer;
@@ -1123,6 +1123,8 @@ TEST_SUITE("device") {
             {"cap4-m4-elig0", 5U, 4U, 4U, 32U, false, true, true, false},
             {"cap4-m0-gated", 2U, 4U, 0U, 32U, false, true, true, false},
             {"cap4-m5-overcap", 2U, 4U, 5U, 32U, false, true, true, false},
+            {"cap8-m6-g64-l1", 9U, 8U, 6U, 64U, false, true, true, false},
+            {"cap16-m16-g128-l1", 10U, 16U, 16U, 128U, true, true, true, false},
         };
 
         for (const auto& tc : cases) {
@@ -1482,7 +1484,7 @@ TEST_SUITE("device") {
         };
 
         // 1. Bitwise parity vs router_proj + route_topk + expert_shared across L1/DRAM, BF16/BFP8_b/Q8Code,
-        //    m_live_cap {1, 4}, m_live {1, 2, 4}, G {8, 32}, elig {0, 1}.
+        //    m_live_cap {1, 4, 8, 16}, m_live {1, 2, 4, 6, 16}, G {8, 32, 64, 128}, elig {0, 1}.
         enum class SharedFmt { Bf16, Bfp8, Q8 };
         struct Case {
             const char* name;
@@ -1500,6 +1502,8 @@ TEST_SUITE("device") {
             {"q8-l1-cap1-m1-g8", 3U, 1U, 1U, 8U, true, SharedFmt::Q8},
             {"q8-l1-cap4-m4-g32", 4U, 4U, 4U, 32U, true, SharedFmt::Q8},
             {"bf16-l1-cap4-m4-elig0", 6U, 4U, 4U, 32U, true, SharedFmt::Bf16},
+            {"bf16-l1-cap8-m6-g64", 7U, 8U, 6U, 64U, true, SharedFmt::Bf16},
+            {"q8-l1-cap16-m16-g128", 8U, 16U, 16U, 128U, true, SharedFmt::Q8},
         };
 
         for (const auto& tc : cases) {

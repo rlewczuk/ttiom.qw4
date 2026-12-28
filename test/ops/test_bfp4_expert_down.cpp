@@ -550,7 +550,7 @@ TEST_SUITE("device") {
 
         const auto dev_ref = device_matmul_add_reference(dev, h_vals, w_ref_slots, idx, kK, kN, MathFidelity::LoFi);
 
-        for (const std::uint32_t m_live : {1U, 4U, 32U}) {
+        for (const std::uint32_t m_live : {1U, 4U, 6U, 8U, 16U, 32U}) {
             const Tensor out_lofi = ttnn::create_device_tensor(make_spec(DataType::FLOAT32, {1, 1, 32, kN}), &dev);
             bfp4_expert_down(
                 h_t, w_t, idx_t, out_lofi, Bfp4ExpertDownConfig{.fidelity = MathFidelity::LoFi, .m_live = m_live});
@@ -1485,7 +1485,7 @@ TEST_SUITE("device") {
             const Tensor h_dram = make_h_tensor(dev, rand_vec(std::size_t{g} * 32U * kK), g, kK);
             const Tensor h_l1 = ttnn::to_memory_config(h_dram, make_l1_h_mc(g));
 
-            for (const std::uint32_t m_live : {1U, 4U, 32U}) {
+            for (const std::uint32_t m_live : {1U, 4U, 6U, 8U, 16U, 32U}) {
                 if (g == 32U && m_live == 32U) {
                     continue;
                 }

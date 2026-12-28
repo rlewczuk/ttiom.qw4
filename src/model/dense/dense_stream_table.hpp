@@ -492,7 +492,7 @@ inline std::optional<DenseStreamResolution> dense_stream_lookup(
         return std::nullopt;
     }
     if (key.row_regime == DenseStreamRowRegime::Decode) {
-        const bool full = key.rows == 16U || key.rows == 32U;
+        const bool full = key.rows == 8U || key.rows == 16U || key.rows == 32U;
         if (key.rows < 1U || (key.rows > 4U && !full)) {
             return std::nullopt;
         }

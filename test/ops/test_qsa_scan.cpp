@@ -548,7 +548,7 @@ TEST_SUITE("device") {
                     fc.m_live.has_value() ? std::optional<Tensor>(upload_u32_rm(dev, {*fc.m_live}, ttnn::Shape({1})))
                                           : std::nullopt;
                 const std::uint32_t write_rows =
-                    (fc.m_live.has_value() && *fc.m_live >= 1U && *fc.m_live <= 4U) ? *fc.m_live : kQsaScanRows;
+                    (fc.m_live.has_value() && *fc.m_live >= 1U && *fc.m_live <= 16U) ? *fc.m_live : kQsaScanRows;
 
                 Tensor got_t = alloc_scores_sentinel_fp32(dev, T, kSentinel);
                 QsaScanConfig cfg;
@@ -835,7 +835,7 @@ TEST_SUITE("device") {
 
         // 1a. M_live = 1, 2, 3, 4: writes ONLY rows 0..M_live-1 (bitwise equal to indexer_score_dsa),
         //     leaves rows M_live..31 and out-of-span columns untouched, and ignores poisoned padded Q rows.
-        for (const std::uint32_t m : {1U, 2U, 3U, 4U}) {
+        for (const std::uint32_t m : {1U, 2U, 3U, 4U, 5U, 8U, 16U}) {
             CAPTURE(m);
             const Tensor q_poisoned = poison_q_rows(m);
             const Tensor live_t = upload_u32_rm(dev, {m}, ttnn::Shape({1}));
@@ -860,11 +860,10 @@ TEST_SUITE("device") {
             CHECK(corrupted_sentinel == 0);
         }
 
-        // 1b. M_live = 5, 16, 32 and std::nullopt: writes ALL 32 rows bitwise equal to indexer_score_dsa
+        // 1b. M_live = 17, 32 and std::nullopt: writes ALL 32 rows bitwise equal to indexer_score_dsa
         //     (including 0xFF80 for row_kv_len[r] == 0), leaving out-of-span columns untouched.
         for (const std::optional<std::uint32_t> m_opt :
-             {std::optional<std::uint32_t>{5U},
-              std::optional<std::uint32_t>{16U},
+             {std::optional<std::uint32_t>{17U},
               std::optional<std::uint32_t>{32U},
               std::optional<std::uint32_t>{std::nullopt}}) {
             CAPTURE(m_opt.value_or(999U));
@@ -1130,7 +1129,7 @@ TEST_SUITE("device") {
                 CHECK(touched == 0);
             } else {
                 const auto& want = refs[si];
-                const std::uint32_t write_rows = (st.m_live <= 4U) ? st.m_live : kQsaScanRows;
+                const std::uint32_t write_rows = (st.m_live <= 16U) ? st.m_live : kQsaScanRows;
                 const std::uint32_t col_begin = (st.kv_start / 32U) * 32U;
                 const std::uint32_t col_end = std::min(((st.kv_len + 31U) / 32U) * 32U, T);
                 std::size_t diff_active = 0;

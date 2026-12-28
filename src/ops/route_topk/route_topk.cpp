@@ -763,7 +763,8 @@ struct RouteTopkWithSharedDeviceOperation {
             ExpertSharedConfig{
                 .fidelity = attrs.shared_fidelity,
                 .m_live = attrs.shared_m_live == 0U ? 1U : attrs.shared_m_live,
-                .weight_format = attrs.shared_weight_format},
+                .weight_format = attrs.shared_weight_format,
+                .allow_half_live = attrs.m_live_cap > 4U},
             args.live_rows_table,
             std::nullopt,
             args.shared_scales);

@@ -502,8 +502,16 @@ void Runtime::capture() {
         return layer >= 0 && static_cast<std::size_t>(layer) < fast_struct.size() && v >= 1 && v <= 5 &&
                fast_struct[static_cast<std::size_t>(layer)][static_cast<std::size_t>(v)];
     };
-    const bool unified_capture =
-        std::all_of(fast_struct.begin(), fast_struct.end(), [](const std::array<bool, 6>& row) { return row[1]; });
+    std::vector<int> unified_variants;
+    for (const int v : ab_buckets) {
+        const bool all_v_fast =
+            std::all_of(fast_struct.begin(), fast_struct.end(), [v](const std::array<bool, 6>& row) {
+                return row[static_cast<std::size_t>(v)];
+            });
+        if (all_v_fast) {
+            unified_variants.push_back(v);
+        }
+    }
     traces.capture(
         [&](SegmentId id) {
             if (const auto& obs = testing_capture_observer()) {
@@ -527,7 +535,7 @@ void Runtime::capture() {
             }
             return out;
         },
-        unified_capture);
+        unified_variants);
     // Warm up the head's eager read_tile_rows on the zero logits: sample enqueues it outside H on fallback.
     s.program->head().warm();
     tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
@@ -689,11 +697,12 @@ void Runtime::segment(Shape& s, SegmentId id) {
             break;
         }
         case SegmentId::Kind::U: {
-            const int h_variant = id.variant;
-            s.env.variant = 1;
+            const int fast_v = unified_fast_variant(id.variant);
+            const int h_variant = unified_head_variant(id.variant);
+            s.env.variant = fast_v;
             s.env.h_logits = false;
             for (int layer = 0; layer < moe_shape.backbone_layers; ++layer) {
-                s.program->segment_ab(layer, s.hooks, 1);
+                s.program->segment_ab(layer, s.hooks, fast_v);
             }
             s.program->ffn_tail_fast_last(s.hooks);
             s.env.variant = h_variant;
@@ -756,9 +765,10 @@ void Runtime::run(const Step& step) {
     }
     const int h_variant = (R == kDecodeRows && (step.logits != Logits::None || step.head_logits)) ? 1 : 0;
     const bool all_fast = std::all_of(fast_layers.begin(), fast_layers.end(), [](std::uint8_t v) { return v != 0; });
-    const SegmentId u{.kind = SegmentId::Kind::U, .layer = n_layers, .variant = h_variant};
+    const SegmentId u{
+        .kind = SegmentId::Kind::U, .layer = n_layers, .variant = unified_variant(fast_variant, h_variant)};
     const SegmentId ab0{.kind = SegmentId::Kind::AB, .layer = 0, .variant = fast_variant};
-    const bool unified = rows == 1 && rows <= R && replay && sink == nullptr && config.moe_fast_path &&
+    const bool unified = decode_fast_shape && rows <= R && replay && sink == nullptr && config.moe_fast_path &&
                          !config.moe_fast_path_verify && all_fast && traces.has(u);
     const bool ab0_replay = rows <= R && !unified && replay && sink == nullptr && config.moe_fast_path &&
                             !config.moe_fast_path_verify && fast_layers[0] != 0 && traces.has(ab0);
@@ -1012,9 +1022,12 @@ void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
     if (recording_sequence) {
         step_sequence.push_back(name(id));
     }
-    if (id.kind == SegmentId::Kind::H || id.kind == SegmentId::Kind::U) {
+    if (id.kind == SegmentId::Kind::H) {
         s.env.variant = id.variant;
         s.env.h_logits = (id.variant == 1);
+    } else if (id.kind == SegmentId::Kind::U) {
+        s.env.variant = unified_fast_variant(id.variant);
+        s.env.h_logits = (unified_head_variant(id.variant) == 1);
     }
     perf::Breakdown* bd = config.breakdown;
     const bool sync_segments = bd != nullptr && bd->sync_segments();

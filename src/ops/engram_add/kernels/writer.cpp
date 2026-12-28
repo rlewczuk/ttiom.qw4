@@ -59,7 +59,7 @@ void kernel_main() {
         noc_async_read_barrier();
         m_live = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_ptr)[0];
     }
-    const bool live_fast = (NUM_TILE_ROWS == 1U && HAS_LIVE_ROWS && m_live >= 1U && m_live <= 4U);
+    const bool live_fast = (NUM_TILE_ROWS == 1U && HAS_LIVE_ROWS && m_live >= 1U && m_live <= 16U);
 
     const auto streams_acc = TensorAccessor(streams_args, streams_addr, FP32_TILE_BYTES);
     const uint32_t recv_base = get_write_ptr(CB_RECV);

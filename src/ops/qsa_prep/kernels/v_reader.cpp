@@ -39,7 +39,7 @@ void kernel_main() {
         invalidate_l1_cache();
         m_live = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(live_l1)[0];
     }
-    const bool live_fast = (m_live >= 1U && m_live <= 4U);
+    const bool live_fast = (m_live >= 1U && m_live <= 16U);
 
     DeviceZoneScopedN("qp_vr_read");
     const auto v_acc = TensorAccessor(v_args, v_addr);

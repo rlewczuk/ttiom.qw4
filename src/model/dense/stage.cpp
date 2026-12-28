@@ -64,7 +64,7 @@ std::vector<bfloat16> bf16_values(
 
 namespace {
 
-constexpr std::array<std::uint32_t, 6> kDecodeLiveBuckets{1U, 2U, 3U, 4U, 16U, 32U};
+constexpr std::array<std::uint32_t, 7> kDecodeLiveBuckets{1U, 2U, 3U, 4U, 8U, 16U, 32U};
 
 struct BindingKey {
     dense::LayoutKind kind = dense::LayoutKind::Interleaved;
@@ -555,10 +555,13 @@ std::size_t WeightMatmul::decode_bucket_index() const {
     if (rows >= 1 && rows <= 4) {
         return static_cast<std::size_t>(rows - 1);
     }
-    if (rows >= 5 && rows <= 16) {
-        return 4U;  // m_live = 16
+    if (rows >= 5 && rows <= 8) {
+        return 4U;  // m_live = 8
     }
-    return 5U;  // 0 (unknown / A_L / D_A capture) or 17..32 -> m_live = 32
+    if (rows >= 9 && rows <= 16) {
+        return 5U;  // m_live = 16
+    }
+    return 6U;  // 0 (unknown / A_L / D_A capture) or 17..32 -> m_live = 32
 }
 
 const WeightMatmul::StreamBucket& WeightMatmul::decode_bucket(const BankOrderBinding& b) const {

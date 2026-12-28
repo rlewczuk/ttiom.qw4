@@ -122,7 +122,14 @@ void kernel_main() {
         m_live = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_ptr)[0];
         cb_push_back(CB_LIVE_SCRATCH, 1);
     }
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool live_fast = (m_live >= 1 && m_live <= 16);
+#else
     const bool live_fast = (m_live >= 1 && m_live <= 4);
+#endif
 
     // 2. Issue async reads for residual, y, shared_y, and post.
     {
@@ -165,7 +172,7 @@ void kernel_main() {
             } else {
                 const auto y_acc = TensorAccessor(y_args, y_addr, Y_TILE_BYTES);
                 if (live_fast) {
-                    const uint32_t y_live_bytes = m_live * Y_ROW_BYTES;
+                    const uint32_t y_live_bytes = ((m_live * Y_ROW_BYTES) + 63U) & ~63U;
                     for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
                         const uint64_t tile_noc = y_acc.get_noc_addr(col_tile0 + k);
                         const uint32_t dst = y_dst + k * Y_TILE_BYTES;
@@ -200,7 +207,7 @@ void kernel_main() {
                 } else {
                     const auto sh_acc = TensorAccessor(shared_args, shared_addr, SHARED_TILE_BYTES);
                     if (live_fast) {
-                        const uint32_t sh_live_bytes = m_live * SHARED_ROW_BYTES;
+                        const uint32_t sh_live_bytes = ((m_live * SHARED_ROW_BYTES) + 63U) & ~63U;
                         for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
                             const uint64_t tile_noc = sh_acc.get_noc_addr(col_tile0 + k);
                             const uint32_t dst = sh_dst + k * SHARED_TILE_BYTES;

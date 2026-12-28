@@ -39,20 +39,20 @@ FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts
         // Blackhole DRAM reads require matching 64-byte alignment on src and dst.
         constexpr uint32_t FACE_STRIDE = (LIVE_BYTES + 63U) & ~63U;
         constexpr uint32_t COMPACT_TILE_BYTES = 2 * FACE_STRIDE;
-        constexpr uint32_t XFER_BYTES = (M_LIVE <= 4) ? (KT * COMPACT_TILE_BYTES) : (KT * IN0_TILE_BYTES);
+        constexpr uint32_t XFER_BYTES = (M_LIVE <= 16) ? (KT * COMPACT_TILE_BYTES) : (KT * IN0_TILE_BYTES);
         const uint32_t sem0_addr = get_semaphore(SEM_IN0);
         volatile tt_l1_ptr uint32_t* sem0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem0_addr);
 
         if (cid == 0) {
             const auto in0_acc = TensorAccessor(in0_args, in0_addr, IN0_TILE_BYTES);
-            if constexpr (M_LIVE <= 4) {
+            if constexpr (M_LIVE <= 16) {
                 // Read only live rows 0..M_LIVE-1 of faces 0 and 1 contiguously into [cb0_base, cb0_base +
                 // XFER_BYTES).
                 for (uint32_t k = 0; k < KT; ++k) {
                     const uint64_t tile_noc = in0_acc.get_noc_addr(k);
                     const uint32_t dst = cb0_base + k * COMPACT_TILE_BYTES;
-                    noc_async_read(tile_noc, dst, LIVE_BYTES, WRITE_NOC);
-                    noc_async_read(tile_noc + FACE_BYTES, dst + FACE_STRIDE, LIVE_BYTES, WRITE_NOC);
+                    noc_async_read(tile_noc, dst, FACE_STRIDE, WRITE_NOC);
+                    noc_async_read(tile_noc + FACE_BYTES, dst + FACE_STRIDE, FACE_STRIDE, WRITE_NOC);
                 }
             } else {
                 for (uint32_t k = 0; k < KT; ++k) {
@@ -85,7 +85,7 @@ FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts
         }
 
         // Scatter compact live rows backwards into full TILE positions in local L1 (zero overlap).
-        if constexpr (M_LIVE <= 4) {
+        if constexpr (M_LIVE <= 16) {
             constexpr uint32_t LIVE_WORDS = LIVE_BYTES / 4;
             constexpr uint32_t FACE_STRIDE_W = FACE_STRIDE / 4;
             uint32_t* base = reinterpret_cast<uint32_t*>(cb0_base);
@@ -99,10 +99,13 @@ FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts
                     base[dst_f1 + w] = base[src_w + FACE_STRIDE_W + w];
                 }
             }
-            // k == 0: face 0 is already at offset 0; copy face 1 into FACE_BYTES.
+            // k == 0: face 0 is already at offset 0; copy face 1 backwards into FACE_BYTES (overlap-free for all M_LIVE
+            // <= 16).
             constexpr uint32_t F1_W = FACE_BYTES / 4;
-            for (uint32_t w = 0; w < LIVE_WORDS; ++w) {
-                base[F1_W + w] = base[FACE_STRIDE_W + w];
+            if constexpr (F1_W != FACE_STRIDE_W) {
+                for (int32_t w = static_cast<int32_t>(LIVE_WORDS) - 1; w >= 0; --w) {
+                    base[F1_W + static_cast<uint32_t>(w)] = base[FACE_STRIDE_W + static_cast<uint32_t>(w)];
+                }
             }
         }
     } else if constexpr (IN0_IS_SHARDED == 2) {
@@ -132,14 +135,14 @@ FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts
             const uint32_t packed = peers[dst_id];
             const uint32_t dx = packed >> 16U;
             const uint32_t dy = packed & 0xFFFFU;
-            if constexpr (M_LIVE <= 4U && IN0_TILE_BYTES <= 2048U) {
+            if constexpr (M_LIVE <= 16U && IN0_TILE_BYTES <= 2048U) {
                 noc_async_write_one_packet_set_state(get_noc_addr(dx, dy, 0), LIVE_SPAN, WRITE_NOC);
                 for (uint32_t t = 0; t < SHARD_TILES; ++t) {
                     const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
                     const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
                     noc_async_write_one_packet_with_state(src, dst, WRITE_NOC);
                 }
-            } else if constexpr (M_LIVE <= 4U) {
+            } else if constexpr (M_LIVE <= 16U) {
                 noc_async_write_one_packet_set_state(get_noc_addr(dx, dy, 0), LIVE_BYTES, WRITE_NOC);
                 for (uint32_t t = 0; t < SHARD_TILES; ++t) {
                     const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
@@ -156,14 +159,14 @@ FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts
             const uint32_t self_packed = peers[cid];
             const uint32_t sx = self_packed >> 16U;
             const uint32_t sy = self_packed & 0xFFFFU;
-            if constexpr (M_LIVE <= 4U && IN0_TILE_BYTES <= 2048U) {
+            if constexpr (M_LIVE <= 16U && IN0_TILE_BYTES <= 2048U) {
                 noc_async_read_one_packet_set_state(get_noc_addr(sx, sy, 0), LIVE_SPAN, WRITE_NOC);
                 for (uint32_t t = 0; t < SHARD_TILES; ++t) {
                     const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
                     const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
                     noc_async_read_one_packet_with_state(src, dst, WRITE_NOC);
                 }
-            } else if constexpr (M_LIVE <= 4U) {
+            } else if constexpr (M_LIVE <= 16U) {
                 noc_async_read_one_packet_set_state(get_noc_addr(sx, sy, 0), LIVE_BYTES, WRITE_NOC);
                 for (uint32_t t = 0; t < SHARD_TILES; ++t) {
                     const uint32_t src = in0_addr + t * IN0_TILE_BYTES;

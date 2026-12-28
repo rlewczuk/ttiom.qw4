@@ -29,6 +29,7 @@ struct GrWriteNormConfig {
     GrWriteNormMode mode = GrWriteNormMode::WriteNorm;
     float eps = 1e-6f;
     bool zero_centred = true;
+    bool allow_half_live = true;  // compile-time gate for 5..16-row half-tile paths (false strips them for <=4-row)
 };
 
 // WIDTH_SHARDED L1 memory config for xn_out [1, 1, 32, 8192]:

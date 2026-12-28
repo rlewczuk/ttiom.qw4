@@ -54,6 +54,22 @@ inline void swiglu_live4() {
     }
 }
 
+inline void swiglu_live16() {
+    const vFloat neg_ln2_hi = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
+    const vFloat p0 = ckernel::sfpu::EXP_FP32_P0;
+    constexpr float p1 = ckernel::sfpu::EXP_FP32_P1;
+    for (int r = 0; r < 16; ++r) {
+        vFloat g = dst_reg[r];
+        vFloat s = ckernel::sfpu::_sfpu_sigmoid_prgm_<true>(g, 0.0f, 0.0f, 0.0f, neg_ln2_hi, p0, p1);
+        vFloat u = dst_reg[32 + r];
+        dst_reg[r] = (g * s) * u;
+    }
+    const vFloat zero = 0.0f;
+    for (int r = 16; r < 32; ++r) {
+        dst_reg[r] = zero;
+    }
+}
+
 inline void swiglu_full() {
     const vFloat neg_ln2_hi = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
     const vFloat p0 = ckernel::sfpu::EXP_FP32_P0;
@@ -79,6 +95,15 @@ inline void sigmoid_live4() {
     }
 }
 
+inline void sigmoid_live16() {
+    const vFloat neg_ln2_hi = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
+    const vFloat p0 = ckernel::sfpu::EXP_FP32_P0;
+    constexpr float p1 = ckernel::sfpu::EXP_FP32_P1;
+    for (int r = 0; r < 16; ++r) {
+        dst_reg[r] = ckernel::sfpu::_sfpu_sigmoid_prgm_<true>(vFloat(dst_reg[r]), 0.0f, 0.0f, 0.0f, neg_ln2_hi, p0, p1);
+    }
+}
+
 // Elementwise FP32 DST 0 *= DST 1 on rows 0..3 (all 32 cols), zeroing dead rows 4..31 so full-tile
 // readback is deterministic when writer transfers only Faces 0..1 (rows 0..15) for m_live <= 4.
 inline void mul_dst01_live4() {
@@ -95,6 +120,16 @@ inline void mul_dst01_live4() {
     for (int r = 10; r < 16; ++r) {
         dst_reg[r] = zero;
     }
+    for (int r = 16; r < 32; ++r) {
+        dst_reg[r] = zero;
+    }
+}
+
+inline void mul_dst01_live16() {
+    for (int r = 0; r < 16; ++r) {
+        dst_reg[r] = vFloat(dst_reg[r]) * vFloat(dst_reg[32 + r]);
+    }
+    const vFloat zero = 0.0f;
     for (int r = 16; r < 32; ++r) {
         dst_reg[r] = zero;
     }
@@ -188,6 +223,15 @@ inline void scale_acc_clear_live4_sub(uint32_t dst_acc, uint32_t scale_band) {
 }
 
 template <uint32_t SUB>
+inline void scale_acc_clear_live16_sub(uint32_t dst_acc, uint32_t scale_band) {
+    const uint32_t acc_base = dst_acc * 64U;
+    const uint32_t scale_slot = 192U + scale_band * 4U;
+    for (uint32_t b = 0; b < 4U; ++b) {
+        scale_acc_clear_band<SUB>(acc_base, 128U, scale_slot, 0U, b * 4U);
+    }
+}
+
+template <uint32_t SUB>
 inline void scale_acc_clear_full_sub(uint32_t dst_acc, uint32_t scale_band) {
     const uint32_t acc_base = dst_acc * 64U;
     const uint32_t scale_slot = 192U + scale_band * 4U;
@@ -206,6 +250,16 @@ inline void scale_acc_clear_live4(uint32_t dst_acc, uint32_t j) {
         case 1U: scale_acc_clear_live4_sub<1U>(dst_acc, band); break;
         case 2U: scale_acc_clear_live4_sub<2U>(dst_acc, band); break;
         default: scale_acc_clear_live4_sub<3U>(dst_acc, band); break;
+    }
+}
+
+inline void scale_acc_clear_live16(uint32_t dst_acc, uint32_t j) {
+    const uint32_t band = j >> 2U;
+    switch (j & 3U) {
+        case 0U: scale_acc_clear_live16_sub<0U>(dst_acc, band); break;
+        case 1U: scale_acc_clear_live16_sub<1U>(dst_acc, band); break;
+        case 2U: scale_acc_clear_live16_sub<2U>(dst_acc, band); break;
+        default: scale_acc_clear_live16_sub<3U>(dst_acc, band); break;
     }
 }
 
@@ -242,7 +296,13 @@ void kernel_main() {
     cb_wait_front(CB_LIVE, 1U);
     const uint32_t m_live = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_tile_address(CB_LIVE, 0U));
     cb_pop_front(CB_LIVE, 1U);
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
     const bool live4 = (m_live <= 4U);
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool half_live = (m_live <= 16U);
+#endif
 
     DeviceZoneScopedN("expert_shared_mm");
 
@@ -276,6 +336,14 @@ void kernel_main() {
                     MATH((_llk_math_eltwise_unary_sfpu_params_(
                         ttiom_expert_shared::scale_acc_clear_live4, 0U, VectorMode::None, dst_acc, j)));
                 }
+#if TTIOM_ALLOW_HALF_LIVE
+            } else if (half_live) {
+                for (uint32_t j = 0; j < BLK_K; ++j) {
+                    matmul_tiles(CB_X, CB_W, k0 + j, j, 2U);
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_expert_shared::scale_acc_clear_live16, 0U, VectorMode::None, dst_acc, j)));
+                }
+#endif
             } else {
                 for (uint32_t j = 0; j < BLK_K; ++j) {
                     matmul_tiles(CB_X, CB_W, k0 + j, j, 2U);
@@ -309,6 +377,10 @@ void kernel_main() {
     sigmoid_tile_init<false>();
     if (live4) {
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_expert_shared::swiglu_live4, 0, VectorMode::None)));
+#if TTIOM_ALLOW_HALF_LIVE
+    } else if (half_live) {
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_expert_shared::swiglu_live16, 0, VectorMode::None)));
+#endif
     } else {
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_expert_shared::swiglu_full, 0, VectorMode::None)));
     }
@@ -334,6 +406,10 @@ void kernel_main() {
     sigmoid_tile_init<false>();
     if (live4) {
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_expert_shared::sigmoid_live4, 0, VectorMode::None)));
+#if TTIOM_ALLOW_HALF_LIVE
+    } else if (half_live) {
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_expert_shared::sigmoid_live16, 0, VectorMode::None)));
+#endif
     } else {
         sigmoid_tile<VectorMode::RC, false, true>(0);
     }
@@ -374,6 +450,14 @@ void kernel_main() {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
                     ttiom_expert_shared::scale_acc_clear_live4, 0U, VectorMode::None, 0U, k)));
             }
+#if TTIOM_ALLOW_HALF_LIVE
+        } else if (half_live) {
+            for (uint32_t k = 0; k < BLK_K; ++k) {
+                matmul_tiles(CB_H, CB_W, k, k, 2U);
+                MATH((_llk_math_eltwise_unary_sfpu_params_(
+                    ttiom_expert_shared::scale_acc_clear_live16, 0U, VectorMode::None, 0U, k)));
+            }
+#endif
         } else {
             for (uint32_t k = 0; k < BLK_K; ++k) {
                 matmul_tiles(CB_H, CB_W, k, k, 2U);
@@ -399,6 +483,10 @@ void kernel_main() {
         copy_tile(CB_GATE_SIG, 0, 1);
         if (live4) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_expert_shared::mul_dst01_live4, 0, VectorMode::None)));
+#if TTIOM_ALLOW_HALF_LIVE
+        } else if (half_live) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_expert_shared::mul_dst01_live16, 0, VectorMode::None)));
+#endif
         } else {
             mul_binary_tile_init();
             mul_binary_tile<true>(0, 1, 0);

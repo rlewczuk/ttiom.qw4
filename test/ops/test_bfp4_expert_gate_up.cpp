@@ -655,8 +655,9 @@ TEST_SUITE("device") {
             }
             const Tensor idx = upload_idx(dev, idx_vals);
 
-            const std::vector<std::uint32_t> m_lives =
-                (G == 8U) ? std::vector<std::uint32_t>{1U, 2U, 4U, 32U} : std::vector<std::uint32_t>{2U, 32U};
+            const std::vector<std::uint32_t> m_lives = (G == 8U)
+                                                           ? std::vector<std::uint32_t>{1U, 2U, 4U, 6U, 8U, 16U, 32U}
+                                                           : std::vector<std::uint32_t>{2U, 8U, 32U};
             for (const std::uint32_t m_live : m_lives) {
                 std::vector<float> weights_g32(std::size_t{G} * 32U, 0.0f);
                 for (std::uint32_t g = 0; g < G; ++g) {
@@ -1247,8 +1248,9 @@ TEST_SUITE("device") {
                     tt::tt_metal::ShardOrientation::ROW_MAJOR));
         };
 
-        // 1. Bitwise equality vs DRAM h_out across G in {8, 16, 32}, m_live in {1, 4, 32}, full & pad groups.
-        for (const std::uint32_t g : {8U, 16U, 32U}) {
+        // 1. Bitwise equality vs DRAM h_out across G in {8, 16, 32, 64}, m_live in {1, 4, 8, 16, 32}, full & pad
+        // groups.
+        for (const std::uint32_t g : {8U, 16U, 32U, 64U}) {
             std::vector<std::uint16_t> idx_full(g);
             std::vector<std::uint16_t> idx_pad(g);
             for (std::uint32_t i = 0; i < g; ++i) {
@@ -1259,9 +1261,9 @@ TEST_SUITE("device") {
             const MemoryConfig l1_mc = make_l1_h_mc(g);
             for (const auto& idx_vals : {idx_full, idx_pad}) {
                 const Tensor idx = upload_idx(dev, idx_vals);
-                for (const std::uint32_t m_live : {1U, 4U, 32U}) {
-                    if (g == 32U && m_live == 32U) {
-                        continue;  // Keep test fast while covering all G and production M_live <= 4.
+                for (const std::uint32_t m_live : {1U, 4U, 8U, 16U, 32U}) {
+                    if (g >= 32U && (m_live == 1U || m_live == 4U || m_live == 32U)) {
+                        continue;  // Keep test fast while covering all G and M_live <= 16.
                     }
                     std::vector<float> w_vals(std::size_t{g} * 32U, 0.0f);
                     for (std::uint32_t gi = 0; gi < g; ++gi) {

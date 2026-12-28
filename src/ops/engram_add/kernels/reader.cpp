@@ -265,7 +265,7 @@ void kernel_main() {
         m_live = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_ptr)[0];
         cb_push_back(CB_LIVE_SCRATCH, 1);
     }
-    const bool live_fast = (NUM_TILE_ROWS == 1U && HAS_LIVE_ROWS && m_live >= 1U && m_live <= 4U);
+    const bool live_fast = (NUM_TILE_ROWS == 1U && HAS_LIVE_ROWS && m_live >= 1U && m_live <= 16U);
     const uint32_t active_rows = live_fast ? m_live : 32U;
 
     // 2. Partition cb_ncrisc_scratch (64-byte aligned).

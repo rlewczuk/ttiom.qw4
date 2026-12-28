@@ -171,7 +171,15 @@ void kernel_main() {
     } else if (m_live > 32U) {
         m_live = 32U;
     }
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
     const bool live_fast = (m_live <= 4U);
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool half_live = (m_live <= 16U);
+#else
+    const bool half_live = live_fast;
+#endif
 
     // 2. Load this worker's KT_PER_WORKER BF16 x tiles into CB_X.
     {
@@ -180,7 +188,7 @@ void kernel_main() {
         if constexpr (X_MODE == 0) {
             const uint32_t cb0_base = get_write_ptr(CB_X);
             const auto x_acc = TensorAccessor(x_args, x_addr, BF16_TILE_BYTES);
-            if (live_fast) {
+            if (half_live) {
                 const uint32_t dram_live_bytes = ((m_live * BF16_ROW_BYTES) + 63U) & ~63U;
                 for (uint32_t j = 0; j < KT_PER_WORKER; ++j) {
                     const uint64_t tile_noc = x_acc.get_noc_addr(k_start + j);
@@ -199,7 +207,7 @@ void kernel_main() {
             const uint32_t num_shards = get_arg_val<uint32_t>(9);
             const uint32_t first_tile_in_shard = get_arg_val<uint32_t>(10);
             const uint32_t tiles_per_read = (X_TILES_PER_SHARD < KT_PER_WORKER) ? X_TILES_PER_SHARD : KT_PER_WORKER;
-            if (live_fast) {
+            if (half_live) {
                 const uint32_t live_bytes = m_live * BF16_ROW_BYTES;
                 uint32_t dst_tile = 0;
                 for (uint32_t s = 0; s < num_shards; ++s) {
@@ -271,7 +279,7 @@ void kernel_main() {
                 const uint32_t ry = rxy & 0xFFFFU;
                 const uint32_t src = part_base + s * FP32_TILE_BYTES;
                 const uint32_t dst_l1 = recv_base + slot_off;
-                if (live_fast) {
+                if (half_live) {
                     noc_async_write(src, get_noc_addr(rx, ry, dst_l1), live_fp32_bytes);
                     noc_async_write(
                         src + FP32_FACE_BYTES, get_noc_addr(rx, ry, dst_l1 + FP32_FACE_BYTES), live_fp32_bytes);
@@ -317,16 +325,17 @@ void kernel_main() {
             const uint32_t out_ptr = get_read_ptr(CB_OUT);
 #ifdef ROUTER_PROJ_FUSE_TOPK
             if constexpr (SIGNAL_SHARED_GATE != 0U) {
-                if (live_fast && raw_m_live != 0U) {
+                if (half_live && raw_m_live != 0U) {
                     const uint64_t sg_noc = sg_acc.get_noc_addr(0);
-                    noc_async_write(out_ptr, sg_noc, 256U);
+                    const uint32_t sg_live_bytes = live_fast ? 256U : (m_live * FP32_ROW_BYTES);
+                    noc_async_write(out_ptr, sg_noc, sg_live_bytes);
                     noc_async_write_barrier();
                     const uint32_t sem_sg_addr = get_semaphore(SEM_SHARED_GATE);
                     for (uint32_t s = 0U; s < SHARED_CORES_COUNT; ++s) {
                         const uint32_t sxy = get_common_arg_val<uint32_t>(NT + 8U + s);
                         noc_semaphore_inc(get_noc_addr(sxy >> 16, sxy & 0xFFFFU, sem_sg_addr), 1U);
                     }
-                    noc_async_write(out_ptr + 256U, sg_noc + 256U, FP32_TILE_BYTES - 256U);
+                    noc_async_write(out_ptr + sg_live_bytes, sg_noc + sg_live_bytes, FP32_TILE_BYTES - sg_live_bytes);
                     noc_async_write_barrier();
                     cb_pop_front(CB_OUT, 1);
                 } else {

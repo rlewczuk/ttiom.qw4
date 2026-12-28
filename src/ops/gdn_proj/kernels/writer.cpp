@@ -55,7 +55,7 @@ struct L1ShardGatherer<true, ShardOff, In0TileBytes, MLive> {
             uint32_t sy = 0;
             unpack_xy(shard_xy[s], sx, sy);
             const uint32_t dst_shard = cb0_base + s * kShardBytes;
-            if constexpr (MLive <= 4U) {
+            if constexpr (MLive <= 16U) {
                 noc_async_read_one_packet_set_state(get_noc_addr(sx, sy, 0), kLiveSpan);
                 for (uint32_t t = 0; t < 4U; ++t) {
                     const uint32_t toff = t * In0TileBytes;
@@ -139,18 +139,18 @@ void kernel_main() {
         } else {
             constexpr uint32_t FACE_STRIDE = (LIVE_BYTES + 63U) & ~63U;
             constexpr uint32_t COMPACT_TILE_BYTES = 2 * FACE_STRIDE;
-            constexpr uint32_t XFER_BYTES = (M_LIVE <= 4) ? (KT * COMPACT_TILE_BYTES) : (KT * IN0_TILE_BYTES);
+            constexpr uint32_t XFER_BYTES = (M_LIVE <= 16) ? (KT * COMPACT_TILE_BYTES) : (KT * IN0_TILE_BYTES);
             const uint32_t sem0_addr = get_semaphore(SEM_IN0);
             volatile tt_l1_ptr uint32_t* sem0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem0_addr);
 
             if (cid == 0) {
                 const auto in0_acc = TensorAccessor(in0_args, in0_addr, IN0_TILE_BYTES);
-                if constexpr (M_LIVE <= 4) {
+                if constexpr (M_LIVE <= 16) {
                     for (uint32_t k = 0; k < KT; ++k) {
                         const uint64_t tile_noc = in0_acc.get_noc_addr(k);
                         const uint32_t dst = cb0_base + k * COMPACT_TILE_BYTES;
-                        noc_async_read(tile_noc, dst, LIVE_BYTES);
-                        noc_async_read(tile_noc + FACE_BYTES, dst + FACE_STRIDE, LIVE_BYTES);
+                        noc_async_read(tile_noc, dst, FACE_STRIDE);
+                        noc_async_read(tile_noc + FACE_BYTES, dst + FACE_STRIDE, FACE_STRIDE);
                     }
                 } else {
                     for (uint32_t k = 0; k < KT; ++k) {
@@ -180,7 +180,7 @@ void kernel_main() {
                 noc_async_atomic_barrier();
             }
 
-            if constexpr (M_LIVE <= 4) {
+            if constexpr (M_LIVE <= 16) {
                 constexpr uint32_t LIVE_WORDS = LIVE_BYTES / 4;
                 constexpr uint32_t FACE_STRIDE_W = FACE_STRIDE / 4;
                 uint32_t* base = reinterpret_cast<uint32_t*>(cb0_base);
@@ -195,8 +195,10 @@ void kernel_main() {
                     }
                 }
                 constexpr uint32_t F1_W = FACE_BYTES / 4;
-                for (uint32_t w = 0; w < LIVE_WORDS; ++w) {
-                    base[F1_W + w] = base[FACE_STRIDE_W + w];
+                if constexpr (F1_W != FACE_STRIDE_W) {
+                    for (int32_t w = static_cast<int32_t>(LIVE_WORDS) - 1; w >= 0; --w) {
+                        base[F1_W + static_cast<uint32_t>(w)] = base[FACE_STRIDE_W + static_cast<uint32_t>(w)];
+                    }
                 }
             }
         }

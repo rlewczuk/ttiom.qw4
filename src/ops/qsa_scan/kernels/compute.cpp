@@ -46,6 +46,17 @@ inline void relu_sum4_live4() {
     }
 }
 
+// Half-tile path (5 <= write_rows <= 16): rows 0..15 live in Faces 0 and 1 (dst_reg indices 0..15).
+inline void relu_sum4_live16() {
+    for (int r = 0; r < 16; ++r) {
+        vFloat s = relu_fp32(dst_reg[r]);
+        s = s + relu_fp32(dst_reg[32 + r]);
+        s = s + relu_fp32(dst_reg[64 + r]);
+        s = s + relu_fp32(dst_reg[96 + r]);
+        dst_reg[r] = s;
+    }
+}
+
 // Full 32-row path: ReLU + sum across all 4 heads in FP32 Dest [0..3] into dst[0].
 inline void relu_sum4_all() {
     for (int r = 0; r < 32; ++r) {
@@ -108,6 +119,7 @@ void kernel_main() {
     if constexpr (FP32_SCORES != 0U) {
         const uint32_t head_weight_fp32_bits = get_common_arg_val<uint32_t>(0);
         const bool live_fast = (write_rows <= 4U);
+        const bool half_live = (write_rows <= 16U);
 
         compute_kernel_hw_startup<SrcOrder::Reverse>(CB_Q, CB_K, CB_ACC);
         matmul_block_init(CB_Q, CB_K, 1 /*transpose k*/, 1 /*ct_dim*/, kHeads /*rt_dim*/, kDimTiles /*kt_dim*/);
@@ -139,6 +151,9 @@ void kernel_main() {
                     if (live_fast) {
                         MATH((_llk_math_eltwise_unary_sfpu_params_(
                             ttiom_qsa_scan::relu_sum4_live4, 0, VectorMode::None)));
+                    } else if (half_live) {
+                        MATH((_llk_math_eltwise_unary_sfpu_params_(
+                            ttiom_qsa_scan::relu_sum4_live16, 0, VectorMode::None)));
                     } else {
                         MATH(
                             (_llk_math_eltwise_unary_sfpu_params_(ttiom_qsa_scan::relu_sum4_all, 0, VectorMode::None)));

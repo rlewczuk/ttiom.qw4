@@ -1138,7 +1138,7 @@ TEST_SUITE("device") {
                     ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), /*blocking=*/true);
                 });
 
-                const std::uint32_t eff_rows = (m_live >= 1U && m_live <= 4U) ? m_live : 32U;
+                const std::uint32_t eff_rows = (m_live >= 1U && m_live <= 16U) ? m_live : 32U;
                 std::vector<std::uint32_t> live_rows(eff_rows);
                 for (std::uint32_t r = 0; r < eff_rows; ++r) {
                     live_rows[r] = r;

@@ -339,13 +339,17 @@ ProgramDescriptor build_router_proj_descriptor(
     reader.compile_time_args = {cb_w, p.ns, p.sbw, p.kt_per_worker, w_tile};
     reader.config = ReaderConfigDescriptor{};
 
+    const bool allow_half_live = (topk == nullptr) ? true : (topk->m_live_cap > 4U);
+    const std::string half_live_prefix =
+        allow_half_live ? "#define TTIOM_ALLOW_HALF_LIVE 1\n" : "#define TTIOM_ALLOW_HALF_LIVE 0\n";
+
     // Kernel 1: BRISC (NOC_1) writer (+ optional fused L1 top-8 epilogue and shared_gate semaphore signal).
     KernelDescriptor writer;
     if (topk != nullptr) {
-        writer.kernel_source = std::string("#define ROUTER_PROJ_FUSE_TOPK 1\n") +
+        writer.kernel_source = half_live_prefix + "#define ROUTER_PROJ_FUSE_TOPK 1\n" +
                                route_topk_kernels::route_topk_common + "\n" + router_proj_kernels::writer;
     } else {
-        writer.kernel_source = router_proj_kernels::writer;
+        writer.kernel_source = half_live_prefix + router_proj_kernels::writer;
     }
     writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     writer.core_ranges = worker_crs;
@@ -433,7 +437,7 @@ ProgramDescriptor build_router_proj_descriptor(
 
     // Kernel 2: TRISC FP32 split-K matmul + deterministic FP32 reduction + distributed FP32 SFPU softmax.
     KernelDescriptor compute;
-    compute.kernel_source = router_proj_kernels::compute;
+    compute.kernel_source = half_live_prefix + router_proj_kernels::compute;
     compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     compute.core_ranges = worker_crs;
     compute.compile_time_args = {
@@ -1315,6 +1319,7 @@ struct RouterProjTopkWithSharedDeviceOperation {
                     .fidelity = attrs.shared_fidelity,
                     .m_live = attrs.shared_m_live == 0U ? 1U : attrs.shared_m_live,
                     .weight_format = attrs.shared_weight_format,
+                    .allow_half_live = attrs.router.m_live_cap > 4U,
                 },
                 args.live_rows,
                 shared_cores,

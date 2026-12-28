@@ -280,7 +280,7 @@ TEST_SUITE("host") {
              {key(256, 8192, ttnn::DataType::FLOAT32, ttnn::DataType::FLOAT32, WeightFormat::Bf16, 2, false),
               key(2048, 8192, ttnn::DataType::FLOAT32, ttnn::DataType::FLOAT32, WeightFormat::Bf16, 2, true)}) {
             std::uint32_t ref_kt = 0, ref_nt = 0, ref_npb = 0, ref_np = 0;
-            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 16U, 32U}) {
+            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 8U, 16U, 32U}) {
                 DenseStreamKey k = base;
                 k.rows = rows;
                 const auto res = dense_stream_lookup(dev, k);
@@ -420,7 +420,7 @@ TEST_SUITE("host") {
             k.schedule = cyclic ? DenseStreamSchedule::Ascending : DenseStreamSchedule::TwoReaders;
             CHECK_FALSE(dense_stream_lookup(dev, k));
             k.schedule = cyclic ? DenseStreamSchedule::TwoReaders : DenseStreamSchedule::Ascending;
-            for (auto rows : {1U, 2U, 3U, 4U, 16U, 32U}) {
+            for (auto rows : {1U, 2U, 3U, 4U, 8U, 16U, 32U}) {
                 k.rows = rows;
                 if (rows > 4) {
                     k.io = {};
@@ -499,7 +499,7 @@ TEST_SUITE("host") {
             CHECK(site->x_dtype == ttnn::DataType::BFLOAT16);
             CHECK(site->out_dtype == ttnn::DataType::FLOAT32);
             CHECK(site->schedule == DenseStreamSchedule::Default);
-            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 16U, 32U}) {
+            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 8U, 16U, 32U}) {
                 const auto choice = select_dense_stream_choice(
                     dev,
                     2048U,
@@ -529,7 +529,7 @@ TEST_SUITE("host") {
             CHECK(site->out_dtype == ttnn::DataType::FLOAT32);
             CHECK_FALSE(standalone_dense_stream_site("self_attn.q_proj.weight", false, true, true, true, all_fp32));
             CHECK_FALSE(standalone_dense_stream_site("self_attn.q_proj.weight", false, true, true, false, no_fp32));
-            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 16U, 32U}) {
+            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 8U, 16U, 32U}) {
                 const auto choice = select_dense_stream_choice(
                     dev,
                     2048U,

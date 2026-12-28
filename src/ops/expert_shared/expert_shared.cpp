@@ -310,6 +310,7 @@ struct ExpertSharedDeviceOperation {
         MathFidelity fidelity = MathFidelity::HiFi4;
         std::uint32_t m_live = 1U;
         std::optional<WeightFormat> weight_format = std::nullopt;
+        bool allow_half_live = true;
     };
     struct tensor_args_t {
         const Tensor& x;
@@ -337,7 +338,8 @@ struct ExpertSharedDeviceOperation {
                 ExpertSharedConfig{
                     .fidelity = attrs.fidelity,
                     .m_live = attrs.m_live == 0U ? 1U : attrs.m_live,
-                    .weight_format = attrs.weight_format},
+                    .weight_format = attrs.weight_format,
+                    .allow_half_live = attrs.allow_half_live},
                 args.live_rows_table,
                 std::nullopt,
                 args.scales);
@@ -374,6 +376,7 @@ struct ExpertSharedDeviceOperation {
             attrs.weight_format.has_value() ? static_cast<std::uint32_t>(*attrs.weight_format) : 0xFFFFFFFFU,
             args.live_rows_table.has_value(),
             args.live_rows_table.has_value() ? 0U : attrs.m_live,
+            attrs.allow_half_live,
             args.x.tensor_spec(),
             args.w_gate.tensor_spec(),
             args.w_up.tensor_spec(),
@@ -407,6 +410,7 @@ struct ExpertDownWithSharedDeviceOperation {
         MathFidelity shared_fidelity = MathFidelity::HiFi4;
         std::uint32_t shared_m_live = 1U;
         std::optional<WeightFormat> shared_weight_format = std::nullopt;
+        bool shared_allow_half_live = true;
     };
     struct tensor_args_t {
         const Tensor& h;
@@ -448,7 +452,8 @@ struct ExpertDownWithSharedDeviceOperation {
                 ExpertSharedConfig{
                     .fidelity = attrs.shared_fidelity,
                     .m_live = attrs.shared_m_live == 0U ? 1U : attrs.shared_m_live,
-                    .weight_format = attrs.shared_weight_format},
+                    .weight_format = attrs.shared_weight_format,
+                    .allow_half_live = attrs.shared_allow_half_live},
                 args.live_rows_table,
                 shared_cores,
                 args.shared_scales);
@@ -494,6 +499,7 @@ struct ExpertDownWithSharedDeviceOperation {
                                                    : 0xFFFFFFFFU,
             args.live_rows_table.has_value(),
             args.live_rows_table.has_value() ? 0U : attrs.shared_m_live,
+            attrs.shared_allow_half_live,
             args.h.tensor_spec(),
             args.w_routed_down.tensor_spec(),
             args.idx.tensor_spec(),
@@ -747,10 +753,17 @@ ProgramDescriptor make_expert_shared_descriptor(
         cc.unpack_to_dest_mode[kCbS] = UnpackToDestMode::UnpackToDestFp32;
     }
 
+    const bool allow_half_live = cfg.allow_half_live && (live_rows_table.has_value() || plan.m_live > 4U);
+    const std::string half_live_prefix =
+        allow_half_live ? "#define TTIOM_ALLOW_HALF_LIVE 1\n" : "#define TTIOM_ALLOW_HALF_LIVE 0\n";
+
     KernelDescriptor mm;
-    mm.kernel_source = is_q8 ? (std::string("#define EXPERT_SHARED_Q8 1\n") +
-                                q8_code_matmul_kernels::scale_apply_helper + expert_shared_kernels::compute)
-                             : std::string(expert_shared_kernels::compute);
+    mm.kernel_source = half_live_prefix;
+    if (is_q8) {
+        mm.kernel_source += "#define EXPERT_SHARED_Q8 1\n";
+        mm.kernel_source += q8_code_matmul_kernels::scale_apply_helper;
+    }
+    mm.kernel_source += expert_shared_kernels::compute;
     mm.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     mm.core_ranges = core_set;
     mm.compile_time_args = {kCbX, kCbW, kCbHLocal, kCbH, kCbGateIn, kCbGateSig, kCbOut, kCbLive, plan.blk_k};
@@ -761,7 +774,7 @@ ProgramDescriptor make_expert_shared_descriptor(
 
     // Writer kernel (BRISC, NOC_1).
     KernelDescriptor wr;
-    wr.kernel_source = expert_shared_kernels::writer;
+    wr.kernel_source = half_live_prefix + expert_shared_kernels::writer;
     wr.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     wr.core_ranges = core_set;
     wr.compile_time_args = {
@@ -885,7 +898,8 @@ void expert_shared(
         ExpertSharedDeviceOperation::operation_attributes_t{
             .fidelity = v.plan.fidelity,
             .m_live = live_rows_table.has_value() ? 0U : v.plan.m_live,
-            .weight_format = v.plan.weight_format},
+            .weight_format = v.plan.weight_format,
+            .allow_half_live = cfg.allow_half_live},
         ExpertSharedDeviceOperation::tensor_args_t{
             .x = x,
             .w_gate = w_gate,
@@ -953,7 +967,8 @@ void expert_down_with_shared(
             .down_m_live = down_plan.m_live,
             .shared_fidelity = shared_v.plan.fidelity,
             .shared_m_live = live_rows_table.has_value() ? 0U : shared_v.plan.m_live,
-            .shared_weight_format = shared_v.plan.weight_format},
+            .shared_weight_format = shared_v.plan.weight_format,
+            .shared_allow_half_live = shared_cfg.allow_half_live},
         ExpertDownWithSharedDeviceOperation::tensor_args_t{
             .h = h,
             .w_routed_down = w_routed_down,

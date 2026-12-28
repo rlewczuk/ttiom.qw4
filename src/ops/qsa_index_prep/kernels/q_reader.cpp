@@ -124,7 +124,7 @@ void kernel_main() {
     if constexpr (HAS_LIVE_ROWS == 1) {
         m_live = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(live_l1)[0];
     }
-    const bool live_fast = (m_live >= 1U && m_live <= 4U);
+    const bool live_fast = (m_live >= 1U && m_live <= 16U);
     const uint32_t active_rows = live_fast ? m_live : 32U;
 
     // Publish m_live to TRISC.

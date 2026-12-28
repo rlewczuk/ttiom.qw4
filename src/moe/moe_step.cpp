@@ -2197,6 +2197,7 @@ struct MoeStep::Impl {
                         .shared_gate = in.shared_expert->shared_gate,
                         .out = in.shared_expert->out,
                         .m_live = in.shared_expert->m_live,
+                        .allow_half_live = in.shared_expert->allow_half_live,
                         .fidelity = in.shared_expert->fidelity,
                         .weight_format = in.shared_expert->weight_format,
                         .w_gate_scales = in.shared_expert->w_gate_scales,

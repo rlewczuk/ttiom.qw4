@@ -65,6 +65,37 @@ inline void swiglu_mul_live4() {
     }
 }
 
+// Single-pass accurate FP32 SwiGLU * w on rows 0..15 (Face 0 and Face 1), zeroing rows 16..31.
+template <uint32_t LIMIT_BITS>
+inline void swiglu_mul_live16() {
+    const vFloat neg_ln2_hi = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
+    const vFloat p0 = ckernel::sfpu::EXP_FP32_P0;
+    constexpr float p1 = ckernel::sfpu::EXP_FP32_P1;
+    for (int r = 0; r < 16; ++r) {
+        const int w_idx = r & ~8;
+        vFloat g = dst_reg[r];
+        if constexpr (LIMIT_BITS != 0U) {
+            constexpr float limit = __builtin_bit_cast(float, LIMIT_BITS);
+            g = sfpi::min(g, limit);
+        }
+        vFloat s = ckernel::sfpu::_sfpu_sigmoid_prgm_<true>(g, 0.0f, 0.0f, 0.0f, neg_ln2_hi, p0, p1);
+        vFloat u = dst_reg[32 + r];
+        if constexpr (LIMIT_BITS != 0U) {
+            constexpr float limit = __builtin_bit_cast(float, LIMIT_BITS);
+            u = sfpi::clamp(u, -limit, limit);
+        }
+        vFloat w = dst_reg[64 + w_idx];
+        vFloat h = (g * s * u) * w;
+        v_if(w == 0.0f) { h = 0.0f; }
+        v_endif;
+        dst_reg[r] = h;
+    }
+    const vFloat zero = 0.0f;
+    for (int r = 16; r < 32; ++r) {
+        dst_reg[r] = zero;
+    }
+}
+
 // Full-tile (all 32 rows) accurate FP32 SwiGLU * w in dst 0.
 template <uint32_t LIMIT_BITS>
 inline void swiglu_mul_full() {
@@ -123,7 +154,13 @@ void kernel_main() {
         return;
     }
 
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
     const bool fast_live = (m_live >= 1U && m_live <= 4U);
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool half_live = (m_live >= 1U && m_live <= 16U);
+#endif
 
     cb_wait_front(CB_X, KT);
 
@@ -174,6 +211,11 @@ void kernel_main() {
         if (fast_live) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ttiom_bfp4_expert_gate_up::swiglu_mul_live4<SWIGLU_LIMIT_BITS>, 0, VectorMode::None)));
+#if TTIOM_ALLOW_HALF_LIVE
+        } else if (half_live) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ttiom_bfp4_expert_gate_up::swiglu_mul_live16<SWIGLU_LIMIT_BITS>, 0, VectorMode::None)));
+#endif
         } else {
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ttiom_bfp4_expert_gate_up::swiglu_mul_full<SWIGLU_LIMIT_BITS>, 0, VectorMode::None)));

@@ -180,13 +180,13 @@ private:
         std::uint32_t replicate_x_cores = 0;
     };
     struct BankOrderBinding {
-        std::array<StreamBucket, 6> decode_buckets{};  // m_live in {1, 2, 3, 4, 16, 32}
+        std::array<StreamBucket, 7> decode_buckets{};  // m_live in {1, 2, 3, 4, 8, 16, 32}
         ops::DenseStreamConfig chunk_config{};
         bool is_chunk = false;
         std::optional<tt::tt_metal::MemoryConfig> x_mc;  // L1 WIDTH_SHARDED config (stream_x or Direct16c all-gather)
     };
     struct Q8CodeBinding {
-        std::array<ops::Q8CodeMatmulConfig, 6> decode_buckets{};  // m_live in {1, 2, 3, 4, 16, 32}
+        std::array<ops::Q8CodeMatmulConfig, 7> decode_buckets{};  // m_live in {1, 2, 3, 4, 8, 16, 32}
         ops::Q8CodeMatmulConfig chunk_config{};
         bool is_chunk = false;
     };

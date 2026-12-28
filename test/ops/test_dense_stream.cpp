@@ -926,7 +926,7 @@ TEST_SUITE("device") {
             ttiom::dense::matmul_config(MathFidelity::HiFi4));
         const auto ref_vals = read_row_major_fp32(ref_out);
 
-        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U}) {
+        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 6U, 8U, 16U}) {
             cfg.m_live = m_live;
             Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
             dense_stream(x, w_packed, out, cfg);
@@ -1484,7 +1484,11 @@ TEST_SUITE("device") {
                 cfg.m_live = 16;
                 CHECK_THROWS_AS(dense_stream(previous, packed, out, cfg), std::invalid_argument);
                 dense_stream(ttnn::to_memory_config(previous, MemoryConfig{}), packed, out, cfg);
-                CHECK(same_bits(read_row_major_fp32(out), read_row_major_fp32(ref)));
+                auto got16 = read_row_major_fp32(out);
+                auto exp16 = read_row_major_fp32(ref);
+                got16.resize(std::size_t{16} * n);
+                exp16.resize(std::size_t{16} * n);
+                CHECK(same_bits(got16, exp16));
             }
         }
     }
@@ -1577,7 +1581,7 @@ TEST_SUITE("device") {
         tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
         CHECK(same_bits(read_row_major_fp32(out_wk), ref_b16_vals));
 
-        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 32U}) {
+        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 6U, 8U, 16U, 32U}) {
             DenseStreamConfig c = cfg;
             c.m_live = m_live;
             Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));

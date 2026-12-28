@@ -384,9 +384,13 @@ struct Bfp4ExpertGateUpDeviceOperation {
             reader.emplace_common_runtime_args({w_gate_buf, idx_buf});
             reader.config = ReaderConfigDescriptor{};
 
+            const bool allow_half_live = has_live ? (plan.g > 32U) : (attrs.m_live > 4U && attrs.m_live <= 16U);
+            const std::string half_live_prefix =
+                allow_half_live ? "#define TTIOM_ALLOW_HALF_LIVE 1\n" : "#define TTIOM_ALLOW_HALF_LIVE 0\n";
+
             // BRISC (NOC_1): x + group_weights multicast, pad zeroing, w_up reader, h_out writer.
             KernelDescriptor writer;
-            writer.kernel_source = bfp4_expert_gate_up_kernels::writer;
+            writer.kernel_source = half_live_prefix + bfp4_expert_gate_up_kernels::writer;
             writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             writer.core_ranges = worker_crs;
             writer.compile_time_args = {
@@ -453,7 +457,7 @@ struct Bfp4ExpertGateUpDeviceOperation {
 
             // TRISC: paired Bfp4_b matmul + local FP32 SwiGLU * w -> BF16 pack.
             KernelDescriptor compute;
-            compute.kernel_source = bfp4_expert_gate_up_kernels::compute;
+            compute.kernel_source = half_live_prefix + bfp4_expert_gate_up_kernels::compute;
             compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             compute.core_ranges = worker_crs;
             compute.compile_time_args = {

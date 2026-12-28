@@ -2377,7 +2377,7 @@ TEST_CASE("DEMB fallback allows Q4_DPOS, and Q4_DPOS tracks positions across all
 }
 
 TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify Windows, and host fallback") {
-    SUBCASE("spec 3 (active=1, verify_rows=4): captures AB_L v1 and v3 only; Verify Window replays AB_Lv3") {
+    SUBCASE("spec 3 (active=1, verify_rows=4): captures U v1 and v3; Verify Window replays Uv4") {
         Recorder rec;
         RecordingMoeHook moe(rec);
         moe.fast_variants = 6;
@@ -2394,7 +2394,12 @@ TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify 
         CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 2}));
         CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 3}));
         CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 39, .variant = 3}));
-        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers, .variant = 0}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers, .variant = 1}));
+        CHECK_FALSE(
+            dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers, .variant = 2}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers, .variant = 4}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers, .variant = 5}));
 
         ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
         dense_testing::set_breakdown(*stack, &bd);
@@ -2408,7 +2413,7 @@ TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify 
             stack->run(Step{.mode = Mode::Prefill, .tokens = t1, .start_pos = 0, .logits = Logits::None});
         }
 
-        // 4-row Verify Window replays AB_0v3..AB_39v3 + H (0 readbacks, does not overwrite positions with Q4_DPOS).
+        // 4-row Verify Window replays single Uv4 trace (replays=1, 0 readbacks, does not overwrite positions).
         const auto t4 = tokens(4, 900);
         const std::array<std::int32_t, 4> sess4{0, 0, 0, 0};
         const std::array<std::int64_t, 4> pos4{1, 2, 3, 4};
@@ -2429,13 +2434,10 @@ TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify 
             .modes = mode4});
         const auto delta = bd.totals() - before;
         CHECK(delta.readbacks == 0);
+        CHECK(delta.replays == 1U);
         CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
         CHECK(std::count(rec.calls.begin(), rec.calls.end(), "moe.enqueue_picks") == 1);
-        const auto& seq = dense_testing::last_step_sequence(*stack);
-        REQUIRE(seq.size() == static_cast<std::size_t>(kLayers) + 1);
-        CHECK(seq.front() == "AB_0v3");
-        CHECK(seq[static_cast<std::size_t>(kLayers) - 1] == "AB_39v3");
-        CHECK(seq.back() == "H");
+        CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"Uv4"});
         // Verify host-written positions [1, 2, 3, 4] were not clobbered by Q4_DPOS.
         const auto dev_pos = dense_testing::read_device_positions(*stack);
         CHECK(dev_pos[0] == 1U);
@@ -2489,11 +2491,12 @@ TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify 
                 .positions = p2,
                 .modes = m2});
             CHECK((bd.totals() - b).readbacks == 0);
-            CHECK(dense_testing::last_step_sequence(*stack).front() == "AB_0v2");
+            CHECK((bd.totals() - b).replays == 1U);
+            CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"Uv2"});
             CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
         }
 
-        // 4-Session Decode -> AB_Lv3, 0 readbacks.
+        // 4-Session Decode -> Uv4, 0 readbacks.
         {
             const auto t4 = tokens(4, 911);
             const std::array<std::int32_t, 4> s4{0, 1, 2, 3};
@@ -2514,7 +2517,8 @@ TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify 
                 .positions = p4,
                 .modes = m4});
             CHECK((bd.totals() - b).readbacks == 0);
-            CHECK(dense_testing::last_step_sequence(*stack).front() == "AB_0v3");
+            CHECK((bd.totals() - b).replays == 1U);
+            CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"Uv4"});
             CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
         }
 
@@ -2558,6 +2562,118 @@ TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify 
             CHECK(dense_testing::last_step_sequence(*stack)[0] == "AB_0v2");
             CHECK(dense_testing::last_step_sequence(*stack)[1] == "AB_1v2");
             CHECK(dense_testing::last_step_sequence(*stack)[2] == "A_2");
+        }
+
+        dense_testing::set_breakdown(*stack, nullptr);
+        stack.reset();
+    }
+
+    SUBCASE("Wide unified U (8-row and 16-row Verify/multi-session): replays Uv6/Uv7 and Uv8/Uv9") {
+        Recorder rec;
+        RecordingMoeHook moe(rec);
+        moe.fast_variants = 6;
+        for (int l = 0; l < kLayers; ++l) {
+            moe.fast_layers.insert(l);
+        }
+        Config cfg{.context_length = 4'096, .chunk_tokens = 2'048};
+        cfg.sessions = 4;
+        cfg.verify_rows = 4;
+        cfg.moe_fast_path = true;
+        std::unique_ptr<LayerStack> stack =
+            open_identity(device(), model(), cfg, moe, nullptr, std::vector<int>{}, false);
+
+        for (int u_v = 0; u_v < 10; ++u_v) {
+            CAPTURE(u_v);
+            CHECK(dense_testing::has_trace(
+                *stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers, .variant = u_v}));
+        }
+
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        dense_testing::set_breakdown(*stack, &bd);
+
+        // Prefill 1 token at pos 0 for all 4 sessions so Verify at pos >= 1 is valid.
+        for (int sess = 0; sess < 4; ++sess) {
+            const auto t1 = tokens(1, 920 + sess);
+            const std::array<std::int32_t, 1> s1{sess};
+            const std::array<std::int64_t, 1> p1{0};
+            const std::array<Mode, 1> m1{Mode::Prefill};
+            rec.R = 32;
+            rec.rows = 1;
+            rec.x = embedding_rows(t1);
+            stack->run(Step{
+                .mode = Mode::Prefill,
+                .tokens = t1,
+                .start_pos = 0,
+                .logits = Logits::None,
+                .sessions = s1,
+                .positions = p1,
+                .modes = m1});
+        }
+
+        // 8-row Verify (2S x 4 rows) with Logits::All -> Uv7 (fast_v=4, h_variant=1), 1 replay, 0 readbacks.
+        {
+            const auto t8 = tokens(8, 930);
+            const std::array<std::int32_t, 8> s8{0, 0, 0, 0, 1, 1, 1, 1};
+            const std::array<std::int64_t, 8> p8{1, 2, 3, 4, 1, 2, 3, 4};
+            const std::array<Mode, 8> m8{
+                Mode::Verify,
+                Mode::Verify,
+                Mode::Verify,
+                Mode::Verify,
+                Mode::Verify,
+                Mode::Verify,
+                Mode::Verify,
+                Mode::Verify};
+            rec.R = 32;
+            rec.rows = 8;
+            rec.x = embedding_rows(t8);
+            rec.calls.clear();
+            moe.last_fast_mask = 0;
+            const auto b = bd.totals();
+            stack->run(Step{
+                .mode = Mode::Verify,
+                .tokens = t8,
+                .start_pos = 1,
+                .logits = Logits::All,
+                .sessions = s8,
+                .positions = p8,
+                .modes = m8});
+            const auto delta = bd.totals() - b;
+            CHECK(delta.readbacks == 0);
+            CHECK(delta.replays == 1U);
+            CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"Uv7"});
+            stack->commit(0, 1);
+            stack->commit(1, 1);
+        }
+
+        // 16-row Verify (4S x 4 rows) with Logits::None -> Uv8 (fast_v=5, h_variant=0), 1 replay, 0 readbacks.
+        {
+            const auto t16 = tokens(16, 940);
+            const std::array<std::int32_t, 16> s16{0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
+            const std::array<std::int64_t, 16> p16{2, 3, 4, 5, 2, 3, 4, 5, 1, 2, 3, 4, 1, 2, 3, 4};
+            std::array<Mode, 16> m16;
+            m16.fill(Mode::Verify);
+            rec.R = 32;
+            rec.rows = 16;
+            rec.x = embedding_rows(t16);
+            rec.calls.clear();
+            moe.last_fast_mask = 0;
+            const auto b = bd.totals();
+            stack->run(Step{
+                .mode = Mode::Verify,
+                .tokens = t16,
+                .start_pos = 2,
+                .logits = Logits::None,
+                .sessions = s16,
+                .positions = p16,
+                .modes = m16});
+            const auto delta = bd.totals() - b;
+            CHECK(delta.readbacks == 0);
+            CHECK(delta.replays == 1U);
+            CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"Uv8"});
+            for (int sess = 0; sess < 4; ++sess) {
+                stack->commit(sess, 1);
+            }
         }
 
         dense_testing::set_breakdown(*stack, nullptr);

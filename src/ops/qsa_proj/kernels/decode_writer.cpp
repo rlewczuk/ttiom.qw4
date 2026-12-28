@@ -145,7 +145,7 @@ void kernel_main() {
     const uint32_t ne3 = get_arg_val<uint32_t>(11);
     const uint32_t ob3 = get_arg_val<uint32_t>(12);
 
-    // 1. Dynamic M_live from optional live_rows_table (1..4 -> live-face; 0, >4, or omitted -> 32 rows).
+    // 1. Dynamic M_live from optional live_rows_table (1..16 -> live-face; 0, >16, or omitted -> 32 rows).
     uint32_t m_live = 32U;
     if constexpr (HAS_LIVE_ROWS != 0) {
         cb_reserve_back(kCbLive, 1);
@@ -158,13 +158,13 @@ void kernel_main() {
         cb_wait_front(kCbLive, 1);
         cb_pop_front(kCbLive, 1);
     }
-    const bool fast_live = (m_live >= 1U && m_live <= 4U);
+    const bool fast_live = (m_live >= 1U && m_live <= 16U);
 
     constexpr uint32_t IN0_FACE_BYTES = IN0_TILE_BYTES / 4U;
     constexpr uint32_t IN0_ROW_BYTES = IN0_FACE_BYTES / 16U;
     const uint32_t in0_live_bytes = m_live * IN0_ROW_BYTES;
     const uint32_t fp32_live_bytes = m_live * kFp32RowBytes;
-    const uint32_t bf16_live_bytes = m_live * kBf16RowBytes;
+    const uint32_t bf16_live_bytes = ((m_live * kBf16RowBytes) + 63U) & ~63U;
 
     // 2. Load activation x into CB_IN0 (staggered Direct16c L1 gather or DRAM 2-level fanout tree).
     {
@@ -191,8 +191,8 @@ void kernel_main() {
                     for (uint32_t k = 0; k < KT; ++k) {
                         const uint64_t tile_noc = in0_acc.get_noc_addr(k);
                         const uint32_t dst = cb0_base + k * compact_tile_bytes;
-                        noc_async_read(tile_noc, dst, in0_live_bytes);
-                        noc_async_read(tile_noc + IN0_FACE_BYTES, dst + face_stride, in0_live_bytes);
+                        noc_async_read(tile_noc, dst, face_stride);
+                        noc_async_read(tile_noc + IN0_FACE_BYTES, dst + face_stride, face_stride);
                     }
                 } else {
                     for (uint32_t k = 0; k < KT; ++k) {
@@ -243,8 +243,10 @@ void kernel_main() {
                         base[dst_f1 + w] = base[src_w + face_stride_w + w];
                     }
                 }
-                for (uint32_t w = 0; w < live_words; ++w) {
-                    base[kFaceWords + w] = base[face_stride_w + w];
+                if (kFaceWords != face_stride_w) {
+                    for (int32_t w = static_cast<int32_t>(live_words) - 1; w >= 0; --w) {
+                        base[kFaceWords + static_cast<uint32_t>(w)] = base[face_stride_w + static_cast<uint32_t>(w)];
+                    }
                 }
             }
         }

@@ -544,7 +544,10 @@ public:
                         std::nullopt,
                         s.xn,
                         ops::GrWriteNormConfig{
-                            .mode = ops::GrWriteNormMode::NormOnly, .eps = eps_, .zero_centred = true},
+                            .mode = ops::GrWriteNormMode::NormOnly,
+                            .eps = eps_,
+                            .zero_centred = true,
+                            .allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4},
                         live_rows);
                     ops::gr_down(
                         s.xn,
@@ -590,7 +593,11 @@ public:
                     norm_w,
                     std::nullopt,
                     s.xn,
-                    ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::NormOnly, .eps = eps_, .zero_centred = true},
+                    ops::GrWriteNormConfig{
+                        .mode = ops::GrWriteNormMode::NormOnly,
+                        .eps = eps_,
+                        .zero_centred = true,
+                        .allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4},
                     live_rows);
             }
 
@@ -867,7 +874,11 @@ public:
                     norm_w,
                     b.mid,
                     s.xn,
-                    ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::WriteNorm, .eps = eps_, .zero_centred = true},
+                    ops::GrWriteNormConfig{
+                        .mode = ops::GrWriteNormMode::WriteNorm,
+                        .eps = eps_,
+                        .zero_centred = true,
+                        .allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4},
                     live_rows);
                 ops::gr_down(
                     s.xn,
@@ -911,7 +922,11 @@ public:
             norm_w,
             b.mid,
             s.xn,
-            ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::WriteNorm, .eps = eps_, .zero_centred = true},
+            ops::GrWriteNormConfig{
+                .mode = ops::GrWriteNormMode::WriteNorm,
+                .eps = eps_,
+                .zero_centred = true,
+                .allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4},
             live_rows);
     }
 
@@ -956,7 +971,11 @@ public:
                 std::nullopt,
                 b.streams,
                 std::nullopt,
-                ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::WriteOnly, .eps = eps_, .zero_centred = true},
+                ops::GrWriteNormConfig{
+                    .mode = ops::GrWriteNormMode::WriteOnly,
+                    .eps = eps_,
+                    .zero_centred = true,
+                    .allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4},
                 live_rows);
             return;
         }
@@ -976,7 +995,10 @@ public:
                 b.streams,
                 std::nullopt,
                 ops::GrWriteNormConfig{
-                    .mode = ops::GrWriteNormMode::WriteOnlyFfnCombine, .eps = eps_, .zero_centred = true},
+                    .mode = ops::GrWriteNormMode::WriteOnlyFfnCombine,
+                    .eps = eps_,
+                    .zero_centred = true,
+                    .allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4},
                 live_rows);
             return;
         }
@@ -1009,7 +1031,10 @@ public:
                     b.streams,
                     s.xn,
                     ops::GrWriteNormConfig{
-                        .mode = ops::GrWriteNormMode::WriteNormFfnCombine, .eps = eps_, .zero_centred = true},
+                        .mode = ops::GrWriteNormMode::WriteNormFfnCombine,
+                        .eps = eps_,
+                        .zero_centred = true,
+                        .allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4},
                     live_rows);
                 ops::gr_down(
                     s.xn,
@@ -1054,7 +1079,10 @@ public:
             b.streams,
             s.xn,
             ops::GrWriteNormConfig{
-                .mode = ops::GrWriteNormMode::WriteNormFfnCombine, .eps = eps_, .zero_centred = true},
+                .mode = ops::GrWriteNormMode::WriteNormFfnCombine,
+                .eps = eps_,
+                .zero_centred = true,
+                .allow_half_live = !env_.live_rows_override.has_value() || *env_.live_rows_override > 4},
             live_rows);
     }
 

@@ -48,6 +48,18 @@ inline void router_bcast_col_band0(std::uint32_t data, std::uint32_t col, std::u
         data * DEST_TILE_SIZE_RAW,
         out * DEST_TILE_SIZE_RAW);
 }
+
+template <BinaryOp BINOP>
+inline void router_bcast_col_half_tile(std::uint32_t data, std::uint32_t col, std::uint32_t out) {
+    const std::uint32_t data_base = data * DEST_TILE_SIZE_RAW;
+    const std::uint32_t bcast_base = col * DEST_TILE_SIZE_RAW;
+    const std::uint32_t out_base = out * DEST_TILE_SIZE_RAW;
+    for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
+        const std::uint32_t band_off = band * ROW_BAND_STRIDE;
+        _process_col_bcast_row_band_<BINOP>(
+            bcast_base + FACE0_BASE + band_off, FACE0_BASE + band_off, FACE1_BASE + band_off, data_base, out_base);
+    }
+}
 }  // namespace ckernel::sfpu
 
 namespace ttiom_router_proj {
@@ -82,6 +94,24 @@ inline void add_live4_batch() {
     }
 }
 
+// Adds DST tiles 1..BATCH into DST tile 0 in strict ascending order for rows 0..15 (Faces 0 and 1).
+template <int BATCH>
+inline void add_half_live_batch() {
+    for (int r = 0; r < 16; ++r) {
+        vFloat acc = dst_reg[r];
+        if constexpr (BATCH >= 1) {
+            acc = acc + vFloat(dst_reg[32 + r]);
+        }
+        if constexpr (BATCH >= 2) {
+            acc = acc + vFloat(dst_reg[64 + r]);
+        }
+        if constexpr (BATCH >= 3) {
+            acc = acc + vFloat(dst_reg[96 + r]);
+        }
+        dst_reg[r] = acc;
+    }
+}
+
 // Row max of DST 0 -> col 0 of DST 1 (rows 0..3 only), leaving DST 0 unmodified.
 inline void row_max_live4_to_dst1() {
     vFloat m = v_max(v_max(vFloat(dst_reg[0]), vFloat(dst_reg[1])), v_max(vFloat(dst_reg[8]), vFloat(dst_reg[9])));
@@ -94,6 +124,27 @@ inline void row_max_live4_to_dst1() {
     t = sfpi::subvec_shflror1(t);
     m = v_max(m, t);
     dst_reg[32] = v_max(m, sfpi::subvec_shflror1(m));
+}
+
+// Row max of DST 0 -> col 0 of DST 1 (rows 0..15, Faces 0 and 1), leaving DST 0 unmodified.
+inline void row_max_half_live_to_dst1() {
+#pragma GCC unroll 4
+    for (int g = 0; g < 8; g += 2) {
+        const int left = g;
+        const int right = 8 + g;
+        vFloat m = v_max(
+            v_max(vFloat(dst_reg[left]), vFloat(dst_reg[left + 1])),
+            v_max(vFloat(dst_reg[right]), vFloat(dst_reg[right + 1])));
+        vFloat t = sfpi::subvec_shflror1(m);
+        t = sfpi::subvec_shflror1(t);
+        t = sfpi::subvec_shflror1(t);
+        t = sfpi::subvec_shflror1(t);
+        m = v_max(m, t);
+        t = sfpi::subvec_shflror1(m);
+        t = sfpi::subvec_shflror1(t);
+        m = v_max(m, t);
+        dst_reg[32 + left] = v_max(m, sfpi::subvec_shflror1(m));
+    }
 }
 
 // Row max of DST 0 -> col 0 of DST 1 (all 32 rows), leaving DST 0 unmodified.
@@ -132,6 +183,26 @@ inline void row_sum_live4_to_dst1() {
     t = sfpi::subvec_shflror1(t);
     s = s + t;
     dst_reg[32] = s + sfpi::subvec_shflror1(s);
+}
+
+// Row sum of DST 0 -> col 0 of DST 1 (rows 0..15, Faces 0 and 1), leaving DST 0 unmodified.
+inline void row_sum_half_live_to_dst1() {
+#pragma GCC unroll 4
+    for (int g = 0; g < 8; g += 2) {
+        const int left = g;
+        const int right = 8 + g;
+        vFloat s =
+            (vFloat(dst_reg[left]) + vFloat(dst_reg[left + 1])) + (vFloat(dst_reg[right]) + vFloat(dst_reg[right + 1]));
+        vFloat t = sfpi::subvec_shflror1(s);
+        t = sfpi::subvec_shflror1(t);
+        t = sfpi::subvec_shflror1(t);
+        t = sfpi::subvec_shflror1(t);
+        s = s + t;
+        t = sfpi::subvec_shflror1(s);
+        t = sfpi::subvec_shflror1(t);
+        s = s + t;
+        dst_reg[32 + left] = s + sfpi::subvec_shflror1(s);
+    }
 }
 
 // Row sum of DST 0 -> col 0 of DST 1 (all 32 rows), leaving DST 0 unmodified.
@@ -173,6 +244,27 @@ inline void reduce_max_col0_live4_batch() {
     dst_reg[0] = acc;
 }
 
+// Coordinator col-0 max batch: DST 0 = max(DST 0, DST 1..BATCH) on rows 0..15.
+template <int BATCH>
+inline void reduce_max_col0_half_live_batch() {
+    constexpr int col0_slots[4] = {0, 2, 4, 6};
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; ++i) {
+        const int s = col0_slots[i];
+        vFloat acc = dst_reg[s];
+        if constexpr (BATCH >= 1) {
+            acc = v_max(acc, vFloat(dst_reg[32 + s]));
+        }
+        if constexpr (BATCH >= 2) {
+            acc = v_max(acc, vFloat(dst_reg[64 + s]));
+        }
+        if constexpr (BATCH >= 3) {
+            acc = v_max(acc, vFloat(dst_reg[96 + s]));
+        }
+        dst_reg[s] = acc;
+    }
+}
+
 // Coordinator col-0 max batch: DST 0 = max(DST 0, DST 1..BATCH) on all 32 rows.
 template <int BATCH>
 inline void reduce_max_col0_all_batch() {
@@ -210,6 +302,27 @@ inline void reduce_sum_col0_live4_batch() {
     dst_reg[0] = acc;
 }
 
+// Coordinator col-0 ascending sum batch: DST 0 += DST 1..BATCH on rows 0..15.
+template <int BATCH>
+inline void reduce_sum_col0_half_live_batch() {
+    constexpr int col0_slots[4] = {0, 2, 4, 6};
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; ++i) {
+        const int s = col0_slots[i];
+        vFloat acc = dst_reg[s];
+        if constexpr (BATCH >= 1) {
+            acc = acc + vFloat(dst_reg[32 + s]);
+        }
+        if constexpr (BATCH >= 2) {
+            acc = acc + vFloat(dst_reg[64 + s]);
+        }
+        if constexpr (BATCH >= 3) {
+            acc = acc + vFloat(dst_reg[96 + s]);
+        }
+        dst_reg[s] = acc;
+    }
+}
+
 // Coordinator col-0 ascending sum batch: DST 0 += DST 1..BATCH on all 32 rows.
 template <int BATCH>
 inline void reduce_sum_col0_all_batch() {
@@ -244,6 +357,15 @@ sfpi_inline vFloat fp32_recip_nr(vFloat s) {
 }
 
 inline void recip_col0_live4() { dst_reg[0] = fp32_recip_nr(vFloat(dst_reg[0])); }
+
+inline void recip_col0_half_live() {
+    constexpr int col0_slots[4] = {0, 2, 4, 6};
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; ++i) {
+        const int s = col0_slots[i];
+        dst_reg[s] = fp32_recip_nr(vFloat(dst_reg[s]));
+    }
+}
 
 inline void recip_col0_all() {
     constexpr int col0_slots[8] = {0, 2, 4, 6, 16, 18, 20, 22};
@@ -299,9 +421,33 @@ inline void sub_col_band0() {
         DST_SYNC_MODE, DST_ACCUM_MODE, router_bcast_col_band0, (ckernel::BinaryOp::SUB), 0, 1, 0, VectorMode::None)));
 }
 
+inline void sub_col_half_tile() {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        router_bcast_col_half_tile,
+        (ckernel::BinaryOp::SUB),
+        0,
+        1,
+        0,
+        VectorMode::None)));
+}
+
 inline void mul_col_band0() {
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, router_bcast_col_band0, (ckernel::BinaryOp::MUL), 0, 1, 0, VectorMode::None)));
+}
+
+inline void mul_col_half_tile() {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        router_bcast_col_half_tile,
+        (ckernel::BinaryOp::MUL),
+        0,
+        1,
+        0,
+        VectorMode::None)));
 }
 
 }  // namespace
@@ -382,7 +528,13 @@ void kernel_main() {
     } else if (m_live > 32U) {
         m_live = 32U;
     }
+#ifndef TTIOM_ALLOW_HALF_LIVE
+#define TTIOM_ALLOW_HALF_LIVE 1
+#endif
     const bool live_fast = (m_live <= 4U);
+#if TTIOM_ALLOW_HALF_LIVE
+    const bool half_live = (m_live <= 16U);
+#endif
 
     // Phase 2: ascending-order FP32 split-K reduction (all FP32 CBs unpacked via UnpackToDestFp32).
     reconfig_data_format_srca(CB_RECV);
@@ -423,6 +575,20 @@ void kernel_main() {
                     MATH((_llk_math_eltwise_unary_sfpu_params_(
                         ttiom_router_proj::add_live4_batch<1>, 0, VectorMode::None)));
                 }
+#if TTIOM_ALLOW_HALF_LIVE
+            } else if (half_live) {
+                MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                if (batch == 3U) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::add_half_live_batch<3>, 0, VectorMode::None)));
+                } else if (batch == 2U) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::add_half_live_batch<2>, 0, VectorMode::None)));
+                } else {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::add_half_live_batch<1>, 0, VectorMode::None)));
+                }
+#endif
             } else {
                 add_binary_tile_init();
                 for (uint32_t j = 0; j < batch; ++j) {
@@ -437,6 +603,11 @@ void kernel_main() {
             if (live_fast) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
                     ttiom_router_proj::row_max_live4_to_dst1, 0, VectorMode::None)));
+#if TTIOM_ALLOW_HALF_LIVE
+            } else if (half_live) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(
+                    ttiom_router_proj::row_max_half_live_to_dst1, 0, VectorMode::None)));
+#endif
             } else {
                 MATH((
                     _llk_math_eltwise_unary_sfpu_params_(ttiom_router_proj::row_max_all_to_dst1, 0, VectorMode::None)));
@@ -501,6 +672,19 @@ void kernel_main() {
                     MATH((_llk_math_eltwise_unary_sfpu_params_(
                         ttiom_router_proj::reduce_max_col0_live4_batch<1>, 0, VectorMode::None)));
                 }
+#if TTIOM_ALLOW_HALF_LIVE
+            } else if (half_live) {
+                if (batch == 3U) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::reduce_max_col0_half_live_batch<3>, 0, VectorMode::None)));
+                } else if (batch == 2U) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::reduce_max_col0_half_live_batch<2>, 0, VectorMode::None)));
+                } else {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::reduce_max_col0_half_live_batch<1>, 0, VectorMode::None)));
+                }
+#endif
             } else {
                 if (batch == 3U) {
                     MATH((_llk_math_eltwise_unary_sfpu_params_(
@@ -544,6 +728,10 @@ void kernel_main() {
         sfpu_sub_bcast_col_init();
         if (live_fast) {
             sub_col_band0();
+#if TTIOM_ALLOW_HALF_LIVE
+        } else if (half_live) {
+            sub_col_half_tile();
+#endif
         } else {
             sfpu_sub_bcast_col(0, 1);
         }
@@ -551,6 +739,10 @@ void kernel_main() {
         exp_tile_init<false>();
         if (live_fast) {
             exp_tile<false, false, InputClamping::ClampToNegative, 2>(0, VectorMode::R);
+#if TTIOM_ALLOW_HALF_LIVE
+        } else if (half_live) {
+            exp_tile<false>(0, VectorMode::R);
+#endif
         } else {
             exp_tile<false>(0, VectorMode::RC);
         }
@@ -558,6 +750,11 @@ void kernel_main() {
         MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         if (live_fast) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_router_proj::row_sum_live4_to_dst1, 0, VectorMode::None)));
+#if TTIOM_ALLOW_HALF_LIVE
+        } else if (half_live) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ttiom_router_proj::row_sum_half_live_to_dst1, 0, VectorMode::None)));
+#endif
         } else {
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_router_proj::row_sum_all_to_dst1, 0, VectorMode::None)));
         }
@@ -604,6 +801,19 @@ void kernel_main() {
                     MATH((_llk_math_eltwise_unary_sfpu_params_(
                         ttiom_router_proj::reduce_sum_col0_live4_batch<1>, 0, VectorMode::None)));
                 }
+#if TTIOM_ALLOW_HALF_LIVE
+            } else if (half_live) {
+                if (batch == 3U) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::reduce_sum_col0_half_live_batch<3>, 0, VectorMode::None)));
+                } else if (batch == 2U) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::reduce_sum_col0_half_live_batch<2>, 0, VectorMode::None)));
+                } else {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_(
+                        ttiom_router_proj::reduce_sum_col0_half_live_batch<1>, 0, VectorMode::None)));
+                }
+#endif
             } else {
                 if (batch == 3U) {
                     MATH((_llk_math_eltwise_unary_sfpu_params_(
@@ -622,6 +832,10 @@ void kernel_main() {
         MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         if (live_fast) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_router_proj::recip_col0_live4, 0, VectorMode::None)));
+#if TTIOM_ALLOW_HALF_LIVE
+        } else if (half_live) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_router_proj::recip_col0_half_live, 0, VectorMode::None)));
+#endif
         } else {
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_router_proj::recip_col0_all, 0, VectorMode::None)));
         }
@@ -654,6 +868,10 @@ void kernel_main() {
         sfpu_mul_bcast_col_init();
         if (live_fast) {
             mul_col_band0();
+#if TTIOM_ALLOW_HALF_LIVE
+        } else if (half_live) {
+            mul_col_half_tile();
+#endif
         } else {
             sfpu_mul_bcast_col(0, 1);
         }

@@ -99,6 +99,7 @@ struct ConcurrentSharedExpert {
     const ttnn::Tensor* shared_gate = nullptr;  // [1, 1, 32, 1] fp32 TILE
     ttnn::Tensor* out = nullptr;                // Direct16c L1 shared_y_l1 or DRAM shared_y
     std::uint32_t m_live = 1U;
+    bool allow_half_live = true;
     std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;
     std::optional<ops::WeightFormat> weight_format = std::nullopt;
     const ttnn::Tensor* w_gate_scales = nullptr;  // UINT16 ROW_MAJOR DRAM scales (Q8Code only)

@@ -395,7 +395,7 @@ TEST_SUITE("device") {
             const GrReadConfig rcfg{
                 .emit_inject = true, .emit_bf16 = true, .emit_fp32 = false, .mirror_dram = true, .fidelity = fid};
 
-            for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 32U}) {
+            for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 6U, 8U, 16U, 32U}) {
                 const Tensor lr = make_live_rows_table(dev, m_live);
                 gr_down(xn_l1, w_down, act_ref, post_ref, dcfg, lr);
                 gr_up_mix(act_ref, xn_l1, w_up, x_bf16_ref, std::nullopt, mirror_ref, ucfg, lr);
@@ -660,7 +660,7 @@ TEST_SUITE("device") {
                 .down_weight_format = dfmt,
                 .up_weight_format = ufmt};
 
-            for (const std::uint32_t m_live : {1U, 4U, 32U}) {
+            for (const std::uint32_t m_live : {1U, 4U, 8U, 16U, 32U}) {
                 INFO("dq8=" << c.dq8 << " uq8=" << c.uq8 << " m_live=" << m_live);
                 const Tensor lr = make_live_rows_table(dev, m_live);
                 gr_down(xn_l1, wd, act_ref, post_ref, dcfg, lr, sd);

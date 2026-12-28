@@ -143,7 +143,7 @@ void kernel_main() {
         m_live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(live_l1);
         cb_push_back(CB_LIVE, 1);
     }
-    const bool fast_live = (m_live >= 1 && m_live <= 4);
+    const bool fast_live = (m_live >= 1 && m_live <= 16);
     const uint32_t live_bytes = fast_live ? (m_live * kFp32RowBytes) : kFp32FaceBytes;
 
     // 3. Load GrDown xn tiles into CB_IN0 when not zero-copy.
@@ -383,7 +383,7 @@ void kernel_main() {
             cb_pop_front(CB_OUT_FP32, 4);
         }
         if constexpr (OUT_BF16_DRAM != 0 || MIRROR_BF16 != 0) {
-            const uint32_t bf16_live_bytes = m_live * kBf16RowBytes;
+            const uint32_t bf16_live_bytes = ((m_live * kBf16RowBytes) + 63U) & ~63U;
             cb_wait_front(CB_OUT_BF16, 4);
             const uint32_t rd_base = get_read_ptr(CB_OUT_BF16);
             for (uint32_t lu = 0; lu < 4; ++lu) {
