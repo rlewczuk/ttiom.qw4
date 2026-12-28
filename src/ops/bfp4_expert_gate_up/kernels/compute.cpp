@@ -106,6 +106,7 @@ void kernel_main() {
     constexpr uint32_t KB = get_compile_time_arg_val(7);
     constexpr uint32_t NB = get_compile_time_arg_val(8);
     constexpr uint32_t SWIGLU_LIMIT_BITS = get_compile_time_arg_val(9);
+    constexpr uint32_t FAST_DRAM_8B = get_compile_time_arg_val(10);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_W_GATE, CB_OUT);
     sigmoid_tile_init<false>();
@@ -138,16 +139,34 @@ void kernel_main() {
         reconfig_data_format<SrcOrder::Reverse>(CB_X, CB_W_GATE);
         matmul_init(CB_X, CB_W_GATE, 0);
         for (uint32_t b = 0U; b < NB; ++b) {
-            const uint32_t k0 = b * KB;
+            const uint32_t k_base = b * KB;
             cb_wait_front(CB_W_GATE, KB);
-            for (uint32_t k = 0U; k < KB; ++k) {
-                matmul_tiles(CB_X, CB_W_GATE, k0 + k, k, 0);
+            if constexpr (FAST_DRAM_8B != 0U && KB >= 16U && (KB % 8U) == 0U) {
+                constexpr uint32_t kPagesPerBank = KB / 8U;
+                for (uint32_t k0 = 0U; k0 < 8U; ++k0) {
+                    for (uint32_t m = 0U; m < kPagesPerBank; ++m) {
+                        matmul_tiles(CB_X, CB_W_GATE, k_base + k0 + (m * 8U), (k0 * kPagesPerBank) + m, 0);
+                    }
+                }
+            } else {
+                for (uint32_t k = 0U; k < KB; ++k) {
+                    matmul_tiles(CB_X, CB_W_GATE, k_base + k, k, 0);
+                }
             }
             cb_pop_front(CB_W_GATE, KB);
 
             cb_wait_front(CB_W_UP, KB);
-            for (uint32_t k = 0U; k < KB; ++k) {
-                matmul_tiles(CB_X, CB_W_UP, k0 + k, k, 1);
+            if constexpr (FAST_DRAM_8B != 0U && KB >= 16U && (KB % 8U) == 0U) {
+                constexpr uint32_t kPagesPerBank = KB / 8U;
+                for (uint32_t k0 = 0U; k0 < 8U; ++k0) {
+                    for (uint32_t m = 0U; m < kPagesPerBank; ++m) {
+                        matmul_tiles(CB_X, CB_W_UP, k_base + k0 + (m * 8U), (k0 * kPagesPerBank) + m, 1);
+                    }
+                }
+            } else {
+                for (uint32_t k = 0U; k < KB; ++k) {
+                    matmul_tiles(CB_X, CB_W_UP, k_base + k, k, 1);
+                }
             }
             cb_pop_front(CB_W_UP, KB);
         }

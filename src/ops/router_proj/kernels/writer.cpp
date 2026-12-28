@@ -314,17 +314,40 @@ void kernel_main() {
             DeviceZoneScopedN("router_proj_sg_wr");
             const auto sg_acc = TensorAccessor(sg_args, sg_addr, FP32_TILE_BYTES);
             cb_wait_front(CB_OUT, 1);
-            noc_async_write_page(0, sg_acc, get_read_ptr(CB_OUT));
-            noc_async_write_barrier();
-            cb_pop_front(CB_OUT, 1);
+            const uint32_t out_ptr = get_read_ptr(CB_OUT);
 #ifdef ROUTER_PROJ_FUSE_TOPK
             if constexpr (SIGNAL_SHARED_GATE != 0U) {
-                const uint32_t sem_sg_addr = get_semaphore(SEM_SHARED_GATE);
-                for (uint32_t s = 0U; s < SHARED_CORES_COUNT; ++s) {
-                    const uint32_t sxy = get_common_arg_val<uint32_t>(NT + 8U + s);
-                    noc_semaphore_inc(get_noc_addr(sxy >> 16, sxy & 0xFFFFU, sem_sg_addr), 1U);
+                if (live_fast && raw_m_live != 0U) {
+                    const uint64_t sg_noc = sg_acc.get_noc_addr(0);
+                    noc_async_write(out_ptr, sg_noc, 256U);
+                    noc_async_write_barrier();
+                    const uint32_t sem_sg_addr = get_semaphore(SEM_SHARED_GATE);
+                    for (uint32_t s = 0U; s < SHARED_CORES_COUNT; ++s) {
+                        const uint32_t sxy = get_common_arg_val<uint32_t>(NT + 8U + s);
+                        noc_semaphore_inc(get_noc_addr(sxy >> 16, sxy & 0xFFFFU, sem_sg_addr), 1U);
+                    }
+                    noc_async_write(out_ptr + 256U, sg_noc + 256U, FP32_TILE_BYTES - 256U);
+                    noc_async_write_barrier();
+                    cb_pop_front(CB_OUT, 1);
+                } else {
+                    noc_async_write_page(0, sg_acc, out_ptr);
+                    noc_async_write_barrier();
+                    cb_pop_front(CB_OUT, 1);
+                    const uint32_t sem_sg_addr = get_semaphore(SEM_SHARED_GATE);
+                    for (uint32_t s = 0U; s < SHARED_CORES_COUNT; ++s) {
+                        const uint32_t sxy = get_common_arg_val<uint32_t>(NT + 8U + s);
+                        noc_semaphore_inc(get_noc_addr(sxy >> 16, sxy & 0xFFFFU, sem_sg_addr), 1U);
+                    }
                 }
+            } else {
+                noc_async_write_page(0, sg_acc, out_ptr);
+                noc_async_write_barrier();
+                cb_pop_front(CB_OUT, 1);
             }
+#else
+            noc_async_write_page(0, sg_acc, out_ptr);
+            noc_async_write_barrier();
+            cb_pop_front(CB_OUT, 1);
 #endif
         } else {
             const uint32_t c0xy = get_common_arg_val<uint32_t>(0);

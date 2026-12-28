@@ -17,8 +17,8 @@ constexpr uint16_t kPad = 0xFFFFU;
 template <uint32_t KB, uint32_t FAST_DRAM_8B, typename WAcc>
 inline void issue_w_block(const WAcc& w_acc, uint32_t w_addr, uint32_t block_base, uint32_t rot, uint32_t dst) {
     if constexpr (FAST_DRAM_8B != 0U && KB == 16U) {
-        // Pair k and k+8 (adjacent 576 B pages on the same DRAM bank) back-to-back for GDDR6 open-row hits,
-        // while staggering starting bank across cores/groups to balance all 8 banks.
+        // Coalesce k and k+8 (adjacent 576 B pages on the same DRAM bank) into a single 1,152 B read.
+        constexpr uint32_t kBurstBytes = 2U * kPageBytes;
         const uint32_t bank_base = block_base & 7U;
         const uint32_t page_row0 = block_base >> 3U;
         const uint32_t rot_b = rot & 7U;
@@ -28,8 +28,7 @@ inline void issue_w_block(const WAcc& w_acc, uint32_t w_addr, uint32_t block_bas
             const uint32_t bank_id = sum_b & 7U;
             const uint32_t row = page_row0 + (sum_b >> 3U);
             const uint64_t noc0 = get_noc_addr_from_bank_id<true>(bank_id, w_addr + (row * kPageBytes));
-            noc_async_read_one_packet(noc0, dst + (k0 * kPageBytes), kPageBytes);
-            noc_async_read_one_packet(noc0 + kPageBytes, dst + ((k0 + 8U) * kPageBytes), kPageBytes);
+            noc_async_read_one_packet(noc0, dst + (k0 * kBurstBytes), kBurstBytes);
         }
     } else {
         for (uint32_t j = 0; j < KB; ++j) {
@@ -94,20 +93,40 @@ void kernel_main() {
 
     DeviceZoneScopedN("bfp4_ed_read_w");
     const auto w_acc = TensorAccessor(w_args, w_addr, W_PAGE_BYTES);
-    // Core 0's BRISC drives h multicast, so core 0's NCRISC reads all active groups; cores 1..N-1 split even/odd
-    // groups across NCRISC (NOC_0) and BRISC (NOC_1) when NUM_CORES > 1.
+    // Core 0's BRISC drives h multicast, so core 0's NCRISC reads all active groups (batching pairs when NB == 1
+    // and col_count == 1 so CB_W write pointer starts at slot 0 and advances in even steps); cores 1..N-1 split
+    // even/odd across NCRISC (NOC_0) and BRISC (NOC_1) when NUM_CORES > 1.
     const uint32_t u_step = (cid == 0U) ? 1U : 2U;
+    constexpr uint32_t kBlockBytes = KB * kPageBytes;
     for (uint32_t col_pass = 0; col_pass < col_count; ++col_pass) {
         const uint32_t col = col_start + col_pass;
-        for (uint32_t u = 0; u < active; u += u_step) {
-            const uint32_t slot = slot_of[u];
-            const uint32_t col_base = (slot * SLOT_PAGES) + (col * KT);
-            const uint32_t rot = (bank_phase + u) % KB;
-            for (uint32_t b = 0; b < NB; ++b) {
-                cb_reserve_back(CB_W, KB);
-                issue_w_block<KB, FAST_DRAM_8B>(w_acc, w_addr, col_base + (b * KB), rot, get_write_ptr(CB_W));
+        if (cid == 0U && NB == 1U && col_count == 1U) {
+            for (uint32_t u = 0; u < active; u += 2U) {
+                const bool has_pair = (u + 1U < active);
+                const uint32_t n_slots = has_pair ? 2U : 1U;
+                cb_reserve_back(CB_W, n_slots * KB);
+                const uint32_t dst0 = get_write_ptr(CB_W);
+                const uint32_t col_base0 = (slot_of[u] * SLOT_PAGES) + (col * KT);
+                issue_w_block<KB, FAST_DRAM_8B>(w_acc, w_addr, col_base0, (bank_phase + u) % KB, dst0);
+                if (has_pair) {
+                    const uint32_t col_base1 = (slot_of[u + 1U] * SLOT_PAGES) + (col * KT);
+                    issue_w_block<KB, FAST_DRAM_8B>(
+                        w_acc, w_addr, col_base1, (bank_phase + u + 1U) % KB, dst0 + kBlockBytes);
+                }
                 noc_async_read_barrier();
-                cb_push_back(CB_W, KB);
+                cb_push_back(CB_W, n_slots * KB);
+            }
+        } else {
+            for (uint32_t u = 0; u < active; u += u_step) {
+                const uint32_t slot = slot_of[u];
+                const uint32_t col_base = (slot * SLOT_PAGES) + (col * KT);
+                const uint32_t rot = (bank_phase + u) % KB;
+                for (uint32_t b = 0; b < NB; ++b) {
+                    cb_reserve_back(CB_W, KB);
+                    issue_w_block<KB, FAST_DRAM_8B>(w_acc, w_addr, col_base + (b * KB), rot, get_write_ptr(CB_W));
+                    noc_async_read_barrier();
+                    cb_push_back(CB_W, KB);
+                }
             }
         }
     }

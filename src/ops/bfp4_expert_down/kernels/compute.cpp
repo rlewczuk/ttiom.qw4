@@ -27,6 +27,7 @@ void kernel_main() {
     constexpr uint32_t NT = get_compile_time_arg_val(8);
     constexpr uint32_t MAX_COLS = get_compile_time_arg_val(9);
     constexpr uint32_t CB_W1 = get_compile_time_arg_val(10);
+    constexpr uint32_t FAST_DRAM_8B = get_compile_time_arg_val(11);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_H, CB_W, CB_OUT);
     fill_tile_init();
@@ -73,8 +74,15 @@ void kernel_main() {
             for (uint32_t b = 0; b < NB; ++b) {
                 cb_wait_front(CB_H, KB);
                 cb_wait_front(cb_w, KB);
-                for (uint32_t k = 0; k < KB; ++k) {
-                    matmul_tiles(CB_H, cb_w, k, k, 1);
+                if constexpr (FAST_DRAM_8B != 0U && KB == 16U) {
+                    for (uint32_t k0 = 0; k0 < 8U; ++k0) {
+                        matmul_tiles(CB_H, cb_w, k0, k0 * 2U, 1);
+                        matmul_tiles(CB_H, cb_w, k0 + 8U, (k0 * 2U) + 1U, 1);
+                    }
+                } else {
+                    for (uint32_t k = 0; k < KB; ++k) {
+                        matmul_tiles(CB_H, cb_w, k, k, 1);
+                    }
                 }
                 cb_pop_front(cb_w, KB);
                 cb_pop_front(CB_H, KB);

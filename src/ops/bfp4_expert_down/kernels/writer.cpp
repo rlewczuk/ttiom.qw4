@@ -20,6 +20,7 @@ constexpr uint16_t kPad = 0xFFFFU;
 template <uint32_t KB, uint32_t FAST_DRAM_8B, typename WAcc>
 inline void issue_w_block(const WAcc& w_acc, uint32_t w_addr, uint32_t block_base, uint32_t rot, uint32_t dst) {
     if constexpr (FAST_DRAM_8B != 0U && KB == 16U) {
+        constexpr uint32_t kBurstBytes = 2U * kPageBytes;
         const uint32_t bank_base = block_base & 7U;
         const uint32_t page_row0 = block_base >> 3U;
         const uint32_t rot_b = rot & 7U;
@@ -29,8 +30,7 @@ inline void issue_w_block(const WAcc& w_acc, uint32_t w_addr, uint32_t block_bas
             const uint32_t bank_id = sum_b & 7U;
             const uint32_t row = page_row0 + (sum_b >> 3U);
             const uint64_t noc0 = get_noc_addr_from_bank_id<true>(bank_id, w_addr + (row * kPageBytes));
-            noc_async_read_one_packet(noc0, dst + (k0 * kPageBytes), kPageBytes);
-            noc_async_read_one_packet(noc0 + kPageBytes, dst + ((k0 + 8U) * kPageBytes), kPageBytes);
+            noc_async_read_one_packet(noc0, dst + (k0 * kBurstBytes), kBurstBytes);
         }
     } else {
         for (uint32_t j = 0; j < KB; ++j) {

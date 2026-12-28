@@ -467,6 +467,7 @@ struct Bfp4ExpertGateUpDeviceOperation {
                 plan.kb,
                 plan.nb,
                 attrs.swiglu_limit_bits,
+                fast_dram_8b ? 1U : 0U,
             };
             ComputeConfigDescriptor cc{
                 .math_fidelity = attrs.fidelity,

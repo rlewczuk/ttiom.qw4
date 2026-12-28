@@ -186,7 +186,9 @@ public:
             const auto m_live_cap = static_cast<std::uint32_t>(dense::fast_path_cap(variant));
             std::optional<dense::FastPathBindings> b = env_.moe->fast_path_bindings(layer, variant);
             if (b.has_value()) {
-                if (b->b_table.has_value()) {
+                // Fused RouterProjTopkWithShared runs only with fused expert_gate_up / bfp4_expert_gate_up, which
+                // strictly reads [0, m_live) rows of group_weights; standalone router_proj_topk clears unused rows.
+                if (b->b_table.has_value() && shared == nullptr) {
                     b->b_table->clear_unused_rows = true;
                 }
                 const ttnn::Tensor& input = env_.buffers.ffn_x_l1.has_value() ? *env_.buffers.ffn_x_l1 : x_;

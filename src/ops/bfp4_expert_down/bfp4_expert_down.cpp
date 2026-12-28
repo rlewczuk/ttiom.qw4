@@ -693,6 +693,7 @@ tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
         p.nt,
         p.max_cols_per_core,
         cb_w1,
+        fast_dram_8b ? 1U : 0U,
     };
     ComputeConfigDescriptor cc{
         .math_fidelity = cfg.fidelity,

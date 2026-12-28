@@ -199,11 +199,13 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* wgt_raw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wgt_raw_base);
 
     auto issue_w_up_block = [&](uint32_t slot, uint32_t c, uint32_t b) {
-        const uint32_t block_page = (slot * SLOT_PAGES) + (c * KT) + (b * KB);
         cb_reserve_back(CB_W_UP, KB);
         const uint32_t dst_base = get_write_ptr(CB_W_UP);
+        const uint32_t block_page = (slot * SLOT_PAGES) + (c * KT) + (b * KB);
         const uint32_t rot = ((cid + b + (BANKS >> 1U)) % BANKS) % KB;
-        if constexpr (FAST_DRAM_8B != 0U && KB == 16U) {
+        if constexpr (FAST_DRAM_8B != 0U && KB >= 16U && (KB % 8U) == 0U) {
+            constexpr uint32_t kPagesPerBank = KB / 8U;
+            constexpr uint32_t kBurstBytes = kPagesPerBank * kPageBytes;
             const uint32_t bank_base = block_page & 7U;
             const uint32_t page_row0 = block_page >> 3U;
             const uint32_t rot_b = rot & 7U;
@@ -213,8 +215,7 @@ void kernel_main() {
                 const uint32_t bank_id = sum_b & 7U;
                 const uint32_t row = page_row0 + (sum_b >> 3U);
                 const uint64_t noc0 = get_noc_addr_from_bank_id<true>(bank_id, w_up_addr + (row * kPageBytes));
-                noc_async_read_one_packet(noc0, dst_base + (k0 * kPageBytes), kPageBytes);
-                noc_async_read_one_packet(noc0 + kPageBytes, dst_base + ((k0 + 8U) * kPageBytes), kPageBytes);
+                noc_async_read_one_packet(noc0, dst_base + (k0 * kBurstBytes), kBurstBytes);
             }
         } else {
             for (uint32_t j = 0U; j < KB; ++j) {
@@ -347,11 +348,10 @@ void kernel_main() {
                 noc_semaphore_set_multicast_loopback_src(one_addr, mc_valid, NUM_CORES);
                 noc_async_write_barrier();
             } else if (count > 0U) {
-                // Non-sender cores prefetch up to 3 blocks of item 0 w_up on NOC_1 while waiting on x multicast
-                // (CB_W_UP has ring_w_slots >= 4 when NB >= 4, >= 2 otherwise).
+                // Non-sender cores prefetch item 0 w_up on NOC_1 while waiting on x multicast.
                 const uint32_t slot0 = raw_idx[group_of[start / NT]];
                 const uint32_t c0 = start % NT;
-                constexpr uint32_t kPushCap = (NB >= 4U) ? 3U : 0U;
+                constexpr uint32_t kPushCap = (NB >= 4U) ? 3U : ((NB >= 2U) ? 1U : 0U);
                 for (uint32_t pb = 0U; pb < kPushCap; ++pb) {
                     issue_w_up_block(slot0, c0, pb);
                     noc_async_read_barrier();
@@ -427,7 +427,9 @@ void kernel_main() {
         const uint32_t d_c = d_it % NT;
         cb_wait_front(CB_OUT, 1);
         write_h_tile(d_g, d_c, get_read_ptr(CB_OUT));
-        noc_async_writes_flushed();
+        if (count > CB_OUT_TILES) {
+            noc_async_writes_flushed();
+        }
         cb_pop_front(CB_OUT, 1);
         ++out_drained;
         wrote_any = true;
