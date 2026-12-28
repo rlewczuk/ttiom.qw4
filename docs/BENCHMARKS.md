@@ -5,8 +5,8 @@ Measured results of the Qwen4-35B-A3B engine and how to reproduce them. How to r
 ## Setup
 
 - Host: AMD Ryzen 9 9950X (16 cores), no swap, one Blackhole p150a on PCIe 4.0 x4, model files on NVMe SSD (`ttb1`: 60.4 GiB RAM, `ulimit -l` 56 GiB; `beha`: 186 GiB RAM, used in parallel for Long Gate, 512K soak, and non-regression runs).
-- Current benchmark build & packages (`FINAL-BENCH-GATE` Round 2, 2026-12-27; full report `docs/perf/exp/261226-INTEGRATION.md`):
-  - `src/ttiom.qw4`: clean `29080c2b1b9ec9744975ed48dab0e8b669dc68b0` (`29080c2b`) / `main@d8df13e5f984b078870e9d6029f92a471137b4ab` (`d8df13e5`, `ttiom_dirty` false).
+- Current benchmark build & packages (`015-QW4-PERF/R3-INTEGRATION`, 2026-12-28; full report `docs/perf/exp/261228-R3-INTEGRATION.md`):
+  - `src/ttiom.qw4`: clean `475b8ea5c55e4fd78c4896df498eb553a869b694` (`475b8ea5`, `ttiom_dirty` false).
   - `tt-metal` packages: `tt-metalium 0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo` and matching `tt-nn` (`RelWithDebInfo`, CMake `default` preset).
 - Primary Card File (`C3-GPTQ-v1`, Tier 2, signed off 2026-12-25): `/v/data1/models/qwen4-35b-a3b-card/qwen4-35b-a3b-c3-gptq-v1.card.gguf` (`41.06 GiB`, SHA-256 `725e55435190848c56451b51d606e108be42e56c7fd2c42290ad343499c77600`, `layout_version = 2`, 240K 2×-agentic Tensix-layout `bfp4_b` GPTQ routed experts, `BF16` `shared_expert`, fused `bfp8_b` bulk dense & `lm_head`, embedded `bfp4_native` MTP drafter).
 - Tier-1 reference portable GGUF (`$TTIOM_MODEL`, Numeric off): `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf` (`41.48 GiB`, SHA-256 `e64ad2bbc909b162769d85741e0a9dd1fec56d2eea714b893dbbdfa21e7f9545`, `ttiom-convert` `qwen4exp`, M2 GPTQ MXFP4 routed experts, BF16 dense weights); Variant C MTP: `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4-mtp.gguf` (`41.98 GiB`, SHA-256 `9aa00d46a8b17541773e73200be715fc713130f17ef3dcc7f4e227a7c8256ff5`).
@@ -16,53 +16,68 @@ Measured results of the Qwen4-35B-A3B engine and how to reproduce them. How to r
 - Quality is EVAL `default`: KL and top-1 agreement against Qwen4's fp32 Teacher (HF transformers) over 4,995 teacher-forced positions of `data/teacher/qwen4.ids.json`, paired against CEILING's four-part ceiling at ceiling precision (§ Qwen quality), and Long Gate (`ttiom-eval longgate --level full --class numeric`).
 - Prompts unless noted: `qwen4` speed prompts (`python/src/ttiom/eval/data/qwen4/`), `placement.profile.shipped_only=true`, an already loaded Host Cache, the defaults of `docs/engine.md` § Hardware defaults.
 
-## Current decode speed and quality (`015-QW4-PERF` final)
+## Current decode speed and quality (`015-QW4-PERF` Round 3)
 
-Measured on `ttb1` (headline Tier 1 & Tier 2 speeds, paired `abba`, `UD-Q4_K_XL`, Quickcheck) and `beha` (Full 500K Long Gate, 512K soak, `--spec 3`/C5/C7, `batch-speed`, Exactness) on clean `ttiom.qw4` `29080c2b` / `main@d8df13e5` (`tt-metalium 0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, `RelWithDebInfo`, `--cold --runs 3`, 256 decode steps; full report `docs/perf/exp/261226-INTEGRATION.md`). Every Tier 1 and Tier 2 run executes **1 unified decode trace `U`** (`replays = 1.00`, `readbacks = 1.00` / `0.5 KiB`, `writes = 2.01` / `25.8–26.0 KiB`, `40/40` Fast-path Layers, `10,240/10,240` Hot Experts, `100.0%` Hot picks, `cap_honoured = true`, `0` OOM kills).
+Measured on `ttb1` (headline Tier 1 & Tier 2 speeds, MTP 8K side-by-side, 1S 256K/500K MTP & coding, Reduced Long Gate MXFP4, `UD-Q4_K_XL`, 8K/256K stage profiles, Quickcheck) and `beha` (Full 500K Long Gate `C3-GPTQ-v1`, `spec-identity --spec 3`, 512K soak, MXFP4 `batch-speed`, C5/C7 spot-check, 2S/4S multi-session `C3-GPTQ-v1`) on clean `ttiom.qw4` `475b8ea5` (`tt-metalium 0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, `RelWithDebInfo`, `--cold --runs 3` for headline 1S rows, 256 decode steps; full report `docs/perf/exp/261228-R3-INTEGRATION.md`). Every Tier 1 and Tier 2 plain-decode run executes **1 unified decode trace `U`** (`replays = 1.00`, `readbacks = 1.00`, `writes = 2.01`, `40/40` Fast-path Layers, `10,240/10,240` Hot Experts, `100.0%` Hot picks, `cap_honoured = true`, `0` OOM kills).
 
-### Tier 1 (Portable MXFP4 GGUF, Numeric off) & Tier 2 (`C3-GPTQ-v1` Card File primary)
+### Tier 1 (Portable MXFP4 GGUF, Numeric off) & Tier 2 (`C3-GPTQ-v1` Card File primary, `--spec 0`)
 
 | Tier / Model | Context / Prompt | Decode median tok/s (p50 / p90 ms) | Hard Target (Soft) | Prefill tok/s | `replays` / `readbacks` / `writes` | `free_dram` | Peak RSS |
 |:--|:--|--:|:--|--:|--:|--:|--:|
-| **Tier 1** MXFP4 (`e64ad2bb…`) | 128K / 8K (`8,192`) | **51.95** (`19.25 / 19.33`) | ≥ 45 (`~55`) | 2,054.3 | `1.00 / 1.00 / 2.01` | 7,341.6 MiB | 17.6 GiB |
-| **Tier 1** MXFP4 (`e64ad2bb…`) | 256K / 260,096 | **50.47** (`19.81 / 19.90`) | ≥ 42 (`~50`) | 1,852.2 | `1.00 / 1.00 / 2.01` | 5,872.9 MiB | 18.7 GiB |
-| **Tier 1** MXFP4 (`e64ad2bb…`) | 512K / 522,240 | **49.00** (`20.42 / 20.50`) | ≥ 38 (`~45`) | 1,570.7 | `1.00 / 1.00 / 2.01` | **2,935.5 MiB** | 22.7 GiB |
-| **Tier 2** `C3-GPTQ-v1` (`725e5543…`) | 128K / 8K (`8,192`) | **75.00** (`13.33 / 13.43`) | ≥ 75 (`100`) | 1,854.9 | `1.00 / 1.00 / 2.01` | 7,566.0 MiB | 18.6 GiB |
-| **Tier 2** `C3-GPTQ-v1` (`725e5543…`) | 256K / 260,096 | **71.98** (`13.88 / 13.99`) | ≥ 68 (`90`) | 1,665.9 | `1.00 / 1.00 / 2.01` | 5,957.1 MiB | 18.6 GiB |
-| **Tier 2** `C3-GPTQ-v1` (`725e5543…`) | 512K / 522,240 | **69.16** (`14.45 / 14.53`) | ≥ 60 (`80`) | 1,430.6 | `1.00 / 1.00 / 2.01` | **2,739.2 MiB** | 20.5 GiB |
+| **Tier 1** MXFP4 (`e64ad2bb…`) | 128K / 8K (`8,192`) | **52.16** (`19.17 / 19.26`) | ≥ 45 (`~55`) | 2,056.8 | `1.00 / 1.00 / 2.01` | 7,341.7 MiB | 17.6 GiB |
+| **Tier 1** MXFP4 (`e64ad2bb…`) | 256K / 260,096 | **50.72** (`19.71 / 19.79`) | ≥ 42 (`~50`) | 1,852.3 | `1.00 / 1.00 / 2.01` | 5,873.0 MiB | 18.7 GiB |
+| **Tier 1** MXFP4 (`e64ad2bb…`) | 512K / 522,240 | **49.28** (`20.29 / 20.36`) | ≥ 38 (`~45`) | 1,571.3 | `1.00 / 1.00 / 2.01` | **2,935.6 MiB** | 22.0 GiB |
+| **Tier 2** `C3-GPTQ-v1` (`725e5543…`) | 128K / 8K (`8,192`) | **77.81** (`12.85 / 12.95`) | ≥ 75 (`100`) | 1,855.6 | `1.00 / 1.00 / 2.01` | 7,566.1 MiB | 18.5 GiB |
+| **Tier 2** `C3-GPTQ-v1` (`725e5543…`) | 256K / 260,096 | **74.80** (`13.36 / 13.46`) | ≥ 68 (`90`) | 1,665.8 | `1.00 / 1.00 / 2.01` | 5,957.2 MiB | 19.7 GiB |
+| **Tier 2** `C3-GPTQ-v1` (`725e5543…`) | 512K / 522,240 | **71.72** (`13.94 / 14.01`) | ≥ 60 (`80`) | 1,430.5 | `1.00 / 1.00 / 2.01` | **2,739.3 MiB** | 23.2 GiB |
 
-- **Trace region usage (`sessions = 1, spec = 0`):** `17.5 MiB` (`C3-GPTQ-v1`) / `21.9 MiB` (portable MXFP4) of `256.0 MiB`.
+- **Trace region usage (`sessions = 1, spec = 0`):** `16.4 MiB` (`C3-GPTQ-v1`) / `19.8 MiB` (portable MXFP4) of `256.0 MiB`.
 - **Cold load (`ttb1`, 8K `--cold --runs 3`):** `C3-GPTQ-v1` `startup_ms = 4,458.4 ms` + `cache_loaded_ms = 3,237.4 ms` = `7.70 s` (`2.02×` faster than portable MXFP4 `15.52 s`; `docs/perf/exp/261225-CARD-PRIMARY-SWITCH.md`).
 
-### Paired `abba` gain vs pre-Epic baseline (`85a1d0bb`, `ttb1`, 2 rounds `--cold`)
+### Side-by-side MTP (`--spec 3`) vs. plain (`--spec 0`): coding session & prose (8K, `ttb1`, `--cold --runs 3`)
 
-| Workload (Model, Context) | Arm A (`85a1d0bb`) | Arm B (`49b460f8`; R2 `29080c2b`) | `decode_tok_s_rate` Gain (Noise) | `prefill_tok_s` Gain (Noise) | `beyond_noise` |
-|:--|:--|:--|--:|--:|:--|
-| **MXFP4 8K** (128K ctx) | `22.63–22.65 tok/s` | `51.19–51.20` *(R2: `51.95`)* | **`+126.10%`** (`0.0009`) | **`+10.78%`** (`0.0006`) | **`true`** |
-| **MXFP4 256K** (256K ctx) | `20.97–21.01 tok/s` | `49.62–49.64` *(R2: `50.47`)* | **`+136.39%`** (`0.0011`) | **`+8.16%`** (`0.0003`) | **`true`** |
-| **`UD-Q4_K_XL` 8K** (128K ctx) | `19.32–19.35 tok/s` | `31.84–31.87 tok/s` | **`+64.79%`** (`0.0016`) | **`+8.09%`** (`0.0058`) | **`true`** |
+`ttiom-eval spec-identity --contexts 8192,32768,131072 --spec 3` passes **`9/9 IDENTICAL`** (`0` differences) on both `C3-GPTQ-v1` and `mxfp4-mtp`.
 
-### Non-regression (`--spec 3`, 2S/4S, prefill, TTFT), C3 vs C5/C7 MTP, and `UD-Q4_K_XL`
+| Model | Workload (8K Prompt) | Plain `--spec 0` Decode (Prefill) | **MTP `--spec 3` Decode (Prefill)** | Speedup | Mean Accepted Len | Per-Position Acceptance `[p1, p2, p3]` | Peak RSS |
+|:--|:--|--:|--:|--:|--:|:--|--:|
+| **`C3-GPTQ-v1`** | **Prose** (`speed-prompt.ids.json`) | `77.81 tok/s` (`1,855.6`) | **`111.99 tok/s`** (`1,840.6`) | **`+43.9%`** | **`3.00`** | `[96.5%, 68.2%, 35.7%]` | `18.6 GiB` |
+| **`C3-GPTQ-v1`** | **Coding session** (`coding-8k.ids.json`) | `78.15 tok/s` (`1,859.7`) | **`117.20 tok/s`** (`1,846.3`) | **`+50.0%`** | **`3.15`** | `[80.2%, 71.3%, 65.8%]` | `18.7 GiB` |
+| **`mxfp4-mtp`** | **Prose** (`speed-prompt.ids.json`) | `52.15 tok/s` (`2,061.5`) | **`64.27 tok/s`** (`2,041.9`) | **`+23.2%`** | `2.48` | `[83.5%, 48.0%, 16.7%]` | `17.6 GiB` |
+| **`mxfp4-mtp`** | **Coding session** (`coding-8k.ids.json`) | `52.32 tok/s` (`2,081.8`) | **`64.37 tok/s`** (`2,064.0`) | **`+23.0%`** | `2.50` | `[71.6%, 46.1%, 32.7%]` | `17.6 GiB` |
 
-| Workload | Host | `REBASELINE` (`85a1d0bb`) | Current | Delta vs `REBASELINE` | Notes |
+- **C3 vs C5 / C7 MTP (`beha`, `C3-GPTQ-v1`, 8K `--cold --runs 1`):** `--spec 3` (C3) stays decisively fastest on both prose (`111.99` vs `k=5` `72.32` / `k=7` `60.61 tok/s`) and coding (`117.20` vs `k=5` `87.34` [`mal 3.75`] / `k=7` `80.33 tok/s` [`mal 4.11`]). Even when coding positions 4–7 retain acceptance (`37.3% / 31.3%` at `k=5`, `23.0% / 11.7%` at `k=7`), `6` and `8` verify rows exceed the `m_live ≤ 4` fast-path trace bound.
+
+### Multi-session `C3-GPTQ-v1` (1, 2, 4 sessions up to 500K total tokens)
+
+1S cells measured on `ttb1` (`ttiom-eval speed`); 2S/4S cells measured on `beha` (`256` tokens/session, `100.0%` Hot share and `10,240/10,240` Hot Experts across all 24 cells).
+
+| Sessions × Prompt (Ctx / Sess) | Total Prompt | Workload | `--spec 0` Agg. tok/s (Per-Sess) | `--spec 3` Agg. tok/s (Per-Sess) | `--spec 3` Mean Acc. Len | `free_dram` (`--spec 0` / `3`) |
+|:--|--:|:--|--:|--:|--:|--:|
+| **1 × 8K** (128K) | 8,192 | Prose / Coding | `77.81 / 78.15` | **`111.99 / 117.20`** | `3.00 / 3.15` | `7,566 / 7,327 MiB` |
+| **1 × 256K** (256K) | 260,096 | Prose / Coding | `74.80 / 74.80` | **`79.75 / 79.71`** | `2.37 / 2.37` | `5,957 / 5,718 MiB` |
+| **1 × 500K** (512K) | 522,240 / 512,154 | Prose / Coding | `71.72 / 71.84` | **`90.30 / 78.35`** | `2.88 / 2.49` | `2,739 / 2,500 MiB` |
+| **2 × 8K** (64K) | 16,384 | Prose / Coding | **`123.00 / 123.57`** (`61.5 / 61.8`) | `108.67 / 108.89` (`54.3 / 54.5`) | `2.65` | `7,538 / 7,111 MiB` |
+| **2 × 128K** (128K) | 258,048 | Prose / Coding | **`118.18 / 119.31`** (`59.1 / 59.7`) | `94.12 / 94.29` (`47.1 / 47.2`) | `2.41` | `5,961 / 5,534 MiB` |
+| **2 × 250K** (256K) | 512,000 | Prose / Coding | **`115.70 / 115.82`** (`57.9 / 57.9`) | `92.12 / 92.32` (`46.1 / 46.2`) | `2.46` | `2,807 / 2,380 MiB` |
+| **4 × 8K** (32K) | 32,768 | Prose / Coding | **`179.92 / 180.66`** (`44.9 / 45.1`) | `154.15 / 154.19` (`34.9 / 34.9`) | `2.52` | `7,425 / 6,623 MiB` |
+| **4 × 64K** (64K) | 253,952 | Prose / Coding | `178.84 / 179.00` (`44.7 / 44.7`) | **`181.63 / 181.87`** (`45.8 / 45.9`) | `2.95` | `5,864 / 5,063 MiB` |
+| **4 × 125K** (128K) | 512,000 | Prose / Coding | **`172.41 / 172.52`** (`43.1 / 43.1`) | `167.43 / 167.66` (`44.0 / 44.1`) | `2.81` | **`2,743 / 1,941 MiB`** |
+
+### Non-regression (MXFP4 `batch-speed` 2S/4S, prefill, TTFT, `UD-Q4_K_XL`)
+
+| Workload | Host | `REBASELINE` (`85a1d0bb`) | Round 3 (`475b8ea5`) | Delta vs `REBASELINE` | Notes |
 |:--|:--|--:|--:|--:|:--|
-| **`--spec 3`** (`mxfp4-mtp`, 8K) | `beha` | `37.20 tok/s` | **`66.11 tok/s`** | **`+77.7%`** | prefill `1,970.8` (`+6.4%`), mean acc `2.59` |
-| **`--spec 3`** (`C3-GPTQ-v1`, 8K) | `beha` | — | **`95.33 tok/s`** | **`+27.1%`** vs `C3` `--spec 0` | mean acc `2.69`, `56.7%` draft acc (`[92.6%, 56.8%, 20.2%]`) |
-| **`batch-speed` 2S** (`--spec 0`, 2×4K) | `beha` | `39.07 tok/s` (TTFT `1.17 s`) | **`88.52 tok/s`** (TTFT `1.0 s`) | **`+126.6%`** (`−14.5%` TTFT) | per-session `44.26 tok/s`, 100% Hot |
-| **`batch-speed` 4S** (`--spec 0`, 4×4K) | `beha` | `65.50 tok/s` (TTFT `2.02 s`) | **`123.73 tok/s`** (TTFT `1.7 s`) | **`+88.9%`** (`−15.8%` TTFT) | per-session `30.92 tok/s`, 100% Hot |
-| **Prefill** (MXFP4 8K / 256K / 500K) | `ttb1` | `1,853.1 / 1,712.4 / 1,463.5` | **`2,054.3 / 1,852.2 / 1,570.7`** | **`+10.9% / +8.2% / +7.3%`** | TTFT `4.0 s / 140.4 s / 332.5 s` |
-| **`UD-Q4_K_XL` 8K** (`--spec 0`, NVMe) | `ttb1` | `19.34 tok/s` | **`31.84 tok/s`** | **`+64.6%`** | prefill `926.8` (`+8.1%`), `81` replays, `41` readbacks, `92.0%` Hot / `0%` Offline, `21.6 GiB` RSS |
-| **`UD-Q4_K_XL` 256K** (`--spec 0`, NVMe) | `ttb1` | `17.95 tok/s` | **`31.01 tok/s`** | **`+72.8%`** | prefill `893.8` (`+8.1%`), `81` replays, `41` readbacks, `86.9%` Hot / `0%` Offline, `24.4 GiB` RSS |
+| **`batch-speed` 2S** (MXFP4 `--spec 0`, 2×4K) | `beha` | `39.07 tok/s` (TTFT `1.17 s`) | **`90.45 tok/s`** (TTFT `1.0 s`) | **`+131.5%`** (`−14.5%` TTFT) | per-session `45.23 tok/s`, 100% Hot |
+| **`batch-speed` 4S** (MXFP4 `--spec 0`, 4×4K) | `beha` | `65.50 tok/s` (TTFT `2.02 s`) | **`125.35 tok/s`** (TTFT `1.7 s`) | **`+91.4%`** (`−15.8%` TTFT) | per-session `31.33 tok/s`, 100% Hot |
+| **Prefill** (MXFP4 8K / 256K / 500K) | `ttb1` | `1,853.1 / 1,712.4 / 1,463.5` | **`2,056.8 / 1,852.3 / 1,571.3`** | **`+11.0% / +8.2% / +7.4%`** | TTFT `3.98 s / 140.4 s / 332.4 s` |
+| **`UD-Q4_K_XL` 8K** (`--spec 0`, NVMe) | `ttb1` | `19.34 tok/s` | **`30.64 tok/s`** | **`+58.4%`** | prefill `930.6` (`+8.6%`), `81` replays, `41` readbacks, `0` fast layers, `7,358` slots, `21.6 GiB` RSS |
 
-- **C3 vs C5 / C7 MTP (`beha`, 8K `--cold --runs 3`):** `--spec 3` (C3) is decisively best on both `mxfp4-mtp` (`66.11 tok/s` vs `k=5` `32.07` / `k=7` `24.52 tok/s`) and `C3-GPTQ-v1` (`95.33 tok/s` vs `k=5` `67.22` / `k=7` `56.31 tok/s`). Draft positions 4–5 add only `5.3–7.8%` / `1.1–2.2%` acceptance and positions 6–7 add `0.0%`, while `k = 5` (`6` verify rows) and `k = 7` (`8` verify rows) exceed the `m_live <= 4` fast-path trace bound and drop throughput below `--spec 0`.
+### Full 500K Long Gate, Teacher KL / Top-1, and 512K Soak + Headroom
 
-### Full 500K Long Gate, Exactness, and 512K Soak + Headroom
-
-- **Full 500K Long Gate (`--level full --class numeric`):**
-  - **`C3-GPTQ-v1` (`beha`, `29080c2b`, baseline `6f1eb7b00447-725e5543`):** **`33/33` PASS** (`verdict: pass`, bit-exact `0.0` paired delta on every metric across Checks A–E, `0` QSA flips, max job `733.1 s ≤ 1,350 s`, peak RSS `30.73 GiB`).
-  - **Portable MXFP4 (`ttb1` & `beha`, `d8df13e5`, signed-off post-Epic baseline `71424c0d5836-e64ad2bb`):** **`20/20` PASS (`0.0` delta)** on reduced Long Gate with Teacher KL / top-1 / needles / 500K agentic parity vs pre-Epic `9fc39965225d-e64ad2bb` (`set` KL `0.09886` vs `0.10095`, top-1 `90.11%` vs `89.97%`, conf. top-1 `97.98%` vs `97.98%`, needles `51/72` facts & `11/18` chains vs `51/72` & `10/18`, agentic 500K `57.14%` vs `52.38%`).
-- **Exactness (`beha`, 8K portable MXFP4 vs `85a1d0bb`):** Exact-only (all Reordered/fused toggles off) and default Reordered-on (Numeric off) both match **`256/256` greedy tokens** and **`2,047/2,047` `score` positions** (`max |Δ logprob| = 0.0`).
-- **512K 1,000-token soak & headroom (`beha` `C3-GPTQ-v1` + `ttb1` MXFP4, `context_length=524,288`, `fill-522240.prompt.json`, `max_tokens=1,000`):** **PASS** — `67.31 tok/s` decode (`14.86 s` for 1,000 tokens; Round 2 500K speed `69.16 tok/s`), `10,240/10,240` Hot Experts (`40/40` Fast-path Layers), `0` placement/eviction/promotion/allocation-failure events; contiguous `device_memory.free_dram` headroom = **`2,739.2 MiB`** (`2.68 GiB`) on `C3-GPTQ-v1` and **`2,935.5 MiB`** (`2.87 GiB`) on portable MXFP4.
+- **Full 500K Long Gate (`--level full --class numeric`, `475b8ea5`):**
+  - **`C3-GPTQ-v1` (`beha`, baseline `6f1eb7b00447-725e5543`):** **`33/33` PASS** (`set` KL **`0.09304`**, top-1 **`89.55%`**, conf. top-1 **`98.01%`**, PPL `6.234`; `spans_all` KL **`0.27057`**, top-1 **`88.57%`**, conf. top-1 **`95.02%`**, PPL `77.673`; Check C **`66/72` facts & `15/18` chains**; Check D `100%` schema valid, 256K `opencode`/`omp` call-token KL `0.00699`/`0.00554`; Check E `0` flips, `0.0` GDN rel frob; max job `734.1 s ≤ 1,350 s`).
+  - **Portable MXFP4 (`ttb1`, baseline `71424c0d5836-e64ad2bb`):** **`20/20` PASS** on reduced Long Gate (`set` KL **`0.09886`**, top-1 **`90.11%`**, conf. top-1 **`97.98%`**, PPL `6.317`; `spans_all` KL `0.27980`, top-1 `88.54%`, conf. top-1 `95.11%`).
+- **512K 1,000-token soak & headroom (`beha` `C3-GPTQ-v1` + `ttb1` MXFP4, `context_length=524,288`, `fill-522240.prompt.json`, `max_tokens=1,000`):** **PASS** — **`71.01 tok/s`** decode (`1,000` tokens), `10,240/10,240` Hot Experts (`40/40` Fast-path Layers), `0` placement/eviction/promotion/allocation-failure events; contiguous `device_memory.free_dram` headroom = **`2,739.3 MiB`** (`2.68 GiB`) on `C3-GPTQ-v1` and **`2,935.6 MiB`** (`2.87 GiB`) on portable MXFP4.
 
 ## Historical: Card File primary switch (`015-QW4-PERF/CARD-FORMAT/CARD-PRIMARY-SWITCH`)
 

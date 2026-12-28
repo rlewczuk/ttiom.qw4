@@ -2371,23 +2371,25 @@ All other Numeric toggles remain runtime settings in `docs/engine.md` and stay *
 |:--|:--|--:|--:|--:|--:|--:|
 | `REBASELINE` (`85a1d0bb`) | Portable MXFP4 | `22.64` | `44.124 ms` | `4,702` | — | — |
 | Round 1: `CARD-PRIMARY-SWITCH` / `TIER2-PROFILE` (`fb4133f7`) | `C3-GPTQ-v1` | `56.87` | `17.369 ms` | `648` | **`+151.2%`** | `+151.2%` |
-| Round 2: `FINAL-BENCH-GATE` (`29080c2b` / `d8df13e5`) | **`C3-GPTQ-v1`** (Tier 2) | **`75.00`** | **`12.889 ms`** | **`457`** | **`+31.9%`** | **`+231.3%`** |
-| Round 2: `FINAL-BENCH-GATE` (`29080c2b` / `d8df13e5`) | **Portable MXFP4** (Tier 1) | **`51.95`** | — | — | — | **`+129.5%`** |
+| Round 2: `FINAL-BENCH-GATE` (`29080c2b` / `d8df13e5`) | `C3-GPTQ-v1` (Tier 2) | `75.00` | `12.889 ms` | `457` | **`+31.9%`** | `+231.3%` |
+| Round 2: `FINAL-BENCH-GATE` (`29080c2b` / `d8df13e5`) | Portable MXFP4 (Tier 1) | `51.95` | — | — | — | `+129.5%` |
+| Round 3: `R3-INTEGRATION` (`475b8ea5`) | **`C3-GPTQ-v1`** (Tier 2) | **`77.81`** | **`12.430 ms`** | **`457`** | **`+3.75%`** | **`+243.7%`** |
+| Round 3: `R3-INTEGRATION` (`475b8ea5`) | **Portable MXFP4** (Tier 1) | **`52.16`** | — | — | `+0.40%` | **`+130.4%`** |
 
-### Final 8K & 256K stage table (`C3-GPTQ-v1`, `ttb1`, `29080c2b`, 1 unified trace `U`, `--qsa-fused`)
+### Final 8K & 256K stage table (`C3-GPTQ-v1`, `ttb1`, `475b8ea5`, 1 unified trace `U`, `--qsa-fused`)
 
 | Stage / Group | Ops | 8K Device + Gap ms | 8K Total ms (Share) | 256K Total ms (Share) | Largest Remaining Op(s) |
 |:--|--:|--:|--:|--:|:--|
-| **GDN** (`gdn`) | 90 | `3.480 + 0.203` | **3.684** (27.8%) | **3.683** (26.4%) | `GdnProj` (`1.789 ms`), `GdnStep` (`1.190 ms` incl. `0.124 ms` gap), `gdn_out` (`0.703 ms`) |
-| **GR** (all 4 sites) | 162 | `2.887 + 0.299` | **3.186** (24.1%) | **3.184** (22.8%) | `GrRead` (`2.068 ms` incl. `0.181 ms` gap), `GrWriteNorm` (`1.117 ms`) |
-| **MoE** (`moe_hot` + `router`) | 120 | `2.703 + 0.083` | **2.786** (21.0%) | **2.782** (20.0%) | `RouterProjTopkWithShared` (`1.095 ms`), `Bfp4ExpertGateUp` (`1.043 ms`), `Bfp4ExpertDown` (`0.648 ms`) |
-| **QSA** (`qsa`) | 70 | `1.946 + 0.162` | **2.109** (15.9%) | **2.812** (20.2%) | `QsaAttentionGroups` (`0.620 ms`), `QsaProj` (`0.522 ms`), `QsaTopk` (`~0.35 → 0.751 ms`), `QsaScan` (`0.063 → 0.358 ms`) |
-| **head** (`head`) | 1 | `1.266 + 0.009` | **1.275** (9.6%) | **1.283** (9.2%) | `HeadTopk` (`bfp8 LoFi`, near DRAM roofline `~426 GB/s`) |
-| **other** (`engram, final_mix, embed, demb, dpos`) | 14 | `0.182 + 0.018` | **0.201** (1.5%) | **0.201** (1.4%) | `engram` (`0.123 ms`), `final_mix` (`0.031 ms`), `embed` (`0.029 ms`), `dpos` (`0.014 ms`), `demb` (`0.004 ms`) |
-| **Total (`U` backbone, 1 trace)** | **457** | **`12.465 + 0.775`** | **`13.240`** | **`13.945`** | Profiler-off step wall: **`12.889 ms`** (8K) / **`13.637 ms`** (256K) |
+| **GDN** (`gdn`) | 90 | `3.439 + 0.239` | **3.678** (29.1%) | **3.676** (27.6%) | `GdnProj` (`1.837 ms`), `GdnStep` (`1.175 ms` incl. `0.104 ms` gap), `gdn_out` (`0.666 ms`) |
+| **MoE** (`moe_hot` + `router`) | 120 | `2.607 + 0.175` | **2.782** (22.0%) | **2.778** (20.9%) | `RouterProjTopkWithShared` (`1.151 ms` incl. `0.128 ms` gap), `Bfp4ExpertGateUp` (`0.999 ms`), `Bfp4ExpertDown` (`0.632 ms`) |
+| **GR** (all 4 sites) | 162 | `2.561 + 0.156` | **2.717** (21.5%) | **2.724** (20.4%) | `GrRead` (`1.765 ms` incl. `0.104 ms` gap), `GrWriteNorm` (`0.931 ms`) |
+| **QSA** (`qsa`) | 70 | `1.945 + 0.078` | **2.023** (16.0%) | **2.675** (20.1%) | `QsaAttentionGroups` (`0.611 ms`), `QsaProj` (`0.517 ms`), `QsaTopk` (`0.338 → 0.722 ms`), `QsaScan` (`→ 0.330 ms`) |
+| **head** (`head`) | 1 | `1.267 + 0.000` | **1.267** (10.0%) | **1.275** (9.6%) | `HeadTopk` (`bfp8 LoFi`, near DRAM roofline `~426 GB/s`) |
+| **other** (`engram, final_mix, embed, demb, dpos`) | 14 | `0.181 + 0.010` | **0.190** (1.5%) | **0.191** (1.4%) | `engram` (`0.123 ms`), `embed` (`0.029 ms`), `final_mix` (`0.021 ms`), `dpos` (`0.013 ms`), `demb` (`0.004 ms`) |
+| **Total (`U` backbone, 1 trace)** | **457** | **`11.999 + 0.658`** | **`12.657`** | **`13.320`** | Profiler-off step wall: **`12.430 ms`** (8K) / **`13.093 ms`** (256K) |
 
 ### Stop-rule status
 
-- **Hard targets:** Both mandatory hard target tiers hold — **Tier 1** portable MXFP4 `51.95 / 50.47 / 49.00 tok/s` (≥ `45 / 42 / 38 tok/s`) and **Tier 2** `C3-GPTQ-v1` `75.00 / 71.98 / 69.16 tok/s` (≥ `75 / 68 / 60 tok/s`) — so the stop rule now applies.
-- **Status: NOT YET MET.** The stop rule triggers only when the last two rounds each gained `< 1%` at 8K or the user explicitly stops the Epic. Round 2 gained **`+31.9%`** at 8K (`≥ 1%`), so Round-3 follow-ups targeting the top four remaining stage-table costs (`GDN`, `GR`, `MoE`, `QSA`) are proposed unless the user explicitly stops `015-QW4-PERF`.
+- **Hard targets:** Both mandatory hard target tiers hold — **Tier 1** portable MXFP4 `52.16 / 50.72 / 49.28 tok/s` (≥ `45 / 42 / 38 tok/s`) and **Tier 2** `C3-GPTQ-v1` `77.81 / 74.80 / 71.72 tok/s` (≥ `75 / 68 / 60 tok/s`) — so the stop rule applies.
+- **Status: NOT YET MET.** The stop rule triggers only when the last two rounds each gained `< 1%` at 8K or the user explicitly stops the Epic. Round 3 gained **`+3.75%`** at 8K on `C3-GPTQ-v1` (`75.00 → 77.81 tok/s`, `≥ 1%`), so Round-4 follow-up candidates (`GdnProj`/`GdnStep`, `m_live > 4` MTP fast-path trace bound, `Router`/`MoE` gap & fusion, `GrRead`/`GrWriteNorm` adjacent fusion) are recorded in `docs/perf/exp/261228-R3-INTEGRATION.md` unless the user explicitly stops `015-QW4-PERF`.
 
