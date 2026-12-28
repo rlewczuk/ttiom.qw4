@@ -262,7 +262,7 @@ void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(la
 
 void Program::ffn_tail_fast(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(layer, hooks, /*fast=*/true); }
 
-bool Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks, bool run_dpos_at_0) {
+dense::RouterFastResult Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks, bool run_dpos_at_0) {
     if (layer == 0) {
         if (fast && env_.R == dense::kDecodeRows) {
             if (device_embedding_ != nullptr) {
@@ -308,21 +308,21 @@ bool Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks, b
         ZoneScopedN("ttiom.stage.gr_read_ffn");
         slots_.gr_read_ffn->run(layer);  // mid → ffn_x, ffn_x32, ffn_post
     }
-    bool shared_done = false;
+    dense::RouterFastResult fast_res{};
     {
         ZoneScopedN("ttiom.stage.router");
         if (fast) {
             if (auto sh = slots_.shared_expert->concurrent_shared(layer);
                 sh && hooks.moe_prefers_route_topk_shared(layer)) {
-                shared_done = slots_.router->run_fast(layer, &*sh);
+                fast_res = slots_.router->run_fast(layer, &*sh);
             } else {
-                (void)slots_.router->run_fast(layer);  // probs and route_topk, no staging copies
+                fast_res = slots_.router->run_fast(layer);  // probs and route_topk, no staging copies
             }
         } else {
             slots_.router->run(layer);  // staging = ffn_x ‖ probabilities
         }
     }
-    return shared_done;
+    return fast_res;
 }
 
 void Program::segment_a(int layer, dense::SegmentHooks& hooks) {
@@ -352,12 +352,12 @@ void Program::segment_ab(int layer, dense::SegmentHooks& hooks, int variant) {
     } restore{env_.live_rows_override, saved};
     env_.live_rows_override = dense::fast_path_cap(v);
     shape_.variant = v;
-    const bool shared_done = segment_prefix(layer, /*fast=*/true, hooks, /*run_dpos_at_0=*/v == 1);
+    const dense::RouterFastResult fast_res = segment_prefix(layer, /*fast=*/true, hooks, /*run_dpos_at_0=*/v == 1);
     shape_.variant = v;
-    if (shared_done) {
-        segment_b_hot(layer, hooks);
+    if (fast_res.shared_done) {
+        hooks.moe_hot(layer, nullptr, true, nullptr, fast_res.gate_up_done);
     } else {
-        segment_b(layer, hooks);
+        segment_b(layer, hooks, fast_res.gate_up_done);
     }
 }
 
@@ -368,13 +368,13 @@ void Program::segment_b_shared(int layer) {
 
 void Program::segment_b_hot(int layer, dense::SegmentHooks& hooks) { hooks.moe_hot(layer); }
 
-void Program::segment_b(int layer, dense::SegmentHooks& hooks) {
+void Program::segment_b(int layer, dense::SegmentHooks& hooks, bool skip_gate_up) {
     if (auto sh = slots_.shared_expert->concurrent_shared(layer); sh && hooks.moe_supports_concurrent_shared(layer)) {
-        hooks.moe_hot(layer, nullptr, true, &*sh);
+        hooks.moe_hot(layer, nullptr, true, &*sh, skip_gate_up);
         return;
     }
     segment_b_shared(layer);
-    segment_b_hot(layer, hooks);
+    hooks.moe_hot(layer, nullptr, true, nullptr, skip_gate_up);
 }
 
 void Program::ffn_tail_last(dense::SegmentHooks& hooks) { ffn_tail(last_, hooks); }

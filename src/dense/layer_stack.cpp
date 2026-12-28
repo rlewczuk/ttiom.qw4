@@ -1879,7 +1879,11 @@ bool SegmentHooks::moe_prefers_route_topk_shared(int layer) const {
 }
 
 void SegmentHooks::moe_hot(
-    int layer, const ttnn::Tensor* live_rows, bool allow_l1, const ConcurrentSharedExpert* shared_expert) {
+    int layer,
+    const ttnn::Tensor* live_rows,
+    bool allow_l1,
+    const ConcurrentSharedExpert* shared_expert,
+    bool skip_gate_up) {
     ZoneScopedN("ttiom.stage.moe_hot");
     const ttnn::Tensor* lr =
         live_rows != nullptr ? live_rows : (env_.R == kDecodeRows ? &program_.live_rows() : nullptr);
@@ -1902,7 +1906,8 @@ void SegmentHooks::moe_hot(
         .live_rows = lr,
         .x_l1 = x_l1,
         .out_l1 = out_l1,
-        .shared_expert = shared_expert});
+        .shared_expert = shared_expert,
+        .skip_gate_up = skip_gate_up});
 }
 
 const ttnn::Tensor* SegmentHooks::engram_rows(int layer) {

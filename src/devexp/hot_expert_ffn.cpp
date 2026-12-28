@@ -632,7 +632,8 @@ struct HotExpertFfn::State {
         ttnn::Tensor& out,
         int v,
         const ttnn::Tensor* live_rows,
-        const HotExpertFfn::SharedExpertInput* shared) {
+        const HotExpertFfn::SharedExpertInput* shared,
+        bool skip_gate_up = false) {
         if (v < 0 || v >= t.variants) {
             throw std::out_of_range(
                 std::string(kWho) + ": variant " + std::to_string(v) + " outside the layer's " +
@@ -712,16 +713,18 @@ struct HotExpertFfn::State {
                 const std::uint32_t m_live = live ? 1U : kTile;
                 const auto l1_it = h_l1_views.find(b.groups);
                 const ttnn::Tensor& h_tensor = (l1_it != h_l1_views.end()) ? l1_it->second : f.h;
-                ops::bfp4_expert_gate_up(
-                    x,
-                    slots.gate,
-                    slots.up,
-                    b.idx,
-                    b.group_weights,
-                    h_tensor,
-                    ops::Bfp4ExpertGateUpConfig{
-                        .swiglu_limit = shape.swiglu_limit, .fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
-                    live);
+                if (!skip_gate_up) {
+                    ops::bfp4_expert_gate_up(
+                        x,
+                        slots.gate,
+                        slots.up,
+                        b.idx,
+                        b.group_weights,
+                        h_tensor,
+                        ops::Bfp4ExpertGateUpConfig{
+                            .swiglu_limit = shape.swiglu_limit, .fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
+                        live);
+                }
                 if (shared != nullptr) {
                     ops::ExpertSharedScales shared_scales;
                     if (shared->w_gate_scales != nullptr) {
@@ -977,6 +980,28 @@ ops::RouteTopkBTable HotExpertFfn::compact_table(int layer, int variant) const {
         .clear_unused_rows = false};
 }
 
+std::optional<HotExpertFfn::Bfp4GateUpView> HotExpertFfn::bfp4_gate_up_view(
+    int layer, const SlotTensors& slots, int variant) const {
+    const State& s = *state_;
+    if (!s.fused_experts || !bfp4_native_hot(s.hot)) {
+        return std::nullopt;
+    }
+    const LayerTables& t = s.tables(layer);
+    if (t.slots == 0 || variant < 1 || variant >= t.variants) {
+        return std::nullopt;
+    }
+    const BucketTable& b = t.buckets[static_cast<std::size_t>(variant - 1)];
+    const FfnViews& f = s.views.at(b.groups);
+    const auto l1_it = s.h_l1_views.find(b.groups);
+    const ttnn::Tensor& h_tensor = (l1_it != s.h_l1_views.end()) ? l1_it->second : f.h;
+    return Bfp4GateUpView{
+        .w_gate = &slots.gate,
+        .w_up = &slots.up,
+        .h_out = &h_tensor,
+        .swiglu_limit = s.shape.swiglu_limit,
+    };
+}
+
 void HotExpertFfn::enqueue(
     int layer,
     const SlotTensors& slots,
@@ -985,7 +1010,8 @@ void HotExpertFfn::enqueue(
     int set,
     int variant,
     const ttnn::Tensor* live_rows,
-    const SharedExpertInput* shared) {
+    const SharedExpertInput* shared,
+    bool skip_gate_up) {
     const State& s = *state_;
     const auto R = static_cast<std::uint32_t>(rows_of(x));
     check_tensor(x, DataType::BFLOAT16, ttnn::Shape({1, 1, R, s.dim}), "x");
@@ -998,7 +1024,7 @@ void HotExpertFfn::enqueue(
         if (set != 0) {
             throw std::out_of_range(std::string(kWho) + ": the 32-row shape has table set 0 only");
         }
-        state_->enqueue_32(t, slots, x, out, variant, live_rows, shared);
+        state_->enqueue_32(t, slots, x, out, variant, live_rows, shared, skip_gate_up);
     } else {
         if (shared != nullptr) {
             throw std::logic_error(std::string(kWho) + ": concurrent Shared Expert is 32-row only");

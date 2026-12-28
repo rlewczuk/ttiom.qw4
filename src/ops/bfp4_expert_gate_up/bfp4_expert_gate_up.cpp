@@ -268,225 +268,20 @@ struct Bfp4ExpertGateUpDeviceOperation {
     struct MultiCore {
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*out*/) {
-            auto* dev = args.x.device();
-            const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*dev);
-            const std::uint32_t g = args.idx.logical_shape()[3];
-            const std::uint32_t k = args.x.logical_shape()[3];
-            const std::uint32_t n = args.h_out.logical_shape()[3];
-            const std::uint32_t kt = k / kBfp4ExpertGateUpTile;
-            const std::uint32_t nt = n / kBfp4ExpertGateUpTile;
-            const XShardInfo x_info = inspect_x_shard(args.x, kt);
-            const HOutShardInfo h_info = inspect_h_out_shard(args.h_out, g, nt);
-            const bool has_live = args.live_rows_table.has_value();
-            const bool live_is_dram =
-                has_live && args.live_rows_table->memory_config().buffer_type() == BufferType::DRAM;
-            const std::uint32_t live_page_bytes =
-                has_live ? static_cast<std::uint32_t>(args.live_rows_table->buffer()->aligned_page_size()) : 4U;
-
-            const Bfp4ExpertGateUpConfig cfg{
-                .swiglu_limit = std::bit_cast<float>(attrs.swiglu_limit_bits),
-                .fidelity = attrs.fidelity,
-                .m_live = has_live ? 1U : attrs.m_live,
-            };
-            const Bfp4ExpertGateUpPlan plan = plan_bfp4_expert_gate_up(g, k, n, dev_info, cfg, x_info.is_l1);
-            const CoreRangeSet& worker_crs = plan.worker_grid;
-            const McastInfo mcast = inspect_mcast_rect(dev, plan.rect_w, plan.rect_h);
-            const std::uint32_t slot_pages = plan.kt * plan.nt;
-
-            constexpr std::uint32_t cb_x = tt::CBIndex::c_0;
-            constexpr std::uint32_t cb_w_gate = tt::CBIndex::c_1;
-            constexpr std::uint32_t cb_w_up = tt::CBIndex::c_2;
-            constexpr std::uint32_t cb_wgt_tile = tt::CBIndex::c_3;
-            constexpr std::uint32_t cb_meta = tt::CBIndex::c_4;
-            constexpr std::uint32_t cb_idx_r = tt::CBIndex::c_5;
-            constexpr std::uint32_t cb_idx_w = tt::CBIndex::c_6;
-            constexpr std::uint32_t cb_wgt_raw = tt::CBIndex::c_7;
-            constexpr std::uint32_t cb_zero = tt::CBIndex::c_8;
-            constexpr std::uint32_t cb_out = tt::CBIndex::c_16;
-
-            ProgramDescriptor desc;
-            auto add_cb = [&](std::uint32_t index, tt::DataFormat fmt, std::uint32_t total_size, std::uint32_t page) {
-                desc.cbs.push_back(CBDescriptor{
-                    .total_size = total_size,
-                    .core_ranges = worker_crs,
-                    .format_descriptors = {{CBFormatDescriptor{
-                        .buffer_index = static_cast<std::uint8_t>(index),
-                        .data_format = fmt,
-                        .page_size = page,
-                        .tile = std::nullopt,
-                        .face_geometry = std::nullopt}}},
-                    .remote_format_descriptors = {},
-                });
-            };
-
-            const std::uint32_t idx_page_bytes = static_cast<std::uint32_t>(args.idx.buffer()->aligned_page_size());
-            const std::uint32_t w_slot_bytes = plan.kb * kBfp4ExpertGateUpPageBytes;
-            add_cb(cb_x, tt::DataFormat::Float16_b, plan.kt * kBf16TileBytes, kBf16TileBytes);
-            add_cb(cb_w_gate, tt::DataFormat::Bfp4_b, plan.ring_w_slots * w_slot_bytes, kBfp4ExpertGateUpPageBytes);
-            add_cb(cb_w_up, tt::DataFormat::Bfp4_b, plan.ring_w_slots * w_slot_bytes, kBfp4ExpertGateUpPageBytes);
-            add_cb(cb_wgt_tile, tt::DataFormat::Float32, plan.cb_wgt_tile_slots * kFp32TileBytes, kFp32TileBytes);
-            add_cb(cb_meta, tt::DataFormat::UInt32, kAlignBytes, kAlignBytes);
-            add_cb(cb_idx_r, tt::DataFormat::UInt32, 2U * idx_page_bytes, 2U * idx_page_bytes);
-            add_cb(
-                cb_idx_w,
-                tt::DataFormat::UInt32,
-                (3U * idx_page_bytes) + kAlignBytes,
-                (3U * idx_page_bytes) + kAlignBytes);
-            add_cb(cb_wgt_raw, tt::DataFormat::Float32, plan.wgt_raw_bytes, plan.wgt_raw_bytes);
-            add_cb(cb_zero, tt::DataFormat::Float16_b, kBf16TileBytes, kBf16TileBytes);
-            add_cb(cb_out, tt::DataFormat::Float16_b, plan.cb_out_tiles * kBf16TileBytes, kBf16TileBytes);
-
-            constexpr std::uint32_t sem_ready = 0U;
-            constexpr std::uint32_t sem_valid = 1U;
-            constexpr std::uint32_t sem_one = 2U;
-            desc.semaphores.push_back(
-                SemaphoreDescriptor{.id = sem_ready, .core_ranges = worker_crs, .initial_value = 0U});
-            desc.semaphores.push_back(
-                SemaphoreDescriptor{.id = sem_valid, .core_ranges = worker_crs, .initial_value = 0U});
-            desc.semaphores.push_back(
-                SemaphoreDescriptor{.id = sem_one, .core_ranges = worker_crs, .initial_value = 1U});
-
-            Buffer* x_buf = args.x.buffer();
-            Buffer* w_gate_buf = args.w_gate.buffer();
-            Buffer* w_up_buf = args.w_up.buffer();
-            Buffer* idx_buf = args.idx.buffer();
-            Buffer* wgt_buf = args.group_weights.buffer();
-            Buffer* h_out_buf = args.h_out.buffer();
-            Buffer* live_buf = has_live ? args.live_rows_table->buffer() : idx_buf;
-
-            const std::uint32_t w_gate_page_bytes = static_cast<std::uint32_t>(w_gate_buf->aligned_page_size());
-            const std::uint32_t w_up_page_bytes = static_cast<std::uint32_t>(w_up_buf->aligned_page_size());
-            const bool fast_dram_8b = (dev_info.banks == 8U) && (w_gate_page_bytes == kBfp4ExpertGateUpPageBytes) &&
-                                      (w_up_page_bytes == kBfp4ExpertGateUpPageBytes);
-
-            // NCRISC (NOC_0): w_gate reader.
-            KernelDescriptor reader;
-            reader.kernel_source = bfp4_expert_gate_up_kernels::reader;
-            reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            reader.core_ranges = worker_crs;
-            reader.compile_time_args = {
-                cb_w_gate,
-                cb_idx_r,
-                plan.g,
-                plan.kt,
-                plan.nt,
-                plan.kb,
-                plan.nb,
-                plan.banks,
-                plan.rect_w,
-                plan.total_cores,
-                idx_page_bytes,
-                slot_pages,
-                fast_dram_8b ? 1U : 0U,
-            };
-            TensorAccessorArgs(*w_gate_buf).append_to(reader.compile_time_args);
-            TensorAccessorArgs(*idx_buf).append_to(reader.compile_time_args);
-            reader.emplace_common_runtime_args({w_gate_buf, idx_buf});
-            reader.config = ReaderConfigDescriptor{};
-
-            const bool allow_half_live = has_live ? (plan.g > 32U) : (attrs.m_live > 4U && attrs.m_live <= 16U);
-            const std::string half_live_prefix =
-                allow_half_live ? "#define TTIOM_ALLOW_HALF_LIVE 1\n" : "#define TTIOM_ALLOW_HALF_LIVE 0\n";
-
-            // BRISC (NOC_1): x + group_weights multicast, pad zeroing, w_up reader, h_out writer.
-            KernelDescriptor writer;
-            writer.kernel_source = half_live_prefix + bfp4_expert_gate_up_kernels::writer;
-            writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            writer.core_ranges = worker_crs;
-            writer.compile_time_args = {
-                cb_x,
-                cb_w_up,
-                cb_wgt_tile,
-                cb_meta,
-                cb_idx_w,
-                cb_wgt_raw,
-                cb_zero,
-                cb_out,
-                plan.g,
-                plan.kt,
-                plan.nt,
-                plan.kb,
-                plan.nb,
-                plan.banks,
-                plan.rect_w,
-                plan.total_cores,
-                idx_page_bytes,
-                slot_pages,
-                plan.cb_out_tiles,
-                has_live ? 1U : attrs.m_live,
-                has_live ? 1U : 0U,
-                live_is_dram ? 1U : 0U,
-                live_page_bytes,
-                x_info.is_l1 ? 1U : 0U,
-                x_info.is_l1 ? x_info.tiles_per_shard : 1U,
-                mcast.use_mcast ? 1U : 0U,
-                mcast.sender_xy,
-                mcast.start_xy,
-                mcast.end_xy,
-                sem_ready,
-                sem_valid,
-                sem_one,
-                h_info.is_l1 ? 1U : 0U,
-                h_info.is_l1 ? h_info.grid_w : 1U,
-                h_info.is_l1 ? h_info.grid_h : 1U,
-                h_info.is_l1 ? h_info.shard_ht : 1U,
-                h_info.is_l1 ? h_info.shard_wt : 1U,
-                fast_dram_8b ? 1U : 0U,
-            };
-            TensorAccessorArgs(x_info.is_l1 ? *idx_buf : *x_buf).append_to(writer.compile_time_args);
-            TensorAccessorArgs(*w_up_buf).append_to(writer.compile_time_args);
-            TensorAccessorArgs(*idx_buf).append_to(writer.compile_time_args);
-            TensorAccessorArgs(*wgt_buf).append_to(writer.compile_time_args);
-            TensorAccessorArgs(h_info.is_l1 ? *idx_buf : *h_out_buf).append_to(writer.compile_time_args);
-            TensorAccessorArgs(*live_buf).append_to(writer.compile_time_args);
-            if (x_info.is_l1) {
-                for (const CoreCoord& c : x_info.shard_cores) {
-                    writer.compile_time_args.push_back(pack_xy(dev->worker_core_from_logical_core(c)));
-                }
-            }
-            if (h_info.is_l1) {
-                for (const std::uint32_t cx : h_info.col_x) {
-                    writer.compile_time_args.push_back(cx);
-                }
-                for (const std::uint32_t ry : h_info.row_y) {
-                    writer.compile_time_args.push_back(ry);
-                }
-            }
-            writer.emplace_common_runtime_args({x_buf, w_up_buf, idx_buf, wgt_buf, h_out_buf, live_buf});
-            writer.config = WriterConfigDescriptor{};
-
-            // TRISC: paired Bfp4_b matmul + local FP32 SwiGLU * w -> BF16 pack.
-            KernelDescriptor compute;
-            compute.kernel_source = half_live_prefix + bfp4_expert_gate_up_kernels::compute;
-            compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            compute.core_ranges = worker_crs;
-            compute.compile_time_args = {
-                cb_x,
-                cb_w_gate,
-                cb_w_up,
-                cb_wgt_tile,
-                cb_meta,
-                cb_out,
-                plan.kt,
-                plan.kb,
-                plan.nb,
-                attrs.swiglu_limit_bits,
-                fast_dram_8b ? 1U : 0U,
-            };
-            ComputeConfigDescriptor cc{
-                .math_fidelity = attrs.fidelity,
-                .fp32_dest_acc_en = true,
-                .unpack_to_dest_mode = {},
-                .math_approx_mode = false,
-            };
-            cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-            cc.unpack_to_dest_mode[cb_wgt_tile] = UnpackToDestMode::UnpackToDestFp32;
-            compute.config = cc;
-
-            desc.kernels.push_back(std::move(reader));
-            desc.kernels.push_back(std::move(writer));
-            desc.kernels.push_back(std::move(compute));
-            return desc;
+            return make_bfp4_expert_gate_up_descriptor(
+                args.x,
+                args.w_gate,
+                args.w_up,
+                args.idx,
+                args.group_weights,
+                args.h_out,
+                Bfp4ExpertGateUpConfig{
+                    .swiglu_limit = std::bit_cast<float>(attrs.swiglu_limit_bits),
+                    .fidelity = attrs.fidelity,
+                    .m_live = args.live_rows_table.has_value() ? 1U : attrs.m_live,
+                },
+                args.live_rows_table,
+                /*wait_router_sem=*/false);
         }
     };
     using program_factory_t = std::variant<MultiCore>;
@@ -632,6 +427,282 @@ struct Bfp4ExpertGateUpDeviceOperation {
 };
 
 }  // namespace
+
+tt::tt_metal::ProgramDescriptor make_bfp4_expert_gate_up_descriptor(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& w_gate,
+    const ttnn::Tensor& w_up,
+    const ttnn::Tensor& idx,
+    const ttnn::Tensor& group_weights,
+    const ttnn::Tensor& h_out,
+    const Bfp4ExpertGateUpConfig& cfg,
+    std::optional<ttnn::Tensor> live_rows_table,
+    bool wait_router_sem,
+    std::uint32_t router_r0_xy) {
+    Bfp4ExpertGateUpDeviceOperation::tensor_args_t args{
+        .x = x,
+        .w_gate = w_gate,
+        .w_up = w_up,
+        .idx = idx,
+        .group_weights = group_weights,
+        .h_out = h_out,
+        .live_rows_table = live_rows_table,
+    };
+    Bfp4ExpertGateUpDeviceOperation::validate_args(cfg, args);
+
+    auto* dev = x.device();
+    const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*dev);
+    const std::uint32_t g = idx.logical_shape()[3];
+    const std::uint32_t k = x.logical_shape()[3];
+    const std::uint32_t n = h_out.logical_shape()[3];
+    const std::uint32_t kt = k / kBfp4ExpertGateUpTile;
+    const std::uint32_t nt = n / kBfp4ExpertGateUpTile;
+    const XShardInfo x_info = inspect_x_shard(x, kt);
+    const HOutShardInfo h_info = inspect_h_out_shard(h_out, g, nt);
+    const bool has_live = live_rows_table.has_value();
+    const bool live_is_dram = has_live && live_rows_table->memory_config().buffer_type() == BufferType::DRAM;
+    const std::uint32_t live_page_bytes =
+        has_live ? static_cast<std::uint32_t>(live_rows_table->buffer()->aligned_page_size()) : 4U;
+
+    const Bfp4ExpertGateUpConfig eff_cfg{
+        .swiglu_limit = cfg.swiglu_limit,
+        .fidelity = cfg.fidelity,
+        .m_live = has_live ? 1U : cfg.m_live,
+    };
+    const Bfp4ExpertGateUpPlan plan = plan_bfp4_expert_gate_up(g, k, n, dev_info, eff_cfg, x_info.is_l1);
+    const CoreRangeSet& worker_crs = plan.worker_grid;
+    const McastInfo mcast = inspect_mcast_rect(dev, plan.rect_w, plan.rect_h);
+    const std::uint32_t slot_pages = plan.kt * plan.nt;
+    const std::uint32_t swiglu_limit_bits =
+        (cfg.swiglu_limit == 0.0f) ? 0U : std::bit_cast<std::uint32_t>(cfg.swiglu_limit);
+
+    constexpr std::uint32_t cb_x = tt::CBIndex::c_0;
+    constexpr std::uint32_t cb_w_gate = tt::CBIndex::c_1;
+    constexpr std::uint32_t cb_w_up = tt::CBIndex::c_2;
+    constexpr std::uint32_t cb_wgt_tile = tt::CBIndex::c_3;
+    constexpr std::uint32_t cb_meta = tt::CBIndex::c_4;
+    constexpr std::uint32_t cb_idx_r = tt::CBIndex::c_5;
+    constexpr std::uint32_t cb_idx_w = tt::CBIndex::c_6;
+    constexpr std::uint32_t cb_wgt_raw = tt::CBIndex::c_7;
+    constexpr std::uint32_t cb_zero = tt::CBIndex::c_8;
+    constexpr std::uint32_t cb_out = tt::CBIndex::c_16;
+
+    ProgramDescriptor desc;
+    auto add_cb = [&](std::uint32_t index, tt::DataFormat fmt, std::uint32_t total_size, std::uint32_t page) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = total_size,
+            .core_ranges = worker_crs,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<std::uint8_t>(index),
+                .data_format = fmt,
+                .page_size = page,
+                .tile = std::nullopt,
+                .face_geometry = std::nullopt}}},
+            .remote_format_descriptors = {},
+        });
+    };
+
+    const std::uint32_t idx_page_bytes = static_cast<std::uint32_t>(idx.buffer()->aligned_page_size());
+    const std::uint32_t w_slot_bytes = plan.kb * kBfp4ExpertGateUpPageBytes;
+    add_cb(cb_x, tt::DataFormat::Float16_b, plan.kt * kBf16TileBytes, kBf16TileBytes);
+    add_cb(cb_w_gate, tt::DataFormat::Bfp4_b, plan.ring_w_slots * w_slot_bytes, kBfp4ExpertGateUpPageBytes);
+    add_cb(cb_w_up, tt::DataFormat::Bfp4_b, plan.ring_w_slots * w_slot_bytes, kBfp4ExpertGateUpPageBytes);
+    add_cb(cb_wgt_tile, tt::DataFormat::Float32, plan.cb_wgt_tile_slots * kFp32TileBytes, kFp32TileBytes);
+    add_cb(cb_meta, tt::DataFormat::UInt32, kAlignBytes, kAlignBytes);
+    add_cb(cb_idx_r, tt::DataFormat::UInt32, 2U * idx_page_bytes, 2U * idx_page_bytes);
+    add_cb(cb_idx_w, tt::DataFormat::UInt32, (3U * idx_page_bytes) + kAlignBytes, (3U * idx_page_bytes) + kAlignBytes);
+    add_cb(cb_wgt_raw, tt::DataFormat::Float32, plan.wgt_raw_bytes, plan.wgt_raw_bytes);
+    add_cb(cb_zero, tt::DataFormat::Float16_b, kBf16TileBytes, kBf16TileBytes);
+    add_cb(cb_out, tt::DataFormat::Float16_b, plan.cb_out_tiles * kBf16TileBytes, kBf16TileBytes);
+
+    constexpr std::uint32_t sem_ready = 0U;
+    constexpr std::uint32_t sem_valid = 1U;
+    constexpr std::uint32_t sem_one = 2U;
+    constexpr std::uint32_t sem_router_w = kBfp4ExpertGateUpRouterSem;
+    constexpr std::uint32_t sem_router_r = kBfp4ExpertGateUpRouterSem + 1U;
+    desc.semaphores.push_back(SemaphoreDescriptor{.id = sem_ready, .core_ranges = worker_crs, .initial_value = 0U});
+    desc.semaphores.push_back(SemaphoreDescriptor{.id = sem_valid, .core_ranges = worker_crs, .initial_value = 0U});
+    desc.semaphores.push_back(SemaphoreDescriptor{.id = sem_one, .core_ranges = worker_crs, .initial_value = 1U});
+    if (wait_router_sem) {
+        desc.semaphores.push_back(
+            SemaphoreDescriptor{.id = sem_router_w, .core_ranges = worker_crs, .initial_value = 0U});
+        desc.semaphores.push_back(
+            SemaphoreDescriptor{.id = sem_router_r, .core_ranges = worker_crs, .initial_value = 0U});
+    }
+
+    Buffer* x_buf = x.buffer();
+    Buffer* w_gate_buf = w_gate.buffer();
+    Buffer* w_up_buf = w_up.buffer();
+    Buffer* idx_buf = idx.buffer();
+    Buffer* wgt_buf = group_weights.buffer();
+    Buffer* h_out_buf = h_out.buffer();
+    Buffer* live_buf = has_live ? live_rows_table->buffer() : idx_buf;
+
+    const std::uint32_t w_gate_page_bytes = static_cast<std::uint32_t>(w_gate_buf->aligned_page_size());
+    const std::uint32_t w_up_page_bytes = static_cast<std::uint32_t>(w_up_buf->aligned_page_size());
+    const bool fast_dram_8b = (dev_info.banks == 8U) && (w_gate_page_bytes == kBfp4ExpertGateUpPageBytes) &&
+                              (w_up_page_bytes == kBfp4ExpertGateUpPageBytes);
+
+    // NCRISC (NOC_0): w_gate reader.
+    KernelDescriptor reader;
+    reader.kernel_source = bfp4_expert_gate_up_kernels::reader;
+    reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    reader.core_ranges = worker_crs;
+    reader.compile_time_args = {
+        cb_w_gate,
+        cb_idx_r,
+        plan.g,
+        plan.kt,
+        plan.nt,
+        plan.kb,
+        plan.nb,
+        plan.banks,
+        plan.rect_w,
+        plan.total_cores,
+        idx_page_bytes,
+        slot_pages,
+        fast_dram_8b ? 1U : 0U,
+        wait_router_sem ? 1U : 0U,
+        sem_router_r,
+    };
+    TensorAccessorArgs(*w_gate_buf).append_to(reader.compile_time_args);
+    TensorAccessorArgs(*idx_buf).append_to(reader.compile_time_args);
+    reader.emplace_common_runtime_args({w_gate_buf, idx_buf});
+    reader.config = ReaderConfigDescriptor{};
+
+    const bool allow_half_live = has_live ? (plan.g > 32U) : (cfg.m_live > 4U && cfg.m_live <= 16U);
+    const std::string half_live_prefix =
+        allow_half_live ? "#define TTIOM_ALLOW_HALF_LIVE 1\n" : "#define TTIOM_ALLOW_HALF_LIVE 0\n";
+
+    // BRISC (NOC_1): x + group_weights multicast, pad zeroing, w_up reader, h_out writer.
+    KernelDescriptor writer;
+    writer.kernel_source = half_live_prefix + bfp4_expert_gate_up_kernels::writer;
+    writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    writer.core_ranges = worker_crs;
+    writer.compile_time_args = {
+        cb_x,
+        cb_w_up,
+        cb_wgt_tile,
+        cb_meta,
+        cb_idx_w,
+        cb_wgt_raw,
+        cb_zero,
+        cb_out,
+        plan.g,
+        plan.kt,
+        plan.nt,
+        plan.kb,
+        plan.nb,
+        plan.banks,
+        plan.rect_w,
+        plan.total_cores,
+        idx_page_bytes,
+        slot_pages,
+        plan.cb_out_tiles,
+        eff_cfg.m_live,
+        has_live ? 1U : 0U,
+        live_is_dram ? 1U : 0U,
+        live_page_bytes,
+        x_info.is_l1 ? 1U : 0U,
+        x_info.is_l1 ? x_info.tiles_per_shard : 1U,
+        mcast.use_mcast ? 1U : 0U,
+        mcast.sender_xy,
+        mcast.start_xy,
+        mcast.end_xy,
+        sem_ready,
+        sem_valid,
+        sem_one,
+        h_info.is_l1 ? 1U : 0U,
+        h_info.is_l1 ? h_info.grid_w : 1U,
+        h_info.is_l1 ? h_info.grid_h : 1U,
+        h_info.is_l1 ? h_info.shard_ht : 1U,
+        h_info.is_l1 ? h_info.shard_wt : 1U,
+        fast_dram_8b ? 1U : 0U,
+        wait_router_sem ? 1U : 0U,
+        sem_router_w,
+        sem_router_r,
+        cb_idx_r,
+        router_r0_xy,
+    };
+    TensorAccessorArgs(x_info.is_l1 ? *idx_buf : *x_buf).append_to(writer.compile_time_args);
+    TensorAccessorArgs(*w_up_buf).append_to(writer.compile_time_args);
+    TensorAccessorArgs(*idx_buf).append_to(writer.compile_time_args);
+    TensorAccessorArgs(*wgt_buf).append_to(writer.compile_time_args);
+    TensorAccessorArgs(h_info.is_l1 ? *idx_buf : *h_out_buf).append_to(writer.compile_time_args);
+    TensorAccessorArgs(*live_buf).append_to(writer.compile_time_args);
+    if (x_info.is_l1) {
+        for (const CoreCoord& c : x_info.shard_cores) {
+            writer.compile_time_args.push_back(pack_xy(dev->worker_core_from_logical_core(c)));
+        }
+    }
+    if (h_info.is_l1) {
+        for (const std::uint32_t cx : h_info.col_x) {
+            writer.compile_time_args.push_back(cx);
+        }
+        for (const std::uint32_t ry : h_info.row_y) {
+            writer.compile_time_args.push_back(ry);
+        }
+    }
+    writer.emplace_common_runtime_args({x_buf, w_up_buf, idx_buf, wgt_buf, h_out_buf, live_buf});
+    writer.config = WriterConfigDescriptor{};
+
+    // TRISC: paired Bfp4_b matmul + local FP32 SwiGLU * w -> BF16 pack.
+    KernelDescriptor compute;
+    compute.kernel_source = half_live_prefix + bfp4_expert_gate_up_kernels::compute;
+    compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+    compute.core_ranges = worker_crs;
+    compute.compile_time_args = {
+        cb_x,
+        cb_w_gate,
+        cb_w_up,
+        cb_wgt_tile,
+        cb_meta,
+        cb_out,
+        plan.kt,
+        plan.kb,
+        plan.nb,
+        swiglu_limit_bits,
+        fast_dram_8b ? 1U : 0U,
+    };
+    ComputeConfigDescriptor cc{
+        .math_fidelity = cfg.fidelity,
+        .fp32_dest_acc_en = true,
+        .unpack_to_dest_mode = {},
+        .math_approx_mode = false,
+    };
+    cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    cc.unpack_to_dest_mode[cb_wgt_tile] = UnpackToDestMode::UnpackToDestFp32;
+    compute.config = cc;
+
+    desc.kernels.push_back(std::move(reader));
+    desc.kernels.push_back(std::move(writer));
+    desc.kernels.push_back(std::move(compute));
+    return desc;
+}
+
+void override_bfp4_expert_gate_up_runtime_args(
+    tt::tt_metal::Program& program,
+    tt::tt_metal::KernelHandle reader_kernel_idx,
+    tt::tt_metal::KernelHandle writer_kernel_idx,
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& w_gate,
+    const ttnn::Tensor& w_up,
+    const ttnn::Tensor& idx,
+    const ttnn::Tensor& group_weights,
+    const ttnn::Tensor& h_out,
+    const std::optional<ttnn::Tensor>& live_rows_table) {
+    auto& rd_c = GetCommonRuntimeArgs(program, reader_kernel_idx);
+    rd_c[0] = w_gate.buffer()->address();
+    rd_c[1] = idx.buffer()->address();
+
+    auto& wr_c = GetCommonRuntimeArgs(program, writer_kernel_idx);
+    wr_c[0] = x.buffer()->address();
+    wr_c[1] = w_up.buffer()->address();
+    wr_c[2] = idx.buffer()->address();
+    wr_c[3] = group_weights.buffer()->address();
+    wr_c[4] = h_out.buffer()->address();
+    wr_c[5] = live_rows_table.has_value() ? live_rows_table->buffer()->address() : idx.buffer()->address();
+}
 
 void bfp4_expert_gate_up(
     const ttnn::Tensor& x,

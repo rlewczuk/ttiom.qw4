@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -150,8 +151,39 @@ std::uint32_t topk_scratch_cb_bytes(std::uint32_t m_live_cap, bool has_b_tables,
         bytes += topk_round_up(kTopkMaxMLiveCap * kTopkK, align);
         bytes += topk_round_up(m_live_cap * kTopkK * 64U, align);
         bytes += kTopkFp32TileBytes;
+        bytes += topk_round_up(512U, align);  // L1 handoff wgt_raw staging (up to 32 groups x 4 rows x 4 B)
     }
     return bytes + align;
+}
+
+struct RectInfo {
+    bool is_rect = false;
+    std::uint32_t x0 = 0U;
+    std::uint32_t y0 = 0U;
+    std::uint32_t w = 1U;
+};
+
+RectInfo detect_row_major_rect(const std::vector<CoreCoord>& cores) {
+    if (cores.empty()) {
+        return {};
+    }
+    const std::uint32_t x0 = static_cast<std::uint32_t>(cores[0].x);
+    const std::uint32_t y0 = static_cast<std::uint32_t>(cores[0].y);
+    std::uint32_t w = 1U;
+    while (w < cores.size() && cores[w].y == y0 && cores[w].x == x0 + w) {
+        ++w;
+    }
+    if (cores.size() % w != 0U) {
+        return {};
+    }
+    for (std::size_t cid = 0U; cid < cores.size(); ++cid) {
+        const std::uint32_t ex = x0 + static_cast<std::uint32_t>(cid % w);
+        const std::uint32_t ey = y0 + static_cast<std::uint32_t>(cid / w);
+        if (cores[cid].x != ex || cores[cid].y != ey) {
+            return {};
+        }
+    }
+    return RectInfo{.is_rect = true, .x0 = x0, .y0 = y0, .w = w};
 }
 
 // Selects a single 2x8 contiguous rectangle of 16 cores (1 CoreRange) at columns [x0, x0+1], y=0..7 when it fits
@@ -169,16 +201,44 @@ std::optional<std::vector<CoreCoord>> try_rect_16c(const DenseStreamDeviceInfo& 
     return cores;
 }
 
+// Selects a single 8x2 contiguous rectangle of 16 cores (1 CoreRange) at x=0..7, y=[y0, y0+1] when it fits
+// (disjoint from 8x8 bfp4_expert_gate_up at x=0..7, y=0..7 and 2x8 expert_shared at x=8..9, y=0..7).
+std::optional<std::vector<CoreCoord>> try_rect_8x2_16c(const DenseStreamDeviceInfo& dev_info, std::size_t y0) {
+    if (dev_info.grid_x < 8U || y0 + 1U >= dev_info.grid_y) {
+        return std::nullopt;
+    }
+    std::vector<CoreCoord> cores;
+    cores.reserve(16U);
+    for (std::size_t y = y0; y < y0 + 2U; ++y) {
+        for (std::size_t x = 0U; x < 8U; ++x) {
+            cores.emplace_back(x, y);
+        }
+    }
+    return cores;
+}
+
+enum class RouterRectMode : std::uint8_t {
+    None = 0,
+    Rect2x8AtX2 = 1,
+    Rect8x2AtY8 = 2,
+};
+
 RouterProjPlan plan_router_proj_with_rect(
     std::uint32_t k,
     const DenseStreamDeviceInfo& info,
     const RouterProjConfig& pcfg,
     ttnn::DataType w_dtype,
     ttnn::DataType out_dtype,
-    bool use_rect) {
+    RouterRectMode rect_mode) {
     RouterProjPlan p = plan_router_proj(k, kRouterProjN, info, pcfg, w_dtype, out_dtype);
-    if (use_rect && p.total_cores == 16U) {
-        if (auto rect = try_rect_16c(info, 2U); rect.has_value()) {
+    if (p.total_cores == 16U) {
+        std::optional<std::vector<CoreCoord>> rect;
+        if (rect_mode == RouterRectMode::Rect2x8AtX2) {
+            rect = try_rect_16c(info, 2U);
+        } else if (rect_mode == RouterRectMode::Rect8x2AtY8) {
+            rect = try_rect_8x2_16c(info, 8U);
+        }
+        if (rect.has_value()) {
             p.cores = std::move(*rect);
             for (std::uint32_t ni = 0U; ni < p.nt; ++ni) {
                 p.reducer_cores[ni] = p.cores[ni];
@@ -193,7 +253,7 @@ struct RouterProjBaseInputs {
     std::uint32_t fallback_m_live = 1U;
     std::optional<WeightFormat> weight_format = std::nullopt;
     std::uint32_t k = kRouterProjK;
-    bool use_rect_cores = false;
+    RouterRectMode rect_mode = RouterRectMode::None;
     const Tensor* x = nullptr;
     const Tensor* w_packed = nullptr;
     const Tensor* probs_out = nullptr;
@@ -215,6 +275,11 @@ struct RouterProjTopkFusedInputs {
     const Tensor* idx = nullptr;
     const Tensor* group_weights = nullptr;
     const std::vector<CoreCoord>* signal_shared_cores = nullptr;
+    bool signal_gate_up = false;
+    bool gate_up_use_mcast = false;
+    std::uint32_t gate_up_mcast_start_xy = 0U;
+    std::uint32_t gate_up_mcast_end_xy = 0U;
+    const std::vector<CoreCoord>* gate_up_cores = nullptr;
 };
 
 ProgramDescriptor build_router_proj_descriptor(
@@ -228,7 +293,7 @@ ProgramDescriptor build_router_proj_descriptor(
     };
     const ttnn::DataType out_dtype = base.probs_out != nullptr ? base.probs_out->dtype() : ttnn::DataType::FLOAT32;
     const RouterProjPlan p =
-        plan_router_proj_with_rect(base.k, info, cfg, base.w_packed->dtype(), out_dtype, base.use_rect_cores);
+        plan_router_proj_with_rect(base.k, info, cfg, base.w_packed->dtype(), out_dtype, base.rect_mode);
     const XShardInfo x_info = inspect_x(*base.x, p);
 
     const CoreRangeSet worker_crs = detail::cores_to_range_set(p.cores).merge_ranges();
@@ -329,19 +394,51 @@ ProgramDescriptor build_router_proj_descriptor(
     if (topk != nullptr) {
         desc.semaphores.push_back(
             SemaphoreDescriptor{.id = sem_topk_gather, .core_ranges = worker_crs, .initial_value = 0});
+        if (topk->signal_gate_up && topk->gate_up_use_mcast) {
+            for (const std::uint32_t sid : {6U, 7U, 8U, 9U}) {
+                desc.semaphores.push_back(
+                    SemaphoreDescriptor{.id = sid, .core_ranges = worker_crs, .initial_value = 0});
+            }
+        }
     }
+
+    const RectInfo rect = detect_row_major_rect(p.cores);
 
     // Kernel 0: NCRISC (NOC_0) worker-contiguous K-sharded DRAM weight reader.
     KernelDescriptor reader;
     reader.kernel_source = router_proj_kernels::reader;
     reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     reader.core_ranges = worker_crs;
-    reader.compile_time_args = {cb_w, p.ns, p.sbw, p.kt_per_worker, w_tile};
+    reader.compile_time_args = {
+        cb_w,
+        p.ns,
+        p.sbw,
+        p.kt_per_worker,
+        w_tile,
+        p.cores_per_bank,
+        p.nt,
+        rect.is_rect ? 1U : 0U,
+        rect.x0,
+        rect.y0,
+        rect.w,
+    };
+    reader.emplace_common_runtime_args({base.w_packed->buffer()});
     reader.config = ReaderConfigDescriptor{};
 
     const bool allow_half_live = (topk == nullptr) ? true : (topk->m_live_cap > 4U);
     const std::string half_live_prefix =
         allow_half_live ? "#define TTIOM_ALLOW_HALF_LIVE 1\n" : "#define TTIOM_ALLOW_HALF_LIVE 0\n";
+
+    const std::size_t n_sig =
+        (topk != nullptr && topk->signal_shared_cores != nullptr) ? topk->signal_shared_cores->size() : 0U;
+    const std::size_t n_gu_cores =
+        (topk != nullptr && topk->signal_gate_up && topk->gate_up_cores != nullptr) ? topk->gate_up_cores->size() : 0U;
+    const std::uint32_t gu_cores_common_base =
+        6U + p.nt + (topk != nullptr ? (8U + static_cast<std::uint32_t>(n_sig)) : 0U);
+    const std::uint32_t x_shard_common_base =
+        gu_cores_common_base + ((topk != nullptr && topk->signal_gate_up && !topk->gate_up_use_mcast)
+                                    ? static_cast<std::uint32_t>(n_gu_cores)
+                                    : 0U);
 
     // Kernel 1: BRISC (NOC_1) writer (+ optional fused L1 top-8 epilogue and shared_gate semaphore signal).
     KernelDescriptor writer;
@@ -382,6 +479,11 @@ ProgramDescriptor build_router_proj_descriptor(
         sem_gmax,
         sem_sum_gather,
         sem_inv_sum,
+        rect.is_rect ? 1U : 0U,
+        rect.x0,
+        rect.y0,
+        rect.w,
+        x_shard_common_base,
     };
     const Buffer& dummy_buf = base.probs_out != nullptr ? *base.probs_out->buffer() : *topk->picks_out->buffer();
     TensorAccessorArgs(x_info.mode == 0U ? *base.x->buffer() : dummy_buf).append_to(writer.compile_time_args);
@@ -391,8 +493,6 @@ ProgramDescriptor build_router_proj_descriptor(
     TensorAccessorArgs(has_logits_out ? *base.logits_out->buffer() : dummy_buf).append_to(writer.compile_time_args);
     TensorAccessorArgs(has_live ? *base.live_rows->buffer() : dummy_buf).append_to(writer.compile_time_args);
 
-    const std::size_t n_sig =
-        (topk != nullptr && topk->signal_shared_cores != nullptr) ? topk->signal_shared_cores->size() : 0U;
     if (topk != nullptr) {
         writer.compile_time_args.push_back(cb_topk_probs);
         writer.compile_time_args.push_back(cb_topk_scratch);
@@ -404,6 +504,13 @@ ProgramDescriptor build_router_proj_descriptor(
         writer.compile_time_args.push_back(n_sig == 0U ? 0U : 1U);
         writer.compile_time_args.push_back(kExpertSharedGateSem);
         writer.compile_time_args.push_back(static_cast<std::uint32_t>(n_sig));
+        writer.compile_time_args.push_back(topk->signal_gate_up ? 1U : 0U);
+        writer.compile_time_args.push_back(kBfp4ExpertGateUpRouterSem);
+        writer.compile_time_args.push_back(topk->gate_up_use_mcast ? 1U : 0U);
+        writer.compile_time_args.push_back(topk->gate_up_mcast_start_xy);
+        writer.compile_time_args.push_back(topk->gate_up_mcast_end_xy);
+        writer.compile_time_args.push_back(static_cast<std::uint32_t>(n_gu_cores));
+        writer.compile_time_args.push_back(gu_cores_common_base);
 
         TensorAccessorArgs(*topk->slot_map->buffer()).append_to(writer.compile_time_args);
         TensorAccessorArgs(*topk->eligibility->buffer()).append_to(writer.compile_time_args);
@@ -415,7 +522,13 @@ ProgramDescriptor build_router_proj_descriptor(
     }
     writer.config = WriterConfigDescriptor{};
 
-    writer.common_runtime_args.reserve(p.nt + (topk != nullptr ? 8U + n_sig : 0U));
+    writer.common_runtime_args.reserve(x_shard_common_base + (x_info.mode == 2U ? x_info.shard_cores.size() : 0U));
+    writer.common_runtime_args.push_back(base.x->buffer()->address());
+    writer.common_runtime_args.push_back(base.probs_out != nullptr ? base.probs_out->buffer()->address() : 0U);
+    writer.common_runtime_args.push_back(base.shared_gate_out->buffer()->address());
+    writer.common_runtime_args.push_back(has_logits_out ? base.logits_out->buffer()->address() : 0U);
+    writer.common_runtime_args.push_back(has_live ? base.live_rows->buffer()->address() : 0U);
+    writer.common_runtime_args.push_back(base.fallback_m_live);
     for (std::uint32_t ni = 0U; ni < p.nt; ++ni) {
         writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(p.reducer_cores[ni])));
     }
@@ -432,6 +545,16 @@ ProgramDescriptor build_router_proj_descriptor(
             for (const CoreCoord& sc : *topk->signal_shared_cores) {
                 writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(sc)));
             }
+        }
+        if (topk->signal_gate_up && !topk->gate_up_use_mcast && topk->gate_up_cores != nullptr) {
+            for (const CoreCoord& gc : *topk->gate_up_cores) {
+                writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(gc)));
+            }
+        }
+    }
+    if (x_info.mode == 2U) {
+        for (const CoreCoord& sc : x_info.shard_cores) {
+            writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(sc)));
         }
     }
 
@@ -464,7 +587,12 @@ ProgramDescriptor build_router_proj_descriptor(
         p.total_cores,
         has_live ? 1U : 0U,
         has_logits_out ? 1U : 0U,
+        rect.is_rect ? 1U : 0U,
+        rect.x0,
+        rect.y0,
+        rect.w,
     };
+    compute.common_runtime_args = {base.fallback_m_live};
     ComputeConfigDescriptor cc{
         .math_fidelity = p.fidelity, .fp32_dest_acc_en = true, .unpack_to_dest_mode = {}, .math_approx_mode = false};
     cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
@@ -479,50 +607,13 @@ ProgramDescriptor build_router_proj_descriptor(
     cc.unpack_to_dest_mode[cb_local_sum] = UnpackToDestMode::UnpackToDestFp32;
     compute.config = cc;
 
-    for (std::uint32_t cid = 0U; cid < p.total_cores; ++cid) {
-        const CoreCoord c = p.cores[cid];
-        const std::uint32_t reduce_n =
-            p.core_reduce_n[cid] >= 0 ? static_cast<std::uint32_t>(p.core_reduce_n[cid]) : 0xFFFFFFFFU;
-
-        reader.emplace_runtime_args(c, {base.w_packed->buffer(), p.core_bank[cid], p.core_bank_tile_base[cid]});
-
-        std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
-        w_args.emplace_back(base.x->buffer());
-        if (base.probs_out != nullptr) {
-            w_args.emplace_back(base.probs_out->buffer());
-        } else {
-            w_args.emplace_back(std::uint32_t{0});
+    if (!rect.is_rect) {
+        for (std::uint32_t cid = 0U; cid < p.total_cores; ++cid) {
+            const CoreCoord c = p.cores[cid];
+            reader.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{cid});
+            writer.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{cid});
+            compute.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{cid});
         }
-        w_args.emplace_back(base.shared_gate_out->buffer());
-        if (has_logits_out) {
-            w_args.emplace_back(base.logits_out->buffer());
-        } else {
-            w_args.emplace_back(std::uint32_t{0});
-        }
-        if (has_live) {
-            w_args.emplace_back(base.live_rows->buffer());
-        } else {
-            w_args.emplace_back(std::uint32_t{0});
-        }
-        w_args.emplace_back(cid);
-        w_args.emplace_back(p.core_k_start[cid]);
-        w_args.emplace_back(reduce_n);
-        w_args.emplace_back(base.fallback_m_live);
-
-        if (x_info.mode == 2U) {
-            const std::uint32_t first_shard = p.core_k_start[cid] / x_info.tiles_per_shard;
-            const std::uint32_t first_tile_in_shard = p.core_k_start[cid] % x_info.tiles_per_shard;
-            const std::uint32_t num_shards =
-                (x_info.tiles_per_shard < p.kt_per_worker) ? (p.kt_per_worker / x_info.tiles_per_shard) : 1U;
-            w_args.emplace_back(num_shards);
-            w_args.emplace_back(first_tile_in_shard);
-            for (std::uint32_t s = 0U; s < num_shards; ++s) {
-                const CoreCoord phys = dev->worker_core_from_logical_core(x_info.shard_cores[first_shard + s]);
-                w_args.emplace_back(pack_xy(phys));
-            }
-        }
-        writer.emplace_runtime_args(c, w_args);
-        compute.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{reduce_n, base.fallback_m_live});
     }
 
     desc.kernels = {std::move(reader), std::move(writer), std::move(compute)};
@@ -544,7 +635,7 @@ void override_router_proj_runtime_args(
     };
     const ttnn::DataType out_dtype = base.probs_out != nullptr ? base.probs_out->dtype() : ttnn::DataType::FLOAT32;
     const RouterProjPlan p =
-        plan_router_proj_with_rect(base.k, info, cfg, base.w_packed->dtype(), out_dtype, base.use_rect_cores);
+        plan_router_proj_with_rect(base.k, info, cfg, base.w_packed->dtype(), out_dtype, base.rect_mode);
     const XShardInfo x_info = inspect_x(*base.x, p);
     const CoreRangeSet router_crs = detail::cores_to_range_set(p.cores);
 
@@ -558,40 +649,27 @@ void override_router_proj_runtime_args(
         }
     }
 
-    const std::uint32_t w_addr = base.w_packed->buffer()->address();
-    const std::uint32_t x_addr = base.x->buffer()->address();
-    const std::uint32_t probs_addr = base.probs_out != nullptr ? base.probs_out->buffer()->address() : 0U;
-    const std::uint32_t sg_addr = base.shared_gate_out->buffer()->address();
-    const std::uint32_t logits_addr = base.logits_out != nullptr ? base.logits_out->buffer()->address() : 0U;
-    const std::uint32_t live_addr = base.live_rows != nullptr ? base.live_rows->buffer()->address() : 0U;
+    GetCommonRuntimeArgs(program, kReaderKernel)[0] = base.w_packed->buffer()->address();
+    GetCommonRuntimeArgs(program, kComputeKernel)[0] = base.fallback_m_live;
 
-    for (std::uint32_t cid = 0U; cid < p.total_cores; ++cid) {
-        const CoreCoord c = p.cores[cid];
-        auto& r = GetRuntimeArgs(program, kReaderKernel, c);
-        r[0] = w_addr;
-
-        auto& w = GetRuntimeArgs(program, kWriterKernel, c);
-        w[0] = x_addr;
-        w[1] = probs_addr;
-        w[2] = sg_addr;
-        w[3] = logits_addr;
-        w[4] = live_addr;
-        w[8] = base.fallback_m_live;
-
-        auto& cm = GetRuntimeArgs(program, kComputeKernel, c);
-        cm[1] = base.fallback_m_live;
-    }
+    auto& w_common = GetCommonRuntimeArgs(program, kWriterKernel);
+    w_common[0] = base.x->buffer()->address();
+    w_common[1] = base.probs_out != nullptr ? base.probs_out->buffer()->address() : 0U;
+    w_common[2] = base.shared_gate_out->buffer()->address();
+    w_common[3] = base.logits_out != nullptr ? base.logits_out->buffer()->address() : 0U;
+    w_common[4] = base.live_rows != nullptr ? base.live_rows->buffer()->address() : 0U;
+    w_common[5] = base.fallback_m_live;
 
     if (topk != nullptr) {
-        auto& common = GetCommonRuntimeArgs(program, kWriterKernel);
-        common[p.nt + 0U] = topk->slot_map->buffer()->address();
-        common[p.nt + 1U] = topk->eligibility->buffer()->address();
-        common[p.nt + 2U] = topk->picks_out->buffer()->address();
-        common[p.nt + 3U] = topk->has_b_tables ? topk->idx->buffer()->address() : 0U;
-        common[p.nt + 4U] = topk->has_b_tables ? topk->group_weights->buffer()->address() : 0U;
-        common[p.nt + 5U] = topk->layer;
-        common[p.nt + 6U] = topk->pad_with_last ? 1U : 0U;
-        common[p.nt + 7U] = topk->clear_unused_rows ? 1U : 0U;
+        const std::uint32_t topk_base = 6U + p.nt;
+        w_common[topk_base + 0U] = topk->slot_map->buffer()->address();
+        w_common[topk_base + 1U] = topk->eligibility->buffer()->address();
+        w_common[topk_base + 2U] = topk->picks_out->buffer()->address();
+        w_common[topk_base + 3U] = topk->has_b_tables ? topk->idx->buffer()->address() : 0U;
+        w_common[topk_base + 4U] = topk->has_b_tables ? topk->group_weights->buffer()->address() : 0U;
+        w_common[topk_base + 5U] = topk->layer;
+        w_common[topk_base + 6U] = topk->pad_with_last ? 1U : 0U;
+        w_common[topk_base + 7U] = topk->clear_unused_rows ? 1U : 0U;
     }
 }
 
@@ -619,7 +697,7 @@ struct RouterProjDeviceOperation {
             .fallback_m_live = attrs.fallback_m_live,
             .weight_format = attrs.weight_format,
             .k = attrs.k,
-            .use_rect_cores = false,
+            .rect_mode = RouterRectMode::None,
             .x = &args.x,
             .w_packed = &args.w_packed,
             .probs_out = &args.probs_out,
@@ -1075,13 +1153,13 @@ struct RouterProjTopkTensorArgs {
 };
 
 RouterProjBaseInputs make_topk_base_inputs(
-    const RouterProjTopkAttrs& attrs, const RouterProjTopkTensorArgs& args, bool use_rect_cores) {
+    const RouterProjTopkAttrs& attrs, const RouterProjTopkTensorArgs& args, RouterRectMode rect_mode) {
     return RouterProjBaseInputs{
         .fidelity = attrs.fidelity,
         .fallback_m_live = attrs.fallback_m_live,
         .weight_format = attrs.weight_format,
         .k = kRouterProjK,
-        .use_rect_cores = use_rect_cores,
+        .rect_mode = rect_mode,
         .x = &args.x,
         .w_packed = &args.w_packed,
         .probs_out = nullptr,
@@ -1120,7 +1198,7 @@ struct RouterProjTopkDeviceOperation {
     struct MultiCore {
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*out*/) {
-            const RouterProjBaseInputs base = make_topk_base_inputs(attrs, args, /*use_rect_cores=*/false);
+            const RouterProjBaseInputs base = make_topk_base_inputs(attrs, args, RouterRectMode::None);
             const RouterProjTopkFusedInputs topk = make_topk_fused_inputs(attrs, args);
             return build_router_proj_descriptor(base, &topk);
         }
@@ -1131,7 +1209,7 @@ struct RouterProjTopkDeviceOperation {
             const tensor_args_t& args,
             tensor_return_value_t& /*out*/,
             const std::optional<ttnn::MeshCoordinate>&) {
-            const RouterProjBaseInputs base = make_topk_base_inputs(attrs, args, /*use_rect_cores=*/false);
+            const RouterProjBaseInputs base = make_topk_base_inputs(attrs, args, RouterRectMode::None);
             const RouterProjTopkFusedInputs topk = make_topk_fused_inputs(attrs, args);
             override_router_proj_runtime_args(program, base, &topk);
         }
@@ -1300,12 +1378,17 @@ struct RouterProjTopkWithSharedDeviceOperation {
                 .weight_format = attrs.router.weight_format,
             };
             const RouterProjPlan p = plan_router_proj_with_rect(
-                kRouterProjK, dev_info, pcfg, args.w_packed.dtype(), ttnn::DataType::FLOAT32, /*use_rect=*/true);
+                kRouterProjK,
+                dev_info,
+                pcfg,
+                args.w_packed.dtype(),
+                ttnn::DataType::FLOAT32,
+                RouterRectMode::Rect2x8AtX2);
             const CoreRangeSet router_crs = detail::cores_to_range_set(p.cores).merge_ranges();
             const std::vector<CoreCoord> shared_cores = select_bank_local_shared_cores(dev_info, p.cores, router_crs);
 
             const RouterProjTopkTensorArgs r_args = router_args(args);
-            const RouterProjBaseInputs base = make_topk_base_inputs(attrs.router, r_args, /*use_rect_cores=*/true);
+            const RouterProjBaseInputs base = make_topk_base_inputs(attrs.router, r_args, RouterRectMode::Rect2x8AtX2);
             const RouterProjTopkFusedInputs topk = make_topk_fused_inputs(attrs.router, r_args, &shared_cores);
             ProgramDescriptor router_desc = build_router_proj_descriptor(base, &topk);
             ProgramDescriptor shared_desc = make_expert_shared_descriptor(
@@ -1335,7 +1418,7 @@ struct RouterProjTopkWithSharedDeviceOperation {
             tensor_return_value_t& /*out*/,
             const std::optional<ttnn::MeshCoordinate>&) {
             const RouterProjTopkTensorArgs r_args = router_args(args);
-            const RouterProjBaseInputs base = make_topk_base_inputs(attrs.router, r_args, /*use_rect_cores=*/true);
+            const RouterProjBaseInputs base = make_topk_base_inputs(attrs.router, r_args, RouterRectMode::Rect2x8AtX2);
             const RouterProjTopkFusedInputs topk = make_topk_fused_inputs(attrs.router, r_args);
             override_router_proj_runtime_args(program, base, &topk);
 
@@ -1347,7 +1430,12 @@ struct RouterProjTopkWithSharedDeviceOperation {
                 .weight_format = attrs.router.weight_format,
             };
             const RouterProjPlan p = plan_router_proj_with_rect(
-                kRouterProjK, dev_info, pcfg, args.w_packed.dtype(), ttnn::DataType::FLOAT32, /*use_rect=*/true);
+                kRouterProjK,
+                dev_info,
+                pcfg,
+                args.w_packed.dtype(),
+                ttnn::DataType::FLOAT32,
+                RouterRectMode::Rect2x8AtX2);
             const CoreRangeSet router_crs = detail::cores_to_range_set(p.cores).merge_ranges();
             const std::vector<CoreCoord> shared_cores = select_bank_local_shared_cores(dev_info, p.cores, router_crs);
             const CoreRangeSet shared_crs = detail::cores_to_range_set(shared_cores).merge_ranges();
@@ -1359,34 +1447,21 @@ struct RouterProjTopkWithSharedDeviceOperation {
             const bool is_q8 =
                 attrs.shared_weight_format.has_value() && *attrs.shared_weight_format == WeightFormat::Q8Code;
 
-            const std::uint32_t wg_addr = args.w_shared_gate.buffer()->address();
-            const std::uint32_t wu_addr = args.w_shared_up.buffer()->address();
-            const std::uint32_t wd_addr = args.w_shared_down.buffer()->address();
-            const std::uint32_t wgs_addr = is_q8 ? args.shared_scales.w_gate_scales->buffer()->address() : 0U;
-            const std::uint32_t wus_addr = is_q8 ? args.shared_scales.w_up_scales->buffer()->address() : 0U;
-            const std::uint32_t wds_addr = is_q8 ? args.shared_scales.w_down_scales->buffer()->address() : 0U;
-
-            const std::uint32_t sx_addr = args.shared_x.buffer()->address();
-            const std::uint32_t sg_addr = args.shared_gate_out.buffer()->address();
-            const std::uint32_t so_addr = args.shared_out.buffer()->address();
-            const std::uint32_t lr_addr = args.live_rows.buffer()->address();
-
-            for (const CoreCoord& c : shared_cores) {
-                auto& rd_r = GetRuntimeArgs(program, kSharedRdIdx, c);
-                rd_r[0] = wg_addr;
-                rd_r[1] = wu_addr;
-                rd_r[2] = wd_addr;
-                if (is_q8) {
-                    rd_r[5] = wgs_addr;
-                    rd_r[6] = wus_addr;
-                    rd_r[7] = wds_addr;
-                }
-                auto& wr_r = GetRuntimeArgs(program, kSharedWrIdx, c);
-                wr_r[0] = sx_addr;
-                wr_r[1] = sg_addr;
-                wr_r[2] = so_addr;
-                wr_r[3] = lr_addr;
+            auto& rd_c = GetCommonRuntimeArgs(program, kSharedRdIdx);
+            rd_c[0] = args.w_shared_gate.buffer()->address();
+            rd_c[1] = args.w_shared_up.buffer()->address();
+            rd_c[2] = args.w_shared_down.buffer()->address();
+            if (is_q8) {
+                rd_c[3] = args.shared_scales.w_gate_scales->buffer()->address();
+                rd_c[4] = args.shared_scales.w_up_scales->buffer()->address();
+                rd_c[5] = args.shared_scales.w_down_scales->buffer()->address();
             }
+
+            auto& wr_c = GetCommonRuntimeArgs(program, kSharedWrIdx);
+            wr_c[0] = args.shared_x.buffer()->address();
+            wr_c[1] = args.shared_gate_out.buffer()->address();
+            wr_c[2] = args.shared_out.buffer()->address();
+            wr_c[3] = args.live_rows.buffer()->address();
 
             // Defensively update expert_shared's c_6 (kCbOut) only on shared_crs when out_mode == 1.
             if (args.shared_out.memory_config().buffer_type() == BufferType::L1 &&
@@ -1488,7 +1563,7 @@ void router_proj_topk_with_shared(
     }
     const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*dev);
     const RouterProjPlan rplan = plan_router_proj_with_rect(
-        kRouterProjK, dev_info, proj_cfg, w_packed.dtype(), ttnn::DataType::FLOAT32, /*use_rect=*/true);
+        kRouterProjK, dev_info, proj_cfg, w_packed.dtype(), ttnn::DataType::FLOAT32, RouterRectMode::Rect2x8AtX2);
     const CoreRangeSet router_crs = detail::cores_to_range_set(rplan.cores).merge_ranges();
     const std::vector<CoreCoord> shared_cores = select_bank_local_shared_cores(dev_info, rplan.cores, router_crs);
     const ExpertSharedPlan shared_plan = detail::validate_expert_shared_args(
@@ -1581,6 +1656,493 @@ void router_proj_topk_with_shared(
             .w_shared_down = w_shared_down,
             .shared_out = shared_out,
             .shared_scales = shared_scales,
+        });
+}
+
+namespace {
+
+struct GateUpMcastInfo {
+    bool use_mcast = false;
+    std::uint32_t start_xy = 0U;
+    std::uint32_t end_xy = 0U;
+    std::vector<CoreCoord> cores;
+};
+
+GateUpMcastInfo inspect_gate_up_mcast(ttnn::MeshDevice* dev, const CoreRangeSet& gate_up_crs) {
+    GateUpMcastInfo info;
+    info.cores = corerange_to_cores(gate_up_crs, std::nullopt, /*row_wise=*/true);
+    if (gate_up_crs.ranges().size() != 1U || info.cores.size() <= 1U) {
+        return info;
+    }
+    const CoreRange& r = gate_up_crs.ranges().front();
+    const std::uint32_t w = static_cast<std::uint32_t>(r.end_coord.x - r.start_coord.x + 1U);
+    const std::uint32_t h = static_cast<std::uint32_t>(r.end_coord.y - r.start_coord.y + 1U);
+    std::vector<std::uint32_t> col_x(w);
+    std::vector<std::uint32_t> row_y(h);
+    for (std::uint32_t y = 0U; y < h; ++y) {
+        for (std::uint32_t x = 0U; x < w; ++x) {
+            const CoreCoord p = dev->worker_core_from_logical_core(CoreCoord{r.start_coord.x + x, r.start_coord.y + y});
+            if (y == 0U) {
+                col_x[x] = static_cast<std::uint32_t>(p.x);
+                if (x > 0U && col_x[x] <= col_x[x - 1U]) {
+                    return info;
+                }
+            } else if (static_cast<std::uint32_t>(p.x) != col_x[x]) {
+                return info;
+            }
+            if (x == 0U) {
+                row_y[y] = static_cast<std::uint32_t>(p.y);
+                if (y > 0U && row_y[y] <= row_y[y - 1U]) {
+                    return info;
+                }
+            } else if (static_cast<std::uint32_t>(p.y) != row_y[y]) {
+                return info;
+            }
+        }
+    }
+    const std::uint32_t min_x = col_x.front();
+    const std::uint32_t max_x = col_x.back();
+    const std::uint32_t min_y = row_y.front();
+    const std::uint32_t max_y = row_y.back();
+    const CoreCoord grid = dev->compute_with_storage_grid_size();
+    for (std::uint32_t y = 0U; y < grid.y; ++y) {
+        for (std::uint32_t x = 0U; x < grid.x; ++x) {
+            if (x >= r.start_coord.x && x <= r.end_coord.x && y >= r.start_coord.y && y <= r.end_coord.y) {
+                continue;
+            }
+            const CoreCoord p = dev->worker_core_from_logical_core(CoreCoord{x, y});
+            if (p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y) {
+                return info;
+            }
+        }
+    }
+    // Writer runs on NOC_1: multicast start is (max_x, max_y), end is (min_x, min_y).
+    info.use_mcast = true;
+    info.start_xy = pack_xy(CoreCoord{max_x, max_y});
+    info.end_xy = pack_xy(CoreCoord{min_x, min_y});
+    return info;
+}
+
+std::vector<CoreCoord> select_shared_cores_for_gate_up(
+    const DenseStreamDeviceInfo& dev_info, const CoreRangeSet& occupied) {
+    if (auto rect = try_rect_16c(dev_info, 8U); rect.has_value()) {
+        const CoreRangeSet rect_crs = detail::cores_to_range_set(*rect).merge_ranges();
+        if (!rect_crs.intersects(occupied)) {
+            return *rect;
+        }
+    }
+    return select_disjoint_expert_shared_cores(dev_info, occupied);
+}
+
+struct RouterProjTopkWithGateUpDeviceOperation {
+    struct operation_attributes_t {
+        RouterProjTopkAttrs router;
+        std::uint32_t swiglu_limit_bits = 0U;
+        MathFidelity gate_up_fidelity = MathFidelity::LoFi;
+        bool has_shared = false;
+        MathFidelity shared_fidelity = MathFidelity::HiFi4;
+        std::uint32_t shared_m_live = 1U;
+        std::optional<WeightFormat> shared_weight_format = std::nullopt;
+    };
+    struct tensor_args_t {
+        const Tensor& x;
+        const Tensor& w_packed;
+        const Tensor& shared_gate_out;
+        const Tensor& live_rows;
+        const Tensor& slot_map;
+        const Tensor& eligibility;
+        const Tensor& picks_out;
+        const Tensor& idx;
+        const Tensor& group_weights;
+        const Tensor& gate_up_x;
+        const Tensor& w_routed_gate;
+        const Tensor& w_routed_up;
+        const Tensor& h_out;
+        std::optional<Tensor> shared_x;
+        std::optional<Tensor> w_shared_gate;
+        std::optional<Tensor> w_shared_up;
+        std::optional<Tensor> w_shared_down;
+        std::optional<Tensor> shared_out;
+        ExpertSharedScales shared_scales;
+    };
+    using spec_return_value_t = TensorSpec;
+    using tensor_return_value_t = Tensor;
+
+    static RouterProjTopkTensorArgs router_args(const tensor_args_t& args) {
+        return RouterProjTopkTensorArgs{
+            .x = args.x,
+            .w_packed = args.w_packed,
+            .shared_gate_out = args.shared_gate_out,
+            .live_rows = args.live_rows,
+            .slot_map = args.slot_map,
+            .eligibility = args.eligibility,
+            .picks_out = args.picks_out,
+            .idx = args.idx,
+            .group_weights = args.group_weights,
+        };
+    }
+
+    struct MultiCore {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*out*/) {
+            auto* dev = args.x.device();
+            const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*dev);
+            const RouterProjConfig pcfg{
+                .fidelity = attrs.router.fidelity,
+                .m_live = attrs.router.fallback_m_live,
+                .weight_format = attrs.router.weight_format,
+            };
+            const RouterProjPlan p = plan_router_proj_with_rect(
+                kRouterProjK,
+                dev_info,
+                pcfg,
+                args.w_packed.dtype(),
+                ttnn::DataType::FLOAT32,
+                RouterRectMode::Rect8x2AtY8);
+            const CoreRangeSet router_crs = detail::cores_to_range_set(p.cores).merge_ranges();
+
+            const std::uint32_t router_r0_xy = pack_xy(dev->worker_core_from_logical_core(p.reducer_cores[0]));
+
+            ProgramDescriptor gate_up_desc = make_bfp4_expert_gate_up_descriptor(
+                args.gate_up_x,
+                args.w_routed_gate,
+                args.w_routed_up,
+                args.idx,
+                args.group_weights,
+                args.h_out,
+                Bfp4ExpertGateUpConfig{
+                    .swiglu_limit = std::bit_cast<float>(attrs.swiglu_limit_bits),
+                    .fidelity = attrs.gate_up_fidelity,
+                    .m_live = 1U,
+                },
+                args.live_rows,
+                /*wait_router_sem=*/true,
+                router_r0_xy);
+            const CoreRangeSet gate_up_crs = gate_up_desc.kernels.front().core_ranges;
+            if (router_crs.intersects(gate_up_crs)) {
+                throw std::invalid_argument(
+                    "router_proj_topk_with_gate_up: router cores overlap bfp4_expert_gate_up worker grid");
+            }
+            const GateUpMcastInfo gu_mcast = inspect_gate_up_mcast(dev, gate_up_crs);
+            if (!gu_mcast.use_mcast) {
+                gate_up_desc = make_bfp4_expert_gate_up_descriptor(
+                    args.gate_up_x,
+                    args.w_routed_gate,
+                    args.w_routed_up,
+                    args.idx,
+                    args.group_weights,
+                    args.h_out,
+                    Bfp4ExpertGateUpConfig{
+                        .swiglu_limit = std::bit_cast<float>(attrs.swiglu_limit_bits),
+                        .fidelity = attrs.gate_up_fidelity,
+                        .m_live = 1U,
+                    },
+                    args.live_rows,
+                    /*wait_router_sem=*/true,
+                    /*router_r0_xy=*/0U);
+            }
+
+            std::vector<CoreCoord> shared_cores;
+            if (attrs.has_shared) {
+                const CoreRangeSet occupied = router_crs.merge(gate_up_crs);
+                shared_cores = select_shared_cores_for_gate_up(dev_info, occupied);
+            }
+
+            const RouterProjTopkTensorArgs r_args = router_args(args);
+            const RouterProjBaseInputs base = make_topk_base_inputs(attrs.router, r_args, RouterRectMode::Rect8x2AtY8);
+            RouterProjTopkFusedInputs topk =
+                make_topk_fused_inputs(attrs.router, r_args, attrs.has_shared ? &shared_cores : nullptr);
+            topk.signal_gate_up = true;
+            topk.gate_up_use_mcast = gu_mcast.use_mcast;
+            topk.gate_up_mcast_start_xy = gu_mcast.start_xy;
+            topk.gate_up_mcast_end_xy = gu_mcast.end_xy;
+            topk.gate_up_cores = &gu_mcast.cores;
+
+            ProgramDescriptor merged =
+                merge_disjoint_descriptors(build_router_proj_descriptor(base, &topk), std::move(gate_up_desc));
+
+            if (attrs.has_shared) {
+                ProgramDescriptor shared_desc = make_expert_shared_descriptor(
+                    *args.shared_x,
+                    *args.w_shared_gate,
+                    *args.w_shared_up,
+                    *args.w_shared_down,
+                    args.shared_gate_out,
+                    *args.shared_out,
+                    ExpertSharedConfig{
+                        .fidelity = attrs.shared_fidelity,
+                        .m_live = attrs.shared_m_live == 0U ? 1U : attrs.shared_m_live,
+                        .weight_format = attrs.shared_weight_format,
+                        .allow_half_live = attrs.router.m_live_cap > 4U,
+                    },
+                    args.live_rows,
+                    shared_cores,
+                    args.shared_scales,
+                    /*wait_gate_sem=*/true);
+                merged = merge_disjoint_descriptors(std::move(merged), std::move(shared_desc));
+            }
+            return merged;
+        }
+
+        static void override_runtime_arguments(
+            Program& program,
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& /*out*/,
+            const std::optional<ttnn::MeshCoordinate>&) {
+            const RouterProjTopkTensorArgs r_args = router_args(args);
+            const RouterProjBaseInputs base = make_topk_base_inputs(attrs.router, r_args, RouterRectMode::Rect8x2AtY8);
+            const RouterProjTopkFusedInputs topk = make_topk_fused_inputs(attrs.router, r_args);
+            override_router_proj_runtime_args(program, base, &topk);
+
+            // Kernels 0..2 = router_proj_topk (reader, writer, compute),
+            // Kernels 3..5 = bfp4_expert_gate_up (reader, writer, compute),
+            // Kernels 6..8 = expert_shared (reader, compute, writer) when attrs.has_shared.
+            override_bfp4_expert_gate_up_runtime_args(
+                program,
+                /*reader_kernel_idx=*/3U,
+                /*writer_kernel_idx=*/4U,
+                args.gate_up_x,
+                args.w_routed_gate,
+                args.w_routed_up,
+                args.idx,
+                args.group_weights,
+                args.h_out,
+                args.live_rows);
+
+            if (attrs.has_shared) {
+                constexpr KernelHandle kSharedRdIdx = 6U;
+                constexpr KernelHandle kSharedWrIdx = 8U;
+                const bool is_q8 =
+                    attrs.shared_weight_format.has_value() && *attrs.shared_weight_format == WeightFormat::Q8Code;
+
+                auto& rd_c = GetCommonRuntimeArgs(program, kSharedRdIdx);
+                rd_c[0] = args.w_shared_gate->buffer()->address();
+                rd_c[1] = args.w_shared_up->buffer()->address();
+                rd_c[2] = args.w_shared_down->buffer()->address();
+                if (is_q8) {
+                    rd_c[3] = args.shared_scales.w_gate_scales->buffer()->address();
+                    rd_c[4] = args.shared_scales.w_up_scales->buffer()->address();
+                    rd_c[5] = args.shared_scales.w_down_scales->buffer()->address();
+                }
+
+                auto& wr_c = GetCommonRuntimeArgs(program, kSharedWrIdx);
+                wr_c[0] = args.shared_x->buffer()->address();
+                wr_c[1] = args.shared_gate_out.buffer()->address();
+                wr_c[2] = args.shared_out->buffer()->address();
+                wr_c[3] = args.live_rows.buffer()->address();
+
+                if (args.shared_out->memory_config().buffer_type() == BufferType::L1 &&
+                    args.shared_out->memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED &&
+                    args.shared_out->memory_config().shard_spec().has_value()) {
+                    auto* dev = args.x.device();
+                    const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*dev);
+                    const RouterProjConfig pcfg{
+                        .fidelity = attrs.router.fidelity,
+                        .m_live = attrs.router.fallback_m_live,
+                        .weight_format = attrs.router.weight_format,
+                    };
+                    const RouterProjPlan p = plan_router_proj_with_rect(
+                        kRouterProjK,
+                        dev_info,
+                        pcfg,
+                        args.w_packed.dtype(),
+                        ttnn::DataType::FLOAT32,
+                        RouterRectMode::Rect8x2AtY8);
+                    const Bfp4ExpertGateUpPlan gu_plan = plan_bfp4_expert_gate_up(
+                        args.idx.logical_shape()[3],
+                        args.gate_up_x.logical_shape()[3],
+                        args.h_out.logical_shape()[3],
+                        dev_info,
+                        Bfp4ExpertGateUpConfig{
+                            .swiglu_limit = std::bit_cast<float>(attrs.swiglu_limit_bits),
+                            .fidelity = attrs.gate_up_fidelity,
+                            .m_live = 1U},
+                        is_l1_width_sharded(args.gate_up_x));
+                    const CoreRangeSet occupied =
+                        detail::cores_to_range_set(p.cores).merge_ranges().merge(gu_plan.worker_grid);
+                    const std::vector<CoreCoord> shared_cores = select_shared_cores_for_gate_up(dev_info, occupied);
+                    const CoreRangeSet shared_crs = detail::cores_to_range_set(shared_cores).merge_ranges();
+                    const ShardSpec& spec = *args.shared_out->memory_config().shard_spec();
+                    const bool row_wise = (spec.orientation == ShardOrientation::ROW_MAJOR);
+                    if (corerange_to_cores(spec.grid, std::nullopt, row_wise) == shared_cores) {
+                        for (const auto& cb : program.circular_buffers()) {
+                            if (cb->buffer_indices().contains(static_cast<std::uint8_t>(tt::CBIndex::c_6)) &&
+                                cb->core_ranges().intersects(shared_crs)) {
+                                UpdateDynamicCircularBufferAddress(program, cb->id(), *args.shared_out->buffer());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    using program_factory_t = std::variant<MultiCore>;
+
+    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
+        return MultiCore{};
+    }
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&) {}
+    static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&) {}
+
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t& args) {
+        return args.h_out.tensor_spec();
+    }
+
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t& args) {
+        return args.h_out;
+    }
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
+        const auto opt_spec = [](const std::optional<Tensor>& t) -> std::optional<TensorSpec> {
+            return t.has_value() ? std::optional<TensorSpec>(t->tensor_spec()) : std::nullopt;
+        };
+        const std::uint32_t live_page_bytes = static_cast<std::uint32_t>(args.live_rows.buffer()->aligned_page_size());
+        return ttsl::hash::hash_objects_with_default_seed(
+            attrs.router.fidelity,
+            attrs.router.weight_format,
+            attrs.router.m_live_cap,
+            attrs.router.groups,
+            attrs.swiglu_limit_bits,
+            attrs.gate_up_fidelity,
+            attrs.has_shared,
+            static_cast<std::uint32_t>(attrs.shared_fidelity),
+            attrs.shared_weight_format.has_value() ? static_cast<std::uint32_t>(*attrs.shared_weight_format)
+                                                   : 0xFFFFFFFFU,
+            args.x.tensor_spec(),
+            args.w_packed.tensor_spec(),
+            args.shared_gate_out.tensor_spec(),
+            args.live_rows.tensor_spec(),
+            args.slot_map.tensor_spec(),
+            args.eligibility.tensor_spec(),
+            args.picks_out.tensor_spec(),
+            args.idx.tensor_spec(),
+            args.group_weights.tensor_spec(),
+            args.gate_up_x.tensor_spec(),
+            args.w_routed_gate.tensor_spec(),
+            args.w_routed_up.tensor_spec(),
+            args.h_out.tensor_spec(),
+            opt_spec(args.shared_x),
+            opt_spec(args.w_shared_gate),
+            opt_spec(args.w_shared_up),
+            opt_spec(args.w_shared_down),
+            opt_spec(args.shared_out),
+            opt_spec(args.shared_scales.w_gate_scales),
+            opt_spec(args.shared_scales.w_up_scales),
+            opt_spec(args.shared_scales.w_down_scales),
+            live_page_bytes);
+    }
+};
+
+}  // namespace
+
+void router_proj_topk_with_gate_up(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& w_packed,
+    const ttnn::Tensor& shared_gate_out,
+    const ttnn::Tensor& live_rows,
+    const ttnn::Tensor& slot_map,
+    const ttnn::Tensor& eligibility,
+    const ttnn::Tensor& picks_out,
+    const RouteTopkBTable& b_tables,
+    const ttnn::Tensor& gate_up_x,
+    const ttnn::Tensor& w_routed_gate,
+    const ttnn::Tensor& w_routed_up,
+    const ttnn::Tensor& h_out,
+    const RouterProjConfig& proj_cfg,
+    const RouteTopkConfig& route_cfg,
+    const Bfp4ExpertGateUpConfig& gate_up_cfg,
+    const RouterProjSharedInputs* shared) {
+    const std::optional<RouteTopkBTable> b_opt(b_tables);
+    const ValidatedRouterProjTopk v = validate_router_proj_topk_args(
+        x, w_packed, shared_gate_out, live_rows, slot_map, eligibility, picks_out, b_opt, proj_cfg, route_cfg);
+    auto* dev = x.device();
+    const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*dev);
+    const RouterProjPlan rplan = plan_router_proj_with_rect(
+        kRouterProjK, dev_info, proj_cfg, w_packed.dtype(), ttnn::DataType::FLOAT32, RouterRectMode::Rect8x2AtY8);
+    const CoreRangeSet router_crs = detail::cores_to_range_set(rplan.cores).merge_ranges();
+    const Bfp4ExpertGateUpPlan gu_plan = plan_bfp4_expert_gate_up(
+        b_tables.idx.logical_shape()[3],
+        gate_up_x.logical_shape()[3],
+        h_out.logical_shape()[3],
+        dev_info,
+        gate_up_cfg,
+        is_l1_width_sharded(gate_up_x));
+    if (router_crs.intersects(gu_plan.worker_grid)) {
+        throw std::invalid_argument(
+            "router_proj_topk_with_gate_up: device grid too small for disjoint 8x2 router + 8x8 gate_up");
+    }
+
+    MathFidelity shared_fidelity = MathFidelity::HiFi4;
+    std::optional<WeightFormat> shared_weight_format = std::nullopt;
+    const bool has_shared = (shared != nullptr);
+    if (has_shared) {
+        if (shared->x == nullptr || shared->w_gate == nullptr || shared->w_up == nullptr || shared->w_down == nullptr ||
+            shared->out == nullptr) {
+            throw std::invalid_argument("router_proj_topk_with_gate_up: shared tensor pointers must be non-null");
+        }
+        const CoreRangeSet occupied = router_crs.merge(gu_plan.worker_grid);
+        const std::vector<CoreCoord> shared_cores = select_shared_cores_for_gate_up(dev_info, occupied);
+        const ExpertSharedPlan shared_plan = detail::validate_expert_shared_args(
+            *shared->x,
+            *shared->w_gate,
+            *shared->w_up,
+            *shared->w_down,
+            shared_gate_out,
+            *shared->out,
+            shared->cfg,
+            live_rows,
+            shared_cores,
+            shared->scales);
+        shared_fidelity = shared_plan.fidelity;
+        shared_weight_format = shared_plan.weight_format;
+    }
+
+    ttnn::device_operation::launch<RouterProjTopkWithGateUpDeviceOperation>(
+        RouterProjTopkWithGateUpDeviceOperation::operation_attributes_t{
+            .router =
+                RouterProjTopkAttrs{
+                    .fidelity = proj_cfg.fidelity,
+                    .fallback_m_live = proj_cfg.m_live,
+                    .weight_format = proj_cfg.weight_format,
+                    .layer = route_cfg.layer,
+                    .m_live_cap = route_cfg.m_live_cap,
+                    .has_b_tables = true,
+                    .groups = v.groups,
+                    .pad_with_last = b_tables.pad_with_last,
+                    .clear_unused_rows = b_tables.clear_unused_rows,
+                },
+            .swiglu_limit_bits =
+                (gate_up_cfg.swiglu_limit == 0.0f) ? 0U : std::bit_cast<std::uint32_t>(gate_up_cfg.swiglu_limit),
+            .gate_up_fidelity = gate_up_cfg.fidelity,
+            .has_shared = has_shared,
+            .shared_fidelity = shared_fidelity,
+            .shared_m_live = 0U,
+            .shared_weight_format = shared_weight_format,
+        },
+        RouterProjTopkWithGateUpDeviceOperation::tensor_args_t{
+            .x = x,
+            .w_packed = w_packed,
+            .shared_gate_out = shared_gate_out,
+            .live_rows = live_rows,
+            .slot_map = slot_map,
+            .eligibility = eligibility,
+            .picks_out = picks_out,
+            .idx = b_tables.idx,
+            .group_weights = b_tables.group_weights,
+            .gate_up_x = gate_up_x,
+            .w_routed_gate = w_routed_gate,
+            .w_routed_up = w_routed_up,
+            .h_out = h_out,
+            .shared_x = has_shared ? std::optional<Tensor>{*shared->x} : std::nullopt,
+            .w_shared_gate = has_shared ? std::optional<Tensor>{*shared->w_gate} : std::nullopt,
+            .w_shared_up = has_shared ? std::optional<Tensor>{*shared->w_up} : std::nullopt,
+            .w_shared_down = has_shared ? std::optional<Tensor>{*shared->w_down} : std::nullopt,
+            .shared_out = has_shared ? std::optional<Tensor>{*shared->out} : std::nullopt,
+            .shared_scales = has_shared ? shared->scales : ExpertSharedScales{},
         });
 }
 

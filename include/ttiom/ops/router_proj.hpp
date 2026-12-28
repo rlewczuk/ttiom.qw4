@@ -12,7 +12,9 @@
 #include <ttnn/device.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
+#include "ttiom/ops/bfp4_expert_gate_up.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 #include "ttiom/ops/route_topk.hpp"
 
 namespace ttiom::ops {
@@ -120,5 +122,38 @@ void router_proj_topk_with_shared(
     const RouteTopkConfig& route_cfg = {},
     const ExpertSharedConfig& shared_cfg = {},
     const ExpertSharedScales& shared_scales = {});
+
+struct RouterProjSharedInputs {
+    const ttnn::Tensor* x = nullptr;
+    const ttnn::Tensor* w_gate = nullptr;
+    const ttnn::Tensor* w_up = nullptr;
+    const ttnn::Tensor* w_down = nullptr;
+    const ttnn::Tensor* out = nullptr;
+    ExpertSharedConfig cfg{};
+    ExpertSharedScales scales{};
+};
+
+// Disjoint concurrent op: runs router_proj_topk on an 8x2 rect (x=0..7, y=8..9) and bfp4_expert_gate_up on
+// its 8x8 rect (x=0..7, y=0..7) inside a single trace-safe, program-cache-safe ProgramDescriptor (80 cores),
+// or 96 cores when `shared` is provided (adding expert_shared on x=8..9, y=0..7).
+// bfp4_expert_gate_up overlaps x load+mcast behind router_proj_topk, then waits on kBfp4ExpertGateUpRouterSem
+// signaled unconditionally by router_proj_topk Reducer 0 once idx and group_weights are written.
+void router_proj_topk_with_gate_up(
+    const ttnn::Tensor& x,                // [1,1,32,2048] BF16 TILE (Direct16c L1 or DRAM)
+    const ttnn::Tensor& w_packed,         // packed [1,1,288,2048] BF16 or BFP8_b TILE (DRAM)
+    const ttnn::Tensor& shared_gate_out,  // [1,1,32,1] FP32 TILE (DRAM or L1 INTERLEAVED)
+    const ttnn::Tensor& live_rows,        // [1] UINT32 ROW_MAJOR DRAM ("live_rows")
+    const ttnn::Tensor& slot_map,         // [41, 256] UINT16 ROW_MAJOR DRAM
+    const ttnn::Tensor& eligibility,      // [41] UINT32 ROW_MAJOR DRAM
+    const ttnn::Tensor& picks_out,        // [41, m_live_cap, 16] UINT32 ROW_MAJOR DRAM
+    const RouteTopkBTable& b_tables,      // idx + group_weights written by router and consumed by gate_up
+    const ttnn::Tensor& gate_up_x,        // [1,1,32,2048] BF16 TILE (may alias x)
+    const ttnn::Tensor& w_routed_gate,
+    const ttnn::Tensor& w_routed_up,
+    const ttnn::Tensor& h_out,  // [1, G, 32, N] BF16 TILE (DRAM or L1 BLOCK_SHARDED)
+    const RouterProjConfig& proj_cfg = {},
+    const RouteTopkConfig& route_cfg = {},
+    const Bfp4ExpertGateUpConfig& gate_up_cfg = {},
+    const RouterProjSharedInputs* shared = nullptr);
 
 }  // namespace ttiom::ops

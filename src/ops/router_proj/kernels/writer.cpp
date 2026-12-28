@@ -52,8 +52,13 @@ void kernel_main() {
     constexpr uint32_t SEM_GMAX = get_compile_time_arg_val(25);
     constexpr uint32_t SEM_SUM_GATHER = get_compile_time_arg_val(26);
     constexpr uint32_t SEM_INV_SUM = get_compile_time_arg_val(27);
+    constexpr uint32_t USE_RECT = get_compile_time_arg_val(28);
+    constexpr uint32_t RECT_X0 = get_compile_time_arg_val(29);
+    constexpr uint32_t RECT_Y0 = get_compile_time_arg_val(30);
+    constexpr uint32_t RECT_W = get_compile_time_arg_val(31);
+    constexpr uint32_t X_SHARD_COMMON_BASE = get_compile_time_arg_val(32);
 
-    constexpr auto x_args = TensorAccessorArgs<28>();
+    constexpr auto x_args = TensorAccessorArgs<33>();
     constexpr auto probs_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto sg_args = TensorAccessorArgs<probs_args.next_compile_time_args_offset()>();
     constexpr auto logits_args = TensorAccessorArgs<sg_args.next_compile_time_args_offset()>();
@@ -70,8 +75,15 @@ void kernel_main() {
     constexpr uint32_t SIGNAL_SHARED_GATE = get_compile_time_arg_val(topk_cta_base + 7);
     constexpr uint32_t SEM_SHARED_GATE = get_compile_time_arg_val(topk_cta_base + 8);
     constexpr uint32_t SHARED_CORES_COUNT = get_compile_time_arg_val(topk_cta_base + 9);
+    constexpr uint32_t SIGNAL_GATE_UP = get_compile_time_arg_val(topk_cta_base + 10);
+    constexpr uint32_t SEM_GATE_UP = get_compile_time_arg_val(topk_cta_base + 11);
+    constexpr uint32_t GATE_UP_USE_MCAST = get_compile_time_arg_val(topk_cta_base + 12);
+    constexpr uint32_t GATE_UP_MCAST_START_XY = get_compile_time_arg_val(topk_cta_base + 13);
+    constexpr uint32_t GATE_UP_MCAST_END_XY = get_compile_time_arg_val(topk_cta_base + 14);
+    constexpr uint32_t GATE_UP_CORES_COUNT = get_compile_time_arg_val(topk_cta_base + 15);
+    constexpr uint32_t GATE_UP_CORES_COMMON_BASE = get_compile_time_arg_val(topk_cta_base + 16);
 
-    constexpr auto smap_args = TensorAccessorArgs<topk_cta_base + 10>();
+    constexpr auto smap_args = TensorAccessorArgs<topk_cta_base + 17>();
     constexpr auto elig_args = TensorAccessorArgs<smap_args.next_compile_time_args_offset()>();
     constexpr auto picks_args = TensorAccessorArgs<elig_args.next_compile_time_args_offset()>();
     constexpr auto idx_args = TensorAccessorArgs<picks_args.next_compile_time_args_offset()>();
@@ -86,15 +98,20 @@ void kernel_main() {
     constexpr uint32_t FP32_ROW_BYTES = 64;
     constexpr uint32_t EXPERT_TILES = 8;
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t probs_addr = get_arg_val<uint32_t>(1);
-    const uint32_t sg_addr = get_arg_val<uint32_t>(2);
-    const uint32_t logits_addr = get_arg_val<uint32_t>(3);
-    const uint32_t live_addr = get_arg_val<uint32_t>(4);
-    const uint32_t cid = get_arg_val<uint32_t>(5);
-    const uint32_t k_start = get_arg_val<uint32_t>(6);
-    const uint32_t reduce_n = get_arg_val<uint32_t>(7);
-    const uint32_t fallback_m_live = get_arg_val<uint32_t>(8);
+    constexpr uint32_t REDUCER_COMMON_BASE = 6U;
+    constexpr uint32_t TOPK_COMMON_BASE = REDUCER_COMMON_BASE + NT;
+
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t probs_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t sg_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t logits_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t live_addr = get_common_arg_val<uint32_t>(4);
+    const uint32_t fallback_m_live = get_common_arg_val<uint32_t>(5);
+    const uint32_t cid = (USE_RECT != 0U) ? ((static_cast<uint32_t>(get_absolute_logical_y()) - RECT_Y0) * RECT_W +
+                                             (static_cast<uint32_t>(get_absolute_logical_x()) - RECT_X0))
+                                          : get_arg_val<uint32_t>(0);
+    const uint32_t k_start = cid * KT_PER_WORKER;
+    const uint32_t reduce_n = cid;
 
     const uint32_t sem_recv_addr = get_semaphore(SEM_RECV);
     const uint32_t sem_max_gather_addr = get_semaphore(SEM_MAX_GATHER);
@@ -148,6 +165,7 @@ void kernel_main() {
     const uint32_t pick_g_l1 = map_l1 + topk_map_bytes;
     const uint32_t wrows_l1 = pick_g_l1 + topk_pick_g_bytes;
     const uint32_t ztile_l1 = wrows_l1 + topk_wrows_bytes;
+    const uint32_t gu_wgt_l1 = ztile_l1 + FP32_TILE_BYTES;
 #endif
 
     // 1. Determine active row count M_live in [1, 32].
@@ -204,14 +222,16 @@ void kernel_main() {
             noc_async_read_barrier();
         } else if constexpr (X_MODE == 2) {
             const uint32_t cb0_base = get_write_ptr(CB_X);
-            const uint32_t num_shards = get_arg_val<uint32_t>(9);
-            const uint32_t first_tile_in_shard = get_arg_val<uint32_t>(10);
-            const uint32_t tiles_per_read = (X_TILES_PER_SHARD < KT_PER_WORKER) ? X_TILES_PER_SHARD : KT_PER_WORKER;
+            constexpr uint32_t safe_tps = (X_TILES_PER_SHARD > 0U) ? X_TILES_PER_SHARD : 1U;
+            const uint32_t first_shard = k_start / safe_tps;
+            const uint32_t first_tile_in_shard = k_start % safe_tps;
+            constexpr uint32_t num_shards = (safe_tps < KT_PER_WORKER) ? (KT_PER_WORKER / safe_tps) : 1U;
+            constexpr uint32_t tiles_per_read = (safe_tps < KT_PER_WORKER) ? safe_tps : KT_PER_WORKER;
             if (half_live) {
                 const uint32_t live_bytes = m_live * BF16_ROW_BYTES;
                 uint32_t dst_tile = 0;
                 for (uint32_t s = 0; s < num_shards; ++s) {
-                    const uint32_t sxy = get_arg_val<uint32_t>(11 + s);
+                    const uint32_t sxy = get_common_arg_val<uint32_t>(X_SHARD_COMMON_BASE + first_shard + s);
                     const uint32_t sx = sxy >> 16;
                     const uint32_t sy = sxy & 0xFFFFU;
                     const uint32_t base_off = (s == 0U ? first_tile_in_shard : 0U) * BF16_TILE_BYTES;
@@ -227,7 +247,7 @@ void kernel_main() {
             } else {
                 const uint32_t chunk_bytes = tiles_per_read * BF16_TILE_BYTES;
                 for (uint32_t s = 0; s < num_shards; ++s) {
-                    const uint32_t sxy = get_arg_val<uint32_t>(11 + s);
+                    const uint32_t sxy = get_common_arg_val<uint32_t>(X_SHARD_COMMON_BASE + first_shard + s);
                     const uint32_t sx = sxy >> 16;
                     const uint32_t sy = sxy & 0xFFFFU;
                     const uint32_t src_addr = x_addr + (s == 0U ? first_tile_in_shard : 0U) * BF16_TILE_BYTES;
@@ -244,9 +264,9 @@ void kernel_main() {
     // Prefetch eligibility[layer] and slot_map[layer], and pre-zero ztile_l1 on reducer 0,
     // hidden behind the split-K matmul and softmax.
     if (reduce_n == 0U) {
-        const uint32_t smap_addr = get_common_arg_val<uint32_t>(NT + 0U);
-        const uint32_t elig_addr = get_common_arg_val<uint32_t>(NT + 1U);
-        const uint32_t layer = get_common_arg_val<uint32_t>(NT + 5U);
+        const uint32_t smap_addr = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 0U);
+        const uint32_t elig_addr = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 1U);
+        const uint32_t layer = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 5U);
         const auto smap_acc = TensorAccessor(smap_args, smap_addr);
         const auto elig_acc = TensorAccessor(elig_args, elig_addr);
         const uint32_t elig_byte = layer * 4U;
@@ -254,7 +274,7 @@ void kernel_main() {
         noc_async_read(elig_acc.get_noc_addr(0, elig_slice), elig_l1, TOPK_ALIGN);
         noc_async_read(smap_acc.get_noc_addr(layer), smap_l1, 512U);
         if constexpr (HAS_B_TABLES != 0U) {
-            const uint32_t clear_unused_rows = get_common_arg_val<uint32_t>(NT + 7U);
+            const uint32_t clear_unused_rows = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 7U);
             const uint32_t zero_words = ((clear_unused_rows != 0U) ? 4096U : (M_LIVE_CAP * 64U)) >> 2U;
             auto* ztile_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ztile_l1);
             for (uint32_t c = 0U; c < zero_words; ++c) {
@@ -274,7 +294,7 @@ void kernel_main() {
             const uint32_t part_base = get_read_ptr(CB_PART);
             for (uint32_t s = 0; s < SBW; ++s) {
                 const uint32_t n = sb * SBW + s;
-                const uint32_t rxy = get_common_arg_val<uint32_t>(n);
+                const uint32_t rxy = get_common_arg_val<uint32_t>(REDUCER_COMMON_BASE + n);
                 const uint32_t rx = rxy >> 16;
                 const uint32_t ry = rxy & 0xFFFFU;
                 const uint32_t src = part_base + s * FP32_TILE_BYTES;
@@ -290,7 +310,7 @@ void kernel_main() {
             noc_async_write_barrier();
             for (uint32_t s = 0; s < SBW; ++s) {
                 const uint32_t n = sb * SBW + s;
-                const uint32_t rxy = get_common_arg_val<uint32_t>(n);
+                const uint32_t rxy = get_common_arg_val<uint32_t>(REDUCER_COMMON_BASE + n);
                 noc_semaphore_inc(get_noc_addr(rxy >> 16, rxy & 0xFFFFU, sem_recv_addr), 1);
             }
             cb_pop_front(CB_PART, SBW);
@@ -332,7 +352,7 @@ void kernel_main() {
                     noc_async_write_barrier();
                     const uint32_t sem_sg_addr = get_semaphore(SEM_SHARED_GATE);
                     for (uint32_t s = 0U; s < SHARED_CORES_COUNT; ++s) {
-                        const uint32_t sxy = get_common_arg_val<uint32_t>(NT + 8U + s);
+                        const uint32_t sxy = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 8U + s);
                         noc_semaphore_inc(get_noc_addr(sxy >> 16, sxy & 0xFFFFU, sem_sg_addr), 1U);
                     }
                     noc_async_write(out_ptr + sg_live_bytes, sg_noc + sg_live_bytes, FP32_TILE_BYTES - sg_live_bytes);
@@ -344,7 +364,7 @@ void kernel_main() {
                     cb_pop_front(CB_OUT, 1);
                     const uint32_t sem_sg_addr = get_semaphore(SEM_SHARED_GATE);
                     for (uint32_t s = 0U; s < SHARED_CORES_COUNT; ++s) {
-                        const uint32_t sxy = get_common_arg_val<uint32_t>(NT + 8U + s);
+                        const uint32_t sxy = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 8U + s);
                         noc_semaphore_inc(get_noc_addr(sxy >> 16, sxy & 0xFFFFU, sem_sg_addr), 1U);
                     }
                 }
@@ -359,7 +379,7 @@ void kernel_main() {
             cb_pop_front(CB_OUT, 1);
 #endif
         } else {
-            const uint32_t c0xy = get_common_arg_val<uint32_t>(0);
+            const uint32_t c0xy = get_common_arg_val<uint32_t>(REDUCER_COMMON_BASE + 0U);
             const uint32_t c0x = c0xy >> 16;
             const uint32_t c0y = c0xy & 0xFFFFU;
 
@@ -374,13 +394,13 @@ void kernel_main() {
                     cb_wait_front(CB_BCAST, 1);
                     const uint32_t src = get_read_ptr(CB_BCAST);
                     for (uint32_t r = 1U; r < EXPERT_TILES; ++r) {
-                        const uint32_t rxy = get_common_arg_val<uint32_t>(r);
+                        const uint32_t rxy = get_common_arg_val<uint32_t>(REDUCER_COMMON_BASE + r);
                         send_col0(src, rxy >> 16, rxy & 0xFFFFU, gmax_base);
                     }
                     noc_async_write_barrier();
                     cb_pop_front(CB_BCAST, 1);
                     for (uint32_t r = 1U; r < EXPERT_TILES; ++r) {
-                        const uint32_t rxy = get_common_arg_val<uint32_t>(r);
+                        const uint32_t rxy = get_common_arg_val<uint32_t>(REDUCER_COMMON_BASE + r);
                         noc_semaphore_inc(get_noc_addr(rxy >> 16, rxy & 0xFFFFU, sem_gmax_addr), 1);
                     }
                 } else {
@@ -407,13 +427,13 @@ void kernel_main() {
                     cb_wait_front(CB_BCAST, 1);
                     const uint32_t src = get_read_ptr(CB_BCAST);
                     for (uint32_t r = 1U; r < EXPERT_TILES; ++r) {
-                        const uint32_t rxy = get_common_arg_val<uint32_t>(r);
+                        const uint32_t rxy = get_common_arg_val<uint32_t>(REDUCER_COMMON_BASE + r);
                         send_col0(src, rxy >> 16, rxy & 0xFFFFU, inv_sum_base);
                     }
                     noc_async_write_barrier();
                     cb_pop_front(CB_BCAST, 1);
                     for (uint32_t r = 1U; r < EXPERT_TILES; ++r) {
-                        const uint32_t rxy = get_common_arg_val<uint32_t>(r);
+                        const uint32_t rxy = get_common_arg_val<uint32_t>(REDUCER_COMMON_BASE + r);
                         noc_semaphore_inc(get_noc_addr(rxy >> 16, rxy & 0xFFFFU, sem_inv_sum_addr), 1);
                     }
                 } else {
@@ -468,14 +488,28 @@ void kernel_main() {
                     noc_async_read_barrier();
                     invalidate_l1_cache();
 
-                    const uint32_t layer = get_common_arg_val<uint32_t>(NT + 5U);
+                    const uint32_t layer = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 5U);
                     const uint32_t elig_byte = layer * 4U;
                     const uint32_t elig_slice = elig_byte & ~(TOPK_ALIGN - 1U);
                     const uint32_t elig_val =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(elig_l1)[(elig_byte - elig_slice) >> 2U];
+                    bool gu_signaled = false;
+                    uint32_t gu_idx_r_addr = 0U;
+                    uint32_t gu_idx_w_addr = 0U;
+                    uint32_t gu_wgt_raw_addr = 0U;
+                    if constexpr (SIGNAL_GATE_UP != 0U && GATE_UP_USE_MCAST != 0U) {
+                        volatile tt_l1_ptr uint32_t* sem_addrs =
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(9U));
+                        noc_semaphore_wait(sem_addrs, 1U);
+                        noc_semaphore_set(sem_addrs, 0U);
+                        invalidate_l1_cache();
+                        gu_idx_r_addr = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6U));
+                        gu_idx_w_addr = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7U));
+                        gu_wgt_raw_addr = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8U));
+                    }
 
                     if (elig_val != 0U && raw_m_live >= 1U && raw_m_live <= M_LIVE_CAP) {
-                        const uint32_t picks_addr = get_common_arg_val<uint32_t>(NT + 2U);
+                        const uint32_t picks_addr = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 2U);
                         const auto picks_acc = TensorAccessor(picks_args, picks_addr);
                         uint16_t top_slot[8];
                         uint32_t w_bits[8];
@@ -490,10 +524,10 @@ void kernel_main() {
                         if constexpr (HAS_B_TABLES == 0U) {
                             noc_async_write_barrier();
                         } else {
-                            const uint32_t idx_addr = get_common_arg_val<uint32_t>(NT + 3U);
-                            const uint32_t gw_addr = get_common_arg_val<uint32_t>(NT + 4U);
-                            const uint32_t pad_with_last = get_common_arg_val<uint32_t>(NT + 6U);
-                            const uint32_t clear_unused_rows = get_common_arg_val<uint32_t>(NT + 7U);
+                            const uint32_t idx_addr = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 3U);
+                            const uint32_t gw_addr = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 4U);
+                            const uint32_t pad_with_last = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 6U);
+                            const uint32_t clear_unused_rows = get_common_arg_val<uint32_t>(TOPK_COMMON_BASE + 7U);
 
                             // Build strictly ascending distinct-slot union U across all raw_m_live rows (clamped to G).
                             uint32_t seen[8] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
@@ -614,6 +648,52 @@ void kernel_main() {
                                         row_ptr[c] = 0U;
                                     }
                                 }
+                                if constexpr (SIGNAL_GATE_UP != 0U && GATE_UP_USE_MCAST != 0U) {
+                                    if (pad_with_last == 0U && GROUPS <= 32U) {
+                                        auto* gw_l1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gu_wgt_l1);
+                                        for (uint32_t g = 0U; g < n_out; ++g) {
+                                            gw_l1[g * 4U + 0U] = g_acc[g];
+                                            gw_l1[g * 4U + 1U] = 0U;
+                                            gw_l1[g * 4U + 2U] = 0U;
+                                            gw_l1[g * 4U + 3U] = 0U;
+                                        }
+                                        volatile tt_l1_ptr uint32_t* two_ptr =
+                                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(elig_l1);
+                                        *two_ptr = 2U;
+                                        asm volatile("fence" ::: "memory");
+                                        const uint32_t mc_x0 = GATE_UP_MCAST_START_XY >> 16U;
+                                        const uint32_t mc_y0 = GATE_UP_MCAST_START_XY & 0xFFFFU;
+                                        const uint32_t mc_x1 = GATE_UP_MCAST_END_XY >> 16U;
+                                        const uint32_t mc_y1 = GATE_UP_MCAST_END_XY & 0xFFFFU;
+                                        const uint32_t wgt_xfer = ((n_out * 16U) + 63U) & ~63U;
+                                        noc_async_write_multicast(
+                                            idx_l1,
+                                            get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, gu_idx_r_addr),
+                                            GROUPS * 2U,
+                                            GATE_UP_CORES_COUNT,
+                                            true);
+                                        noc_async_write_multicast(
+                                            idx_l1,
+                                            get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, gu_idx_w_addr),
+                                            GROUPS * 2U,
+                                            GATE_UP_CORES_COUNT,
+                                            true);
+                                        if (n_out > 0U) {
+                                            noc_async_write_multicast(
+                                                gu_wgt_l1,
+                                                get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, gu_wgt_raw_addr),
+                                                wgt_xfer,
+                                                GATE_UP_CORES_COUNT,
+                                                true);
+                                        }
+                                        noc_semaphore_set_multicast(
+                                            elig_l1,
+                                            get_noc_multicast_addr(
+                                                mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(SEM_GATE_UP)),
+                                            GATE_UP_CORES_COUNT);
+                                        gu_signaled = true;
+                                    }
+                                }
                                 asm volatile("fence" ::: "memory");
                                 noc_async_write(idx_l1, idx_acc.get_noc_addr(0), GROUPS * 2U);
                                 for (uint32_t g = 0U; g < n_out; ++g) {
@@ -714,6 +794,31 @@ void kernel_main() {
                                     }
                                 }
                                 noc_async_write_barrier();
+                            }
+                        }
+                    }
+
+                    if constexpr (SIGNAL_GATE_UP != 0U) {
+                        if (!gu_signaled) {
+                            const uint32_t sem_gu_addr = get_semaphore(SEM_GATE_UP);
+                            if constexpr (GATE_UP_USE_MCAST != 0U) {
+                                volatile tt_l1_ptr uint32_t* one_ptr =
+                                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(elig_l1);
+                                *one_ptr = 1U;
+                                asm volatile("fence" ::: "memory");
+                                const uint64_t mc_sem = get_noc_multicast_addr(
+                                    GATE_UP_MCAST_START_XY >> 16U,
+                                    GATE_UP_MCAST_START_XY & 0xFFFFU,
+                                    GATE_UP_MCAST_END_XY >> 16U,
+                                    GATE_UP_MCAST_END_XY & 0xFFFFU,
+                                    sem_gu_addr);
+                                noc_semaphore_set_multicast(elig_l1, mc_sem, GATE_UP_CORES_COUNT);
+                                noc_async_write_barrier();
+                            } else {
+                                for (uint32_t i = 0U; i < GATE_UP_CORES_COUNT; ++i) {
+                                    const uint32_t cxy = get_common_arg_val<uint32_t>(GATE_UP_CORES_COMMON_BASE + i);
+                                    noc_semaphore_inc(get_noc_addr(cxy >> 16U, cxy & 0xFFFFU, sem_gu_addr), 1U);
+                                }
                             }
                         }
                     }

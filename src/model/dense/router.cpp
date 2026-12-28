@@ -174,7 +174,7 @@ public:
         route_topk(layer);
     }
 
-    bool run_fast(int layer, const dense::ConcurrentSharedExpert* shared = nullptr) override {
+    dense::RouterFastResult run_fast(int layer, const dense::ConcurrentSharedExpert* shared = nullptr) override {
         const auto R = static_cast<std::uint32_t>(env_.R);
         const ttiom::dense::PointSink* points = env_.shape.points;
         const bool want_router_points =
@@ -186,16 +186,70 @@ public:
             const auto m_live_cap = static_cast<std::uint32_t>(dense::fast_path_cap(variant));
             std::optional<dense::FastPathBindings> b = env_.moe->fast_path_bindings(layer, variant);
             if (b.has_value()) {
-                // Fused RouterProjTopkWithShared runs only with fused expert_gate_up / bfp4_expert_gate_up, which
-                // strictly reads [0, m_live) rows of group_weights; standalone router_proj_topk clears unused rows.
-                if (b->b_table.has_value() && shared == nullptr) {
-                    b->b_table->clear_unused_rows = true;
-                }
                 const ttnn::Tensor& input = env_.buffers.ffn_x_l1.has_value() ? *env_.buffers.ffn_x_l1 : x_;
                 const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
                 const ttiom::ops::RouterProjConfig pcfg{.fidelity = tt::tt_metal::MathFidelity::HiFi4, .m_live = 1U};
                 const ttiom::ops::RouteTopkConfig rcfg{
                     .layer = static_cast<std::uint32_t>(layer), .k = 8U, .m_live_cap = m_live_cap};
+
+                if (b->bfp4_gate_up.has_value() && b->b_table.has_value()) {
+                    const dense::Bfp4GateUpBindings& gu = *b->bfp4_gate_up;
+                    const ttnn::Tensor& gu_x =
+                        (env_.buffers.ffn_x_l1.has_value() && env_.buffers.handoff.moe_hot_reads_l1)
+                            ? *env_.buffers.ffn_x_l1
+                            : x_;
+                    const ttiom::ops::Bfp4ExpertGateUpConfig gu_cfg{
+                        .swiglu_limit = gu.swiglu_limit, .fidelity = tt::tt_metal::MathFidelity::LoFi, .m_live = 1U};
+                    std::optional<ttiom::ops::RouterProjSharedInputs> sh_in;
+                    if (shared != nullptr) {
+                        ttiom::ops::ExpertSharedScales shared_scales;
+                        if (shared->w_gate_scales != nullptr) {
+                            shared_scales.w_gate_scales = *shared->w_gate_scales;
+                        }
+                        if (shared->w_up_scales != nullptr) {
+                            shared_scales.w_up_scales = *shared->w_up_scales;
+                        }
+                        if (shared->w_down_scales != nullptr) {
+                            shared_scales.w_down_scales = *shared->w_down_scales;
+                        }
+                        sh_in = ttiom::ops::RouterProjSharedInputs{
+                            .x = shared->x,
+                            .w_gate = shared->w_gate,
+                            .w_up = shared->w_up,
+                            .w_down = shared->w_down,
+                            .out = shared->out,
+                            .cfg =
+                                {.fidelity = shared->fidelity,
+                                 .m_live = shared->m_live,
+                                 .weight_format = shared->weight_format},
+                            .scales = std::move(shared_scales),
+                        };
+                    }
+                    ttiom::ops::router_proj_topk_with_gate_up(
+                        input,
+                        packed_w_.at(layer),
+                        shared_gate_,
+                        live_rows,
+                        *b->slot_map,
+                        *b->eligibility,
+                        *b->picks_out,
+                        *b->b_table,
+                        gu_x,
+                        *gu.w_gate,
+                        *gu.w_up,
+                        *gu.h_out,
+                        pcfg,
+                        rcfg,
+                        gu_cfg,
+                        sh_in ? &*sh_in : nullptr);
+                    return {.shared_done = sh_in.has_value(), .gate_up_done = true};
+                }
+
+                // Fused RouterProjTopkWithShared runs only with fused expert_gate_up / bfp4_expert_gate_up, which
+                // strictly reads [0, m_live) rows of group_weights; standalone router_proj_topk clears unused rows.
+                if (b->b_table.has_value() && shared == nullptr) {
+                    b->b_table->clear_unused_rows = true;
+                }
                 if (shared != nullptr) {
                     ttiom::ops::ExpertSharedScales shared_scales;
                     if (shared->w_gate_scales != nullptr) {
@@ -227,7 +281,7 @@ public:
                          .m_live = shared->m_live,
                          .weight_format = shared->weight_format},
                         shared_scales);
-                    return true;
+                    return {.shared_done = true, .gate_up_done = false};
                 }
                 ttiom::ops::router_proj_topk(
                     input,
@@ -240,11 +294,11 @@ public:
                     b->b_table,
                     pcfg,
                     rcfg);
-                return false;
+                return {.shared_done = false, .gate_up_done = false};
             }
         }
         project(layer);
-        return route_topk(layer, shared);
+        return {.shared_done = route_topk(layer, shared), .gate_up_done = false};
     }
 
     void pick(

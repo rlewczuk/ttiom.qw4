@@ -20,13 +20,22 @@ void kernel_main() {
     constexpr uint32_t SBW = get_compile_time_arg_val(2);
     constexpr uint32_t KT_PER_WORKER = get_compile_time_arg_val(3);
     constexpr uint32_t W_TILE_BYTES = get_compile_time_arg_val(4);
+    constexpr uint32_t CORES_PER_BANK = get_compile_time_arg_val(5);
+    constexpr uint32_t NT = get_compile_time_arg_val(6);
+    constexpr uint32_t USE_RECT = get_compile_time_arg_val(7);
+    constexpr uint32_t RECT_X0 = get_compile_time_arg_val(8);
+    constexpr uint32_t RECT_Y0 = get_compile_time_arg_val(9);
+    constexpr uint32_t RECT_W = get_compile_time_arg_val(10);
 
     constexpr uint32_t SB_TILES = SBW * KT_PER_WORKER;
     constexpr uint32_t SB_BYTES = SB_TILES * W_TILE_BYTES;
 
-    const uint32_t w_addr = get_arg_val<uint32_t>(0);
-    const uint32_t bank_id = get_arg_val<uint32_t>(1);
-    const uint32_t worker_tile_base = get_arg_val<uint32_t>(2);
+    const uint32_t w_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t cid = (USE_RECT != 0U) ? ((static_cast<uint32_t>(get_absolute_logical_y()) - RECT_Y0) * RECT_W +
+                                             (static_cast<uint32_t>(get_absolute_logical_x()) - RECT_X0))
+                                          : get_arg_val<uint32_t>(0);
+    const uint32_t bank_id = cid / CORES_PER_BANK;
+    const uint32_t worker_tile_base = (cid % CORES_PER_BANK) * NT * KT_PER_WORKER;
 
     DeviceZoneScopedN("router_proj_rd");
     uint32_t tile_off = worker_tile_base;

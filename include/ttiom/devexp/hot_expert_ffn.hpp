@@ -98,10 +98,19 @@ public:
     // Invalidates the host-side compact table cache of every compact bucket of `layer`, forcing the next
     // write_picks() on a compact variant to rewrite both idx and weights (no-op for layers with no buckets).
     void invalidate_compact(int layer);
+    struct Bfp4GateUpView {
+        const ttnn::Tensor* w_gate = nullptr;
+        const ttnn::Tensor* w_up = nullptr;
+        const ttnn::Tensor* h_out = nullptr;
+        float swiglu_limit = 0.0f;
+    };
+
     // Read-only view of the layer's compact variant `variant` (1 .. variants(layer) - 1) for route_topk;
     // std::out_of_range otherwise. pad_with_last is false for mxfp4_matmul (0xFFFF padding groups) and true for
     // bfp8_slot_matmul (the last picked slot repeated); clear_unused_rows is false.
     ops::RouteTopkBTable compact_table(int layer, int variant) const;
+    // Read-only bfp4_native gate+up view for router_proj_topk_with_gate_up, nullopt when ineligible.
+    std::optional<Bfp4GateUpView> bfp4_gate_up_view(int layer, const SlotTensors& slots, int variant) const;
     // Device part (MoE hot): only enqueues device work, on the calling (step) thread; at R = 32 the same ops on the
     // same buffers whatever the picks, per variant, so DENSE captures each variant in segment B_L.
     // slots: Coded Form, [1, count, P, 272] UINT32 ROW_MAJOR per matrix (P: the matrix's pages in the hot kernel's
@@ -120,7 +129,8 @@ public:
         int set = 0,
         int variant = 0,
         const ttnn::Tensor* live_rows = nullptr,
-        const SharedExpertInput* shared = nullptr);
+        const SharedExpertInput* shared = nullptr,
+        bool skip_gate_up = false);
     // write_picks + enqueue at variant(layer), for tests and eager callers.
     void run(
         int layer,

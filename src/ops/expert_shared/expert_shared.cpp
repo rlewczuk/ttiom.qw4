@@ -89,25 +89,34 @@ bool buffers_overlap(const Tensor& a, const Tensor& b) {
     return a_lo < b_hi && b_lo < a_hi;
 }
 
-std::vector<std::vector<std::uint32_t>> build_fanout_tree(std::uint32_t n_cores) {
-    std::vector<std::vector<std::uint32_t>> dsts(n_cores);
-    if (n_cores <= 1U) {
-        return dsts;
+struct RectInfo {
+    bool is_rect = false;
+    std::uint32_t x0 = 0U;
+    std::uint32_t y0 = 0U;
+    std::uint32_t w = 1U;
+};
+
+RectInfo detect_row_major_rect(const std::vector<CoreCoord>& cores) {
+    if (cores.empty()) {
+        return {};
     }
-    const std::uint32_t stride =
-        std::max<std::uint32_t>(2U, static_cast<std::uint32_t>(std::ceil(std::sqrt(static_cast<double>(n_cores)))));
-    for (std::uint32_t r = stride; r < n_cores; r += stride) {
-        dsts[0].push_back(r);
+    const std::uint32_t x0 = static_cast<std::uint32_t>(cores[0].x);
+    const std::uint32_t y0 = static_cast<std::uint32_t>(cores[0].y);
+    std::uint32_t w = 1U;
+    while (w < cores.size() && cores[w].y == y0 && cores[w].x == x0 + w) {
+        ++w;
     }
-    for (std::uint32_t l = 1U; l < std::min(stride, n_cores); ++l) {
-        dsts[0].push_back(l);
+    if (cores.size() % w != 0U) {
+        return {};
     }
-    for (std::uint32_t r = stride; r < n_cores; r += stride) {
-        for (std::uint32_t l = r + 1U; l < std::min(r + stride, n_cores); ++l) {
-            dsts[r].push_back(l);
+    for (std::size_t cid = 0U; cid < cores.size(); ++cid) {
+        const std::uint32_t ex = x0 + static_cast<std::uint32_t>(cid % w);
+        const std::uint32_t ey = y0 + static_cast<std::uint32_t>(cid / w);
+        if (cores[cid].x != ex || cores[cid].y != ey) {
+            return {};
         }
     }
-    return dsts;
+    return RectInfo{.is_rect = true, .x0 = x0, .y0 = y0, .w = w};
 }
 
 struct Shard16cInfo {
@@ -551,8 +560,10 @@ std::vector<CoreCoord> select_disjoint_expert_shared_cores(
     }
     std::vector<CoreCoord> free_cores;
     free_cores.reserve(kExpertSharedTotalCores);
-    // Prefer spreading across y rows (2 per row east-first for 8 banks).
+    // Prefer spreading across y rows (2 per row east-first for 8 banks), ordered ascending in x within each row
+    // so contiguous 2x8 selections form a row-major rectangle (zero per-core runtime args).
     for (std::size_t y = 0; y < dev.grid_y && free_cores.size() < kExpertSharedTotalCores; ++y) {
+        const std::size_t row_start = free_cores.size();
         std::uint32_t row_picked = 0U;
         for (std::size_t x = dev.grid_x; x-- > 0 && row_picked < 2U && free_cores.size() < kExpertSharedTotalCores;) {
             if (!used.count({x, y})) {
@@ -561,6 +572,7 @@ std::vector<CoreCoord> select_disjoint_expert_shared_cores(
                 ++row_picked;
             }
         }
+        std::reverse(free_cores.begin() + static_cast<std::ptrdiff_t>(row_start), free_cores.end());
     }
     // Row-major fallback if fewer than 16 cores were picked in the 2/row pass.
     for (std::size_t y = 0; y < dev.grid_y && free_cores.size() < kExpertSharedTotalCores; ++y) {
@@ -727,13 +739,15 @@ ProgramDescriptor make_expert_shared_descriptor(
             .initial_value = 0U});
     }
 
+    const RectInfo rect = detect_row_major_rect(plan.cores);
+
     // Reader kernel (NCRISC, NOC_0).
     KernelDescriptor rd;
     rd.kernel_source = is_q8 ? (std::string("#define EXPERT_SHARED_Q8 1\n") + expert_shared_kernels::reader)
                              : std::string(expert_shared_kernels::reader);
     rd.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     rd.core_ranges = core_set;
-    rd.compile_time_args = {kCbW, w_tile_bytes, plan.blk_k, kReadNoc};
+    rd.compile_time_args = {kCbW, w_tile_bytes, plan.blk_k, kReadNoc, rect.is_rect ? 1U : 0U, rect.x0, rect.y0, rect.w};
     if (is_q8) {
         rd.compile_time_args.push_back(kCbS);
         rd.compile_time_args.push_back(kCbScr);
@@ -792,7 +806,11 @@ ProgramDescriptor make_expert_shared_descriptor(
         kSemH,
         kWriteNoc,
         wait_gate_sem ? 1U : 0U,
-        kExpertSharedGateSem};
+        kExpertSharedGateSem,
+        rect.is_rect ? 1U : 0U,
+        rect.x0,
+        rect.y0,
+        rect.w};
     TensorAccessorArgs(*x.buffer()).append_to(wr.compile_time_args);
     TensorAccessorArgs(*shared_gate.buffer()).append_to(wr.compile_time_args);
     TensorAccessorArgs(*out.buffer()).append_to(wr.compile_time_args);
@@ -819,8 +837,6 @@ ProgramDescriptor make_expert_shared_descriptor(
             out_shard_xy[s] = pack_xy(dev->worker_core_from_logical_core(out_info.shard_cores[s]));
         }
     }
-    const auto fanout = build_fanout_tree(kExpertSharedTotalCores);
-
     Buffer* x_buf = x.buffer();
     Buffer* wg_buf = w_gate.buffer();
     Buffer* wu_buf = w_up.buffer();
@@ -832,48 +848,45 @@ ProgramDescriptor make_expert_shared_descriptor(
     Buffer* wus_buf = is_q8 ? scales.w_up_scales->buffer() : nullptr;
     Buffer* wds_buf = is_q8 ? scales.w_down_scales->buffer() : nullptr;
 
-    wr.common_runtime_args.reserve(x_info.is_l1 ? 2U * kExpertSharedTotalCores : kExpertSharedTotalCores);
+    if (is_q8) {
+        rd.emplace_common_runtime_args({wg_buf, wu_buf, wd_buf, wgs_buf, wus_buf, wds_buf});
+    } else {
+        rd.emplace_common_runtime_args({wg_buf, wu_buf, wd_buf});
+    }
+
+    KernelDescriptor::RTArgList wr_common;
+    wr_common.reserve(
+        4U + kExpertSharedTotalCores + (x_info.is_l1 ? kExpertSharedTotalCores : 0U) +
+        (out_mode == 2U ? kExpertSharedTotalCores : 0U));
+    wr_common.push_back(x_buf);
+    wr_common.push_back(g_buf);
+    wr_common.push_back(o_buf);
+    if (l_buf != nullptr) {
+        wr_common.push_back(l_buf);
+    } else {
+        wr_common.push_back(0U);
+    }
     for (std::uint32_t p = 0; p < kExpertSharedTotalCores; ++p) {
-        wr.common_runtime_args.push_back(worker_xy[p]);
+        wr_common.push_back(worker_xy[p]);
     }
     if (x_info.is_l1) {
         for (std::uint32_t s = 0; s < kExpertSharedTotalCores; ++s) {
-            wr.common_runtime_args.push_back(x_shard_xy[s]);
+            wr_common.push_back(x_shard_xy[s]);
         }
     }
+    if (out_mode == 2U) {
+        for (std::uint32_t s = 0; s < kExpertSharedTotalCores; ++s) {
+            wr_common.push_back(out_shard_xy[s]);
+        }
+    }
+    wr.emplace_common_runtime_args(wr_common);
 
-    for (std::uint32_t cid = 0; cid < kExpertSharedTotalCores; ++cid) {
-        const CoreCoord c = plan.cores[cid];
-        if (is_q8) {
-            rd.emplace_runtime_args(
-                c, {wg_buf, wu_buf, wd_buf, plan.core_bank[cid], plan.core_sub[cid], wgs_buf, wus_buf, wds_buf});
-        } else {
-            rd.emplace_runtime_args(c, {wg_buf, wu_buf, wd_buf, plan.core_bank[cid], plan.core_sub[cid]});
+    if (!rect.is_rect) {
+        for (std::uint32_t cid = 0; cid < kExpertSharedTotalCores; ++cid) {
+            const CoreCoord c = plan.cores[cid];
+            rd.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{cid});
+            wr.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{cid});
         }
-        mm.runtime_args.emplace_back(c, std::vector<std::uint32_t>{});
-
-        std::vector<std::variant<std::uint32_t, Buffer*>> wargs;
-        wargs.reserve(x_info.is_l1 ? 6U : 22U);
-        wargs.emplace_back(x_buf);
-        wargs.emplace_back(g_buf);
-        wargs.emplace_back(o_buf);
-        if (l_buf != nullptr) {
-            wargs.emplace_back(l_buf);
-        } else {
-            wargs.emplace_back(0U);
-        }
-        wargs.emplace_back(cid);
-        if (!x_info.is_l1) {
-            wargs.emplace_back(static_cast<std::uint32_t>(fanout[cid].size()));
-            for (const std::uint32_t dst : fanout[cid]) {
-                wargs.emplace_back(worker_xy[dst]);
-            }
-            while (wargs.size() < 21U) {
-                wargs.emplace_back(0U);
-            }
-        }
-        wargs.emplace_back(out_mode == 2U ? out_shard_xy[cid] : 0U);
-        wr.emplace_runtime_args(c, wargs);
     }
 
     desc.kernels.push_back(std::move(rd));

@@ -1682,8 +1682,23 @@ struct MoeStep::Impl {
         if (!b_table.has_value()) {
             return std::nullopt;
         }
+        std::optional<dense::Bfp4GateUpBindings> gu_bindings;
+        if (options.fused_experts && backend->is_bfp4_native()) {
+            if (auto v = hot->bfp4_gate_up_view(layer, the_cache().slots(layer), variant)) {
+                gu_bindings = dense::Bfp4GateUpBindings{
+                    .w_gate = v->w_gate,
+                    .w_up = v->w_up,
+                    .h_out = v->h_out,
+                    .swiglu_limit = v->swiglu_limit,
+                };
+            }
+        }
         return dense::FastPathBindings{
-            .slot_map = slot_map, .eligibility = eligibility, .picks_out = picks_out, .b_table = std::move(b_table)};
+            .slot_map = slot_map,
+            .eligibility = eligibility,
+            .picks_out = picks_out,
+            .b_table = std::move(b_table),
+            .bfp4_gate_up = gu_bindings};
     }
 
     // The Drafter layer's bindings (015-QW4-PERF/MOE/DRAFTER-FAST): the Drafter experts are device-resident
@@ -2204,15 +2219,27 @@ struct MoeStep::Impl {
                         .w_up_scales = in.shared_expert->w_up_scales,
                         .w_down_scales = in.shared_expert->w_down_scales};
                 }
-                hot->enqueue(
-                    in.layer,
-                    the_cache().slots(in.layer),
-                    x_in,
-                    out_dst,
-                    in.chunk,
-                    in.variant,
-                    in.live_rows,
-                    sh ? &*sh : nullptr);
+                if (in.skip_gate_up) {
+                    hot->enqueue_down_only(
+                        in.layer,
+                        the_cache().slots(in.layer),
+                        x_in,
+                        out_dst,
+                        in.chunk,
+                        in.variant,
+                        in.live_rows,
+                        sh ? &*sh : nullptr);
+                } else {
+                    hot->enqueue(
+                        in.layer,
+                        the_cache().slots(in.layer),
+                        x_in,
+                        out_dst,
+                        in.chunk,
+                        in.variant,
+                        in.live_rows,
+                        sh ? &*sh : nullptr);
+                }
             } else {
                 hot->enqueue(
                     in.layer, the_cache().slots(in.layer), in.x, work->hot_sum(R, in.chunk), in.chunk, 0, in.live_rows);

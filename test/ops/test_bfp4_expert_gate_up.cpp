@@ -1354,4 +1354,35 @@ TEST_SUITE("device") {
                 bfp4_expert_gate_up(x_dram, slots.w_gate, slots.w_up, idx, gw, h_ws), std::invalid_argument);
         }
     }
+
+    TEST_CASE("make_bfp4_expert_gate_up_descriptor builds standalone and wait_router_sem descriptors") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t K = 2048U;
+        constexpr std::uint32_t N = 512U;
+        constexpr std::uint32_t G = 8U;
+        const auto slots = make_slots(dev, 8U, K, N, 991U);
+        std::vector<float> x_rm(32U * K, 0.25f);
+        std::vector<float> x_bf16;
+        const Tensor x_dram = upload_bf16_x(dev, x_rm, K, x_bf16);
+        const Tensor idx = upload_idx(dev, std::vector<std::uint16_t>{0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U});
+        const Tensor gw = upload_group_weights(dev, std::vector<float>(G * 32U, 0.125f), G);
+        const Tensor h_out = make_filled_bf16(dev, G, N, 0.0f);
+
+        const auto desc_plain = make_bfp4_expert_gate_up_descriptor(
+            x_dram, slots.w_gate, slots.w_up, idx, gw, h_out, {}, std::nullopt, false);
+        CHECK(desc_plain.kernels.size() == 3U);
+        CHECK(desc_plain.semaphores.size() == 3U);
+        for (const auto& k : desc_plain.kernels) {
+            CHECK(k.runtime_args.empty());
+        }
+
+        const auto desc_wait = make_bfp4_expert_gate_up_descriptor(
+            x_dram, slots.w_gate, slots.w_up, idx, gw, h_out, {}, std::nullopt, true);
+        CHECK(desc_wait.kernels.size() == 3U);
+        CHECK(desc_wait.semaphores.size() == 5U);
+        CHECK(desc_wait.semaphores[3].id == kBfp4ExpertGateUpRouterSem);
+        for (const auto& k : desc_wait.kernels) {
+            CHECK(k.runtime_args.empty());
+        }
+    }
 }  // TEST_SUITE("device")

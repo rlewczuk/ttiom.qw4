@@ -657,22 +657,20 @@ void override_expert_shared_runtime_args(
     const std::uint32_t o_addr = shared_out.buffer()->address();
     const std::uint32_t l_addr = live_rows_table.has_value() ? live_rows_table->buffer()->address() : 0U;
 
-    for (const CoreCoord& c : shared_cores) {
-        auto& rd_r = GetRuntimeArgs(program, kSharedRdIdx, c);
-        rd_r[0] = wg_addr;
-        rd_r[1] = wu_addr;
-        rd_r[2] = wd_addr;
-        if (is_q8) {
-            rd_r[5] = wgs_addr;
-            rd_r[6] = wus_addr;
-            rd_r[7] = wds_addr;
-        }
-        auto& wr_r = GetRuntimeArgs(program, kSharedWrIdx, c);
-        wr_r[0] = x_addr;
-        wr_r[1] = g_addr;
-        wr_r[2] = o_addr;
-        wr_r[3] = l_addr;
+    auto& rd_c = GetCommonRuntimeArgs(program, kSharedRdIdx);
+    rd_c[0] = wg_addr;
+    rd_c[1] = wu_addr;
+    rd_c[2] = wd_addr;
+    if (is_q8) {
+        rd_c[3] = wgs_addr;
+        rd_c[4] = wus_addr;
+        rd_c[5] = wds_addr;
     }
+    auto& wr_c = GetCommonRuntimeArgs(program, kSharedWrIdx);
+    wr_c[0] = x_addr;
+    wr_c[1] = g_addr;
+    wr_c[2] = o_addr;
+    wr_c[3] = l_addr;
 
     // Update kCbOut (c_6) dynamic CB address when expert_shared uses out_mode == 1 (shared_out sharded on
     // shared_cores).

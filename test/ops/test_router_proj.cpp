@@ -1764,4 +1764,320 @@ TEST_SUITE("device") {
                 {.m_live = 4U}),
             std::invalid_argument);
     }
+
+    TEST_CASE(
+        "router_proj_topk_with_gate_up matches sequential bitwise across m_live, elig=0, L1 h_out, shared, trace") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        const MemoryConfig l1_bf16_mc = gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16);
+        const MemoryConfig l1_fp32_mc = gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32);
+
+        const auto x_host = make_random_bf16_rounded(std::size_t{kRouterProjTile} * kRouterProjK, 4001U, 0.5F);
+        const auto w_host = make_merged_router_weight_host(4002U, 0.04F);
+        const Tensor x_dram = upload_tile_tensor(dev, x_host, kRouterProjTile, kRouterProjK, DataType::BFLOAT16);
+        const Tensor x_l1 = ttnn::to_memory_config(x_dram, l1_bf16_mc);
+        const Tensor w_router = pack_device_weight_router_proj(
+            dev, upload_tile_tensor(dev, w_host, kRouterProjK, kRouterProjN, DataType::BFLOAT16));
+
+        // 32 small synthetic Bfp4_b slots (K=2048, N=512 -> P = 64*16 = 1024 pages per slot).
+        constexpr std::uint32_t kSlots = 32U;
+        constexpr std::uint32_t kN = 512U;
+        constexpr std::uint32_t kPages = (kRouterProjK / 32U) * (kN / 32U);
+        std::mt19937 rng(4003U);
+        std::vector<std::uint32_t> wg_words(std::size_t{kSlots} * kPages * kBfp4ExpertGateUpPageWords);
+        std::vector<std::uint32_t> wu_words(std::size_t{kSlots} * kPages * kBfp4ExpertGateUpPageWords);
+        for (std::uint32_t& w : wg_words) {
+            w = (rng() & 0x77777777U) | 0x40404040U;
+        }
+        for (std::uint32_t& w : wu_words) {
+            w = (rng() & 0x77777777U) | 0x40404040U;
+        }
+        const TensorSpec w_gu_spec(
+            ttnn::Shape({1U, kSlots, kPages, kBfp4ExpertGateUpPageWords}),
+            TensorLayout(
+                DataType::UINT32,
+                PageConfig(Layout::ROW_MAJOR),
+                MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)));
+        const Tensor w_routed_gate = Tensor::from_vector(wg_words, w_gu_spec, &dev);
+        const Tensor w_routed_up = Tensor::from_vector(wu_words, w_gu_spec, &dev);
+
+        const auto make_rm_u32 = [&](std::vector<std::uint32_t> vals, std::vector<std::uint32_t> shape) {
+            return Tensor::from_vector(
+                std::move(vals),
+                TensorSpec(
+                    ttnn::Shape(std::move(shape)),
+                    TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                &dev);
+        };
+        const auto make_rm_u16 = [&](std::vector<std::uint16_t> vals, std::vector<std::uint32_t> shape) {
+            return Tensor::from_vector(
+                std::move(vals),
+                TensorSpec(
+                    ttnn::Shape(std::move(shape)),
+                    TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                &dev);
+        };
+        const auto make_gw = [&](std::uint32_t g) {
+            return Tensor::from_vector(
+                std::vector<float>(std::size_t{g} * 32U, 0.0F),
+                TensorSpec(
+                    ttnn::Shape({1U, g, 32U, 1U}),
+                    TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), MemoryConfig{})),
+                &dev);
+        };
+        const auto make_h_l1 = [&](std::uint32_t g) {
+            const MemoryConfig mc(
+                tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED,
+                BufferType::L1,
+                tt::tt_metal::ShardSpec(
+                    tt::tt_metal::CoreRangeSet(
+                        tt::tt_metal::CoreRange(tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{7, 7})),
+                    {(g / 8U) * 32U, kN / 8U},
+                    tt::tt_metal::ShardOrientation::ROW_MAJOR));
+            const Tensor h_dram = Tensor::from_vector(
+                std::vector<bfloat16>(std::size_t{g} * 32U * kN, bfloat16(-2.5F)),
+                TensorSpec(
+                    ttnn::Shape({1U, g, 32U, kN}),
+                    TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), MemoryConfig{})),
+                &dev);
+            return ttnn::to_memory_config(h_dram, mc);
+        };
+        const auto read_h_bits = [&](const Tensor& h_l1) {
+            const Tensor h_dram = ttnn::to_memory_config(h_l1, MemoryConfig{});
+            const auto vals = ttnn::to_layout(h_dram, Layout::ROW_MAJOR).to_vector<bfloat16>();
+            std::vector<std::uint16_t> bits(vals.size());
+            for (std::size_t i = 0U; i < vals.size(); ++i) {
+                bits[i] = std::bit_cast<std::uint16_t>(vals[i]);
+            }
+            return bits;
+        };
+
+        std::vector<std::uint16_t> smap_host(41U * 256U, 0U);
+        for (std::uint32_t l = 0U; l < 41U; ++l) {
+            for (std::uint32_t e = 0U; e < 256U; ++e) {
+                smap_host[l * 256U + e] = static_cast<std::uint16_t>((e + l * 3U) % kSlots);
+            }
+        }
+        const Tensor slot_map = make_rm_u16(smap_host, {41U, 256U});
+        const TensorSpec live_spec(
+            ttnn::Shape({1U}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        Tensor live_rows = make_rm_u32({1U}, {1U});
+        auto set_live = [&](std::uint32_t m) {
+            ttnn::copy_to_device(Tensor::from_vector(std::vector<std::uint32_t>{m}, live_spec), live_rows);
+        };
+
+        // 1. Schedule A (80c): bitwise parity vs sequential router_proj_topk + bfp4_expert_gate_up across
+        // m_live={1,4,16}.
+        for (const auto [m_live, m_cap, G] : std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>>{
+                 {1U, 1U, 8U}, {4U, 4U, 32U}, {16U, 16U, 64U}}) {
+            set_live(m_live);
+            const Tensor elig = make_rm_u32(std::vector<std::uint32_t>(41U, 1U), {41U});
+
+            const Tensor ref_sg = make_dirty_fp32_out(dev, kRouterProjTile, 1U);
+            const Tensor ref_picks = make_rm_u32(std::vector<std::uint32_t>(41U * m_cap * 16U, 0U), {41U, m_cap, 16U});
+            RouteTopkBTable ref_bt{
+                .idx = make_rm_u16(std::vector<std::uint16_t>(G, 0xFFFFU), {1U, 1U, 1U, G}),
+                .group_weights = make_gw(G),
+                .pad_with_last = false,
+                .clear_unused_rows = false,
+            };
+            const Tensor ref_h = make_h_l1(G);
+            router_proj_topk(
+                x_l1,
+                w_router,
+                ref_sg,
+                live_rows,
+                slot_map,
+                elig,
+                ref_picks,
+                ref_bt,
+                {},
+                {.layer = 0U, .k = 8U, .m_live_cap = m_cap});
+            bfp4_expert_gate_up(
+                x_l1, w_routed_gate, w_routed_up, ref_bt.idx, ref_bt.group_weights, ref_h, {}, live_rows);
+
+            const Tensor got_sg = make_dirty_fp32_out(dev, kRouterProjTile, 1U);
+            const Tensor got_picks = make_rm_u32(std::vector<std::uint32_t>(41U * m_cap * 16U, 0U), {41U, m_cap, 16U});
+            RouteTopkBTable got_bt{
+                .idx = make_rm_u16(std::vector<std::uint16_t>(G, 0xFFFFU), {1U, 1U, 1U, G}),
+                .group_weights = make_gw(G),
+                .pad_with_last = false,
+                .clear_unused_rows = false,
+            };
+            const Tensor got_h = make_h_l1(G);
+            router_proj_topk_with_gate_up(
+                x_l1,
+                w_router,
+                got_sg,
+                live_rows,
+                slot_map,
+                elig,
+                got_picks,
+                got_bt,
+                x_l1,
+                w_routed_gate,
+                w_routed_up,
+                got_h,
+                {},
+                {.layer = 0U, .k = 8U, .m_live_cap = m_cap},
+                {});
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            CHECK_MESSAGE(got_picks.to_vector<std::uint32_t>() == ref_picks.to_vector<std::uint32_t>(), "m=" << m_live);
+            CHECK_MESSAGE(
+                got_bt.idx.to_vector<std::uint16_t>() == ref_bt.idx.to_vector<std::uint16_t>(), "m=" << m_live);
+            CHECK_MESSAGE(read_h_bits(got_h) == read_h_bits(ref_h), "m=" << m_live);
+        }
+
+        // 2. Schedule B (96c with expert_shared): bitwise parity vs sequential + trace replay with elig=0 / m_live=0.
+        const auto pack_nmajor = [&](const Tensor& w_inter, std::uint32_t k, std::uint32_t n) {
+            const DenseStreamPlan plan =
+                plan_dense_stream(k, n, info, DenseStreamConfig{}, DataType::BFLOAT16, w_inter.dtype());
+            const std::size_t tb = detail::dense_stream_tile_bytes(w_inter.dtype());
+            const Tensor cpu_t = w_inter.cpu();
+            std::vector<std::byte> raw(std::size_t{plan.kt} * plan.banks * plan.nt_per_bank * tb, std::byte{0});
+            const auto span = std::as_bytes(tt::tt_metal::host_buffer::get_as<bfloat16>(cpu_t));
+            std::memcpy(raw.data(), span.data(), span.size());
+            pack_bank_local_nmajor_inplace(raw, tb, plan.kt, plan.nt, plan.banks);
+            const MemoryConfig mc = weight_memory_config(plan, dev);
+            const ttnn::Shape shape({1U, 1U, plan.nt_per_bank * 32U, plan.banks * plan.k});
+            const TensorSpec spec(shape, TensorLayout(w_inter.dtype(), PageConfig(Layout::TILE), mc));
+            std::vector<bfloat16> typed(raw.size() / sizeof(bfloat16));
+            std::memcpy(typed.data(), raw.data(), raw.size());
+            return Tensor(tt::tt_metal::HostBuffer(std::move(typed)), spec).to_device(&dev, mc);
+        };
+        const Tensor wg_sh = pack_nmajor(
+            upload_tile_tensor(
+                dev,
+                make_random_bf16_rounded(std::size_t{kExpertSharedK} * kExpertSharedInter, 4010U, 0.05F),
+                kExpertSharedK,
+                kExpertSharedInter,
+                DataType::BFLOAT16),
+            kExpertSharedK,
+            kExpertSharedInter);
+        const Tensor wu_sh = pack_nmajor(
+            upload_tile_tensor(
+                dev,
+                make_random_bf16_rounded(std::size_t{kExpertSharedK} * kExpertSharedInter, 4011U, 0.05F),
+                kExpertSharedK,
+                kExpertSharedInter,
+                DataType::BFLOAT16),
+            kExpertSharedK,
+            kExpertSharedInter);
+        const Tensor wd_sh = pack_nmajor(
+            upload_tile_tensor(
+                dev,
+                make_random_bf16_rounded(std::size_t{kExpertSharedInter} * kExpertSharedK, 4012U, 0.05F),
+                kExpertSharedInter,
+                kExpertSharedK,
+                DataType::BFLOAT16),
+            kExpertSharedInter,
+            kExpertSharedK);
+
+        set_live(1U);
+        const TensorSpec elig_spec(
+            ttnn::Shape({41U}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        Tensor elig_dyn = make_rm_u32(std::vector<std::uint32_t>(41U, 1U), {41U});
+
+        const Tensor sh_ref = ttnn::to_memory_config(make_dirty_fp32_out(dev, 32U, kExpertSharedK), l1_fp32_mc);
+        const Tensor sh_got = ttnn::to_memory_config(make_dirty_fp32_out(dev, 32U, kExpertSharedK), l1_fp32_mc);
+        const Tensor sg_ref = make_dirty_fp32_out(dev, kRouterProjTile, 1U);
+        const Tensor sg_got = make_dirty_fp32_out(dev, kRouterProjTile, 1U);
+        const Tensor picks_ref = make_rm_u32(std::vector<std::uint32_t>(41U * 16U, 0U), {41U, 1U, 16U});
+        const Tensor picks_got = make_rm_u32(std::vector<std::uint32_t>(41U * 16U, 0U), {41U, 1U, 16U});
+        RouteTopkBTable bt_ref{
+            .idx = make_rm_u16(std::vector<std::uint16_t>(8U, 0xFFFFU), {1U, 1U, 1U, 8U}),
+            .group_weights = make_gw(8U),
+            .pad_with_last = false,
+            .clear_unused_rows = false,
+        };
+        RouteTopkBTable bt_got{
+            .idx = make_rm_u16(std::vector<std::uint16_t>(8U, 0xFFFFU), {1U, 1U, 1U, 8U}),
+            .group_weights = make_gw(8U),
+            .pad_with_last = false,
+            .clear_unused_rows = false,
+        };
+        const Tensor h_ref = make_h_l1(8U);
+        const Tensor h_got = make_h_l1(8U);
+
+        router_proj_topk_with_shared(
+            x_l1,
+            w_router,
+            sg_ref,
+            live_rows,
+            slot_map,
+            elig_dyn,
+            picks_ref,
+            x_l1,
+            wg_sh,
+            wu_sh,
+            wd_sh,
+            sh_ref,
+            bt_ref,
+            {},
+            {.layer = 0U, .k = 8U, .m_live_cap = 1U},
+            {.m_live = 1U});
+        bfp4_expert_gate_up(x_l1, w_routed_gate, w_routed_up, bt_ref.idx, bt_ref.group_weights, h_ref, {}, live_rows);
+
+        const RouterProjSharedInputs sh_in{
+            .x = &x_l1, .w_gate = &wg_sh, .w_up = &wu_sh, .w_down = &wd_sh, .out = &sh_got, .cfg = {.m_live = 1U}};
+        router_proj_topk_with_gate_up(
+            x_l1,
+            w_router,
+            sg_got,
+            live_rows,
+            slot_map,
+            elig_dyn,
+            picks_got,
+            bt_got,
+            x_l1,
+            w_routed_gate,
+            w_routed_up,
+            h_got,
+            {},
+            {.layer = 0U, .k = 8U, .m_live_cap = 1U},
+            {},
+            &sh_in);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+        CHECK(picks_got.to_vector<std::uint32_t>() == picks_ref.to_vector<std::uint32_t>());
+        CHECK(bt_got.idx.to_vector<std::uint16_t>() == bt_ref.idx.to_vector<std::uint16_t>());
+        CHECK(read_h_bits(h_got) == read_h_bits(h_ref));
+        const auto sh_ref_v =
+            ttnn::to_layout(ttnn::to_memory_config(sh_ref, MemoryConfig{}), Layout::ROW_MAJOR).to_vector<float>();
+        const auto sh_got_v =
+            ttnn::to_layout(ttnn::to_memory_config(sh_got, MemoryConfig{}), Layout::ROW_MAJOR).to_vector<float>();
+        CHECK(std::memcmp(sh_got_v.data(), sh_ref_v.data(), std::size_t{kExpertSharedK} * sizeof(float)) == 0);
+
+        // 3. Trace capture + replay cycling elig={1, 0, 1} and live_rows={1, 0, 1} (no semaphore leak / deadlock).
+        const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        router_proj_topk_with_gate_up(
+            x_l1,
+            w_router,
+            sg_got,
+            live_rows,
+            slot_map,
+            elig_dyn,
+            picks_got,
+            bt_got,
+            x_l1,
+            w_routed_gate,
+            w_routed_up,
+            h_got,
+            {},
+            {.layer = 0U, .k = 8U, .m_live_cap = 1U},
+            {},
+            &sh_in);
+        ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+        for (const auto [m, e0] :
+             std::vector<std::pair<std::uint32_t, std::uint32_t>>{{1U, 1U}, {1U, 0U}, {0U, 1U}, {1U, 1U}}) {
+            set_live(m);
+            std::vector<std::uint32_t> eh(41U, 1U);
+            eh[0] = e0;
+            ttnn::copy_to_device(Tensor::from_vector(eh, elig_spec), elig_dyn);
+            ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
+        }
+        ttnn::operations::trace::release_trace(&dev, tid);
+        CHECK(read_h_bits(h_got) == read_h_bits(h_ref));
+    }
 }

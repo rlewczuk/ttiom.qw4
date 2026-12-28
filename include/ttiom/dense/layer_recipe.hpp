@@ -34,14 +34,18 @@ public:
     virtual void run(int layer) = 0;
 };
 
+struct RouterFastResult {
+    bool shared_done = false;
+    bool gate_up_done = false;
+};
+
 class RouterStage : public Stage {
 public:
     // Capture-time fast router: projection, Shared Expert gate, FP32 softmax and route_topk (optionally overlapped
-    // with expert_shared on disjoint cores when `shared != nullptr`), without the staging untilizes and slice writes.
-    // Returns true when `shared` was executed concurrently inside route_topk_with_shared.
-    virtual bool run_fast(int layer, const ConcurrentSharedExpert* /*shared*/ = nullptr) {
+    // with expert_shared and/or bfp4_expert_gate_up on disjoint cores), without the staging untilizes and slice writes.
+    virtual RouterFastResult run_fast(int layer, const ConcurrentSharedExpert* /*shared*/ = nullptr) {
         run(layer);
-        return false;
+        return {};
     }
     // Host: from staging_rows (the readback: rows of fp32 whose last `experts` columns are the scores, the whole
     // staging rows or, at the chunk shape, the scores alone), picks and weights, rows × k each, and rows × A
@@ -122,7 +126,8 @@ public:
         int layer,
         const ttnn::Tensor* live_rows = nullptr,
         bool allow_l1 = true,
-        const ConcurrentSharedExpert* shared_expert = nullptr);
+        const ConcurrentSharedExpert* shared_expert = nullptr,
+        bool skip_gate_up = false);
     bool moe_supports_concurrent_shared(int layer) const;
     bool moe_prefers_route_topk_shared(int layer) const;
     // EngramHook::rows(layer, R) of the segment's shape; nullptr when the stack has no Engram hook (tests open

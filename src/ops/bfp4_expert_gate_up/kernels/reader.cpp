@@ -24,8 +24,10 @@ void kernel_main() {
     constexpr uint32_t IDX_PAGE_BYTES = get_compile_time_arg_val(10);
     constexpr uint32_t SLOT_PAGES = get_compile_time_arg_val(11);
     constexpr uint32_t FAST_DRAM_8B = get_compile_time_arg_val(12);
+    constexpr uint32_t WAIT_ROUTER_SEM = get_compile_time_arg_val(13);
+    constexpr uint32_t SEM_ROUTER_R = get_compile_time_arg_val(14);
 
-    constexpr auto w_gate_args = TensorAccessorArgs<13>();
+    constexpr auto w_gate_args = TensorAccessorArgs<15>();
     constexpr auto idx_args = TensorAccessorArgs<w_gate_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t kPageBytes = 576U;
@@ -37,10 +39,23 @@ void kernel_main() {
     const uint32_t cid =
         static_cast<uint32_t>(get_absolute_logical_y()) * RECT_W + static_cast<uint32_t>(get_absolute_logical_x());
 
-    const auto idx_acc = TensorAccessor(idx_args, idx_addr, IDX_PAGE_BYTES);
+    uint32_t router_mode = 1U;
+    if constexpr (WAIT_ROUTER_SEM != 0U) {
+        const uint32_t sem_r_addr = get_semaphore(SEM_ROUTER_R);
+        volatile tt_l1_ptr uint32_t* sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_r_addr);
+        noc_semaphore_wait_min(sem_r, 1U);
+        router_mode = *sem_r;
+        noc_semaphore_set(sem_r, 0U);
+    }
+
     const uint32_t idx_base = get_write_ptr(CB_IDX_R);
-    noc_async_read(idx_acc.get_noc_addr(0), idx_base, IDX_PAGE_BYTES);
-    noc_async_read_barrier();
+    if (router_mode == 2U) {
+        invalidate_l1_cache();
+    } else {
+        const auto idx_acc = TensorAccessor(idx_args, idx_addr, IDX_PAGE_BYTES);
+        noc_async_read(idx_acc.get_noc_addr(0), idx_base, IDX_PAGE_BYTES);
+        noc_async_read_barrier();
+    }
 
     volatile tt_l1_ptr uint16_t* raw_idx = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_base);
     volatile tt_l1_ptr uint16_t* slot_of = raw_idx + (IDX_PAGE_BYTES / 2U);

@@ -14,14 +14,21 @@ void kernel_main() {
     constexpr uint32_t W_TILE_BYTES = get_compile_time_arg_val(1);
     constexpr uint32_t BLK_K = get_compile_time_arg_val(2);  // 16
     constexpr uint32_t READ_NOC = get_compile_time_arg_val(3);
+    constexpr uint32_t USE_RECT = get_compile_time_arg_val(4);
+    constexpr uint32_t RECT_X0 = get_compile_time_arg_val(5);
+    constexpr uint32_t RECT_Y0 = get_compile_time_arg_val(6);
+    constexpr uint32_t RECT_W = get_compile_time_arg_val(7);
 
     constexpr uint32_t CHUNK_BYTES = BLK_K * W_TILE_BYTES;
 
-    const uint32_t w_gate_addr = get_arg_val<uint32_t>(0);
-    const uint32_t w_up_addr = get_arg_val<uint32_t>(1);
-    const uint32_t w_down_addr = get_arg_val<uint32_t>(2);
-    const uint32_t bank_id = get_arg_val<uint32_t>(3);
-    const uint32_t sub = get_arg_val<uint32_t>(4);  // 0 or 1 within bank
+    const uint32_t w_gate_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t w_up_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t w_down_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t cid = (USE_RECT != 0U) ? ((static_cast<uint32_t>(get_absolute_logical_y()) - RECT_Y0) * RECT_W +
+                                             (static_cast<uint32_t>(get_absolute_logical_x()) - RECT_X0))
+                                          : get_arg_val<uint32_t>(0);
+    const uint32_t bank_id = cid >> 1U;
+    const uint32_t sub = cid & 1U;  // 0 or 1 within bank
 
     DeviceZoneScopedN("expert_shared_rd");
 
@@ -29,14 +36,14 @@ void kernel_main() {
     const uint32_t dn_byte_off = sub * 64U * W_TILE_BYTES;
 
 #ifdef EXPERT_SHARED_Q8
-    constexpr uint32_t CB_S = get_compile_time_arg_val(4);
-    constexpr uint32_t CB_SCR = get_compile_time_arg_val(5);
-    constexpr uint32_t SCALE_STRIP_BYTES = get_compile_time_arg_val(6);
+    constexpr uint32_t CB_S = get_compile_time_arg_val(8);
+    constexpr uint32_t CB_SCR = get_compile_time_arg_val(9);
+    constexpr uint32_t SCALE_STRIP_BYTES = get_compile_time_arg_val(10);
     constexpr uint32_t SCALE_CHUNK_BYTES = BLK_K * SCALE_STRIP_BYTES;
 
-    const uint32_t w_gate_s_addr = get_arg_val<uint32_t>(5);
-    const uint32_t w_up_s_addr = get_arg_val<uint32_t>(6);
-    const uint32_t w_down_s_addr = get_arg_val<uint32_t>(7);
+    const uint32_t w_gate_s_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t w_up_s_addr = get_common_arg_val<uint32_t>(4);
+    const uint32_t w_down_s_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t s_byte_off = sub * 64U * SCALE_STRIP_BYTES;
     const uint32_t scratch_base = get_write_ptr(CB_SCR);
 

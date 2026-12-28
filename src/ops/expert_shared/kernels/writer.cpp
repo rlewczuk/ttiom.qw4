@@ -24,8 +24,12 @@ void kernel_main() {
     constexpr uint32_t WRITE_NOC = get_compile_time_arg_val(12);
     constexpr uint32_t WAIT_GATE_SEM = get_compile_time_arg_val(13);
     constexpr uint32_t SEM_GATE = get_compile_time_arg_val(14);
+    constexpr uint32_t USE_RECT = get_compile_time_arg_val(15);
+    constexpr uint32_t RECT_X0 = get_compile_time_arg_val(16);
+    constexpr uint32_t RECT_Y0 = get_compile_time_arg_val(17);
+    constexpr uint32_t RECT_W = get_compile_time_arg_val(18);
 
-    constexpr auto x_args = TensorAccessorArgs<15>();
+    constexpr auto x_args = TensorAccessorArgs<19>();
     constexpr auto gate_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<gate_args.next_compile_time_args_offset()>();
     constexpr auto live_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
@@ -33,18 +37,17 @@ void kernel_main() {
     constexpr uint32_t kBf16TileBytes = 2048U;
     constexpr uint32_t kFp32TileBytes = 4096U;
     constexpr uint32_t kXShardBytes = 4U * kBf16TileBytes;
+    constexpr uint32_t kWorkerXyBase = 4U;
+    constexpr uint32_t kXShardXyBase = 20U;
+    constexpr uint32_t kOutShardXyBase = (X_IS_L1_SHARDED != 0U) ? 36U : 20U;
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t gate_addr = get_arg_val<uint32_t>(1);
-    const uint32_t out_addr = get_arg_val<uint32_t>(2);
-    const uint32_t live_addr = get_arg_val<uint32_t>(3);
-    const uint32_t cid = get_arg_val<uint32_t>(4);
-    // Runtime args 0..4: x_addr, gate_addr, out_addr, live_addr, cid.
-    // Runtime arg 5 (when X_IS_L1_SHARDED == 1): packed (x<<16 | y) of target out_shard core (when OUT_MODE == 2).
-    // Runtime args 5..20 (when X_IS_L1_SHARDED == 0): fanout tree dsts (arg 5 = n_dsts, 6.. = dst x,y).
-    // Runtime arg 21 (when X_IS_L1_SHARDED == 0): packed (x<<16 | y) of target out_shard core (when OUT_MODE == 2).
-    // Common runtime args 0..15: packed (x<<16 | y) of the 16 worker cores (indexed by peer cid 0..15).
-    // Common runtime args 16..31 (when X_IS_L1_SHARDED == 1): packed (x<<16 | y) of the 16 x_shard cores.
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t gate_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t live_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t cid = (USE_RECT != 0U) ? ((static_cast<uint32_t>(get_absolute_logical_y()) - RECT_Y0) * RECT_W +
+                                             (static_cast<uint32_t>(get_absolute_logical_x()) - RECT_X0))
+                                          : get_arg_val<uint32_t>(0);
 
     DeviceZoneScopedN("expert_shared_wr");
 
@@ -81,7 +84,7 @@ void kernel_main() {
             constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
             for (uint32_t step = 0; step < 16U; ++step) {
                 const uint32_t s = (cid + step) & 15U;
-                const uint32_t pxy = get_common_arg_val<uint32_t>(16U + s);
+                const uint32_t pxy = get_common_arg_val<uint32_t>(kXShardXyBase + s);
                 const uint32_t sx = pxy >> 16U;
                 const uint32_t sy = pxy & 0xFFFFU;
                 const uint32_t dst_shard = x_dst_base + s * kXShardBytes;
@@ -94,7 +97,7 @@ void kernel_main() {
         } else {
             for (uint32_t step = 0; step < 16U; ++step) {
                 const uint32_t s = (cid + step) & 15U;
-                const uint32_t pxy = get_common_arg_val<uint32_t>(16U + s);
+                const uint32_t pxy = get_common_arg_val<uint32_t>(kXShardXyBase + s);
                 const uint64_t src = get_noc_addr(pxy >> 16U, pxy & 0xFFFFU, x_addr, WRITE_NOC);
                 noc_async_read(src, x_dst_base + s * kXShardBytes, kXShardBytes, WRITE_NOC);
             }
@@ -113,15 +116,25 @@ void kernel_main() {
             noc_semaphore_wait(sem_x, 1U);
             noc_semaphore_set(sem_x, 0U);
         }
-        const uint32_t n_dsts = get_arg_val<uint32_t>(5U);
-        for (uint32_t d = 0; d < n_dsts; ++d) {
-            const uint32_t pxy = get_arg_val<uint32_t>(6U + d);
+        auto send_x_to = [&](uint32_t dst) {
+            const uint32_t pxy = get_common_arg_val<uint32_t>(kWorkerXyBase + dst);
             const uint32_t dx = pxy >> 16U;
             const uint32_t dy = pxy & 0xFFFFU;
             noc_async_write(x_dst_base, get_noc_addr(dx, dy, x_dst_base, WRITE_NOC), 64U * kBf16TileBytes, WRITE_NOC);
             noc_semaphore_inc(get_noc_addr(dx, dy, sem_x_addr, WRITE_NOC), 1U, WRITE_NOC);
-        }
-        if (n_dsts > 0U) {
+        };
+        if (cid == 0U) {
+            for (uint32_t r = 4U; r < 16U; r += 4U) {
+                send_x_to(r);
+            }
+            for (uint32_t l = 1U; l < 4U; ++l) {
+                send_x_to(l);
+            }
+            noc_async_write_barrier(WRITE_NOC);
+        } else if ((cid & 3U) == 0U) {
+            for (uint32_t l = cid + 1U; l < cid + 4U; ++l) {
+                send_x_to(l);
+            }
             noc_async_write_barrier(WRITE_NOC);
         }
     }
@@ -173,7 +186,7 @@ void kernel_main() {
         const uint32_t h_xfer_bytes = half_live ? (kBf16TileBytes / 2U) : kBf16TileBytes;
         for (uint32_t step = 0; step < 16U; ++step) {
             const uint32_t peer = (cid + step) & 15U;
-            const uint32_t pxy = get_common_arg_val<uint32_t>(peer);
+            const uint32_t pxy = get_common_arg_val<uint32_t>(kWorkerXyBase + peer);
             const uint32_t dx = pxy >> 16U;
             const uint32_t dy = pxy & 0xFFFFU;
             const uint64_t dst = get_noc_addr(dx, dy, h_dst_base + cid * kBf16TileBytes, WRITE_NOC);
@@ -205,8 +218,7 @@ void kernel_main() {
             cb_pop_front(CB_OUT, 1U);
         }
     } else if constexpr (OUT_MODE == 2U) {
-        constexpr uint32_t kOutShardArgIdx = (X_IS_L1_SHARDED != 0U) ? 5U : 21U;
-        const uint32_t pxy = get_arg_val<uint32_t>(kOutShardArgIdx);
+        const uint32_t pxy = get_common_arg_val<uint32_t>(kOutShardXyBase + cid);
         const uint32_t dx = pxy >> 16U;
         const uint32_t dy = pxy & 0xFFFFU;
         const uint32_t out_base = get_read_ptr(CB_OUT);

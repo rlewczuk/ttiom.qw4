@@ -476,12 +476,18 @@ void kernel_main() {
     constexpr uint32_t TOTAL_CORES = get_compile_time_arg_val(20);
     constexpr uint32_t HAS_LIVE_ROWS = get_compile_time_arg_val(21);
     constexpr uint32_t HAS_LOGITS_OUT = get_compile_time_arg_val(22);
+    constexpr uint32_t USE_RECT = get_compile_time_arg_val(23);
+    constexpr uint32_t RECT_X0 = get_compile_time_arg_val(24);
+    constexpr uint32_t RECT_Y0 = get_compile_time_arg_val(25);
+    constexpr uint32_t RECT_W = get_compile_time_arg_val(26);
 
     constexpr uint32_t SB_TILES = SBW * KT_PER_WORKER;
     constexpr uint32_t EXPERT_TILES = 8;
 
-    const uint32_t reduce_n = get_arg_val<uint32_t>(0);
-    const uint32_t fallback_m_live = get_arg_val<uint32_t>(1);
+    const uint32_t reduce_n = (USE_RECT != 0U) ? ((static_cast<uint32_t>(get_absolute_logical_y()) - RECT_Y0) * RECT_W +
+                                                  (static_cast<uint32_t>(get_absolute_logical_x()) - RECT_X0))
+                                               : get_arg_val<uint32_t>(0);
+    const uint32_t fallback_m_live = get_common_arg_val<uint32_t>(0);
 
     // Phase 1: split-K FP32 DST matmul over NS subblocks of SBW N-tiles.
     compute_kernel_hw_startup(CB_W, CB_X, CB_PART);

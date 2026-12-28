@@ -46,6 +46,10 @@ public:
     virtual std::optional<ops::RouteTopkBTable> compact_table(int /*layer*/, int /*variant*/) const {
         return std::nullopt;
     }
+    virtual std::optional<HotExpertFfn::Bfp4GateUpView> bfp4_gate_up_view(
+        int /*layer*/, const SlotTensors& /*slots*/, int /*variant*/) const {
+        return std::nullopt;
+    }
     virtual void enqueue(
         int layer,
         const SlotTensors& slots,
@@ -55,6 +59,17 @@ public:
         int variant,
         const ttnn::Tensor* live_rows = nullptr,
         const HotExpertFfn::SharedExpertInput* shared = nullptr) = 0;
+    virtual void enqueue_down_only(
+        int layer,
+        const SlotTensors& slots,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int set,
+        int variant,
+        const ttnn::Tensor* live_rows = nullptr,
+        const HotExpertFfn::SharedExpertInput* shared = nullptr) {
+        enqueue(layer, slots, x, out, set, variant, live_rows, shared);
+    }
 };
 
 class ColdSeam {  // host::HostKernel

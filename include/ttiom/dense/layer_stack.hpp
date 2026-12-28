@@ -123,6 +123,8 @@ struct MoeDeviceInput {  // device phases: device tensors only
     // Optional concurrent Shared Expert inputs for Layout 2b (ops::expert_down_with_shared /
     // ops::bfp4_expert_down_with_shared) on Backbone R == 32.
     const ConcurrentSharedExpert* shared_expert = nullptr;
+    // True when router_proj_topk_with_gate_up already ran bfp4_expert_gate_up for this layer/variant.
+    bool skip_gate_up = false;
 };
 
 // Multi-row Fast-path Layer bucket mapping (015-QW4-PERF/MOE/MULTI-ROW): 1..16 rows map to compact variants 1..5
@@ -147,6 +149,14 @@ inline constexpr int fast_path_variant(int rows) {
 
 inline constexpr int fast_path_cap(int variant) { return 1 << (variant - 1); }
 
+// Optional bfp4_native gate+up tensors for router_proj_topk_with_gate_up on Fast-path Layers.
+struct Bfp4GateUpBindings {
+    const ttnn::Tensor* w_gate = nullptr;
+    const ttnn::Tensor* w_up = nullptr;
+    const ttnn::Tensor* h_out = nullptr;
+    float swiglu_limit = 0.0f;
+};
+
 // Device tensors and optional compact G-bucket table that route_topk writes inside A_L / AB_L for a Fast-path Layer
 // (015-QW4-PERF/MOE/FAST-PATH, MULTI-ROW): owned by the hook, valid until its next call.
 struct FastPathBindings {
@@ -154,6 +164,7 @@ struct FastPathBindings {
     const ttnn::Tensor* eligibility = nullptr;    // [41] UINT32 ROW_MAJOR DRAM
     const ttnn::Tensor* picks_out = nullptr;      // [41, m_live_cap, 16] UINT32 ROW_MAJOR DRAM
     std::optional<ops::RouteTopkBTable> b_table;  // the layer's G-bucket compact tables, when it has one
+    std::optional<Bfp4GateUpBindings> bfp4_gate_up;
 };
 
 // Expert Cache capacity facts exposed after MoeHook::prepare() for DEMB's DRAM guard.

@@ -60,6 +60,10 @@ public:
     std::optional<ops::RouteTopkBTable> compact_table(int layer, int variant) const override {
         return ffn_.compact_table(layer, variant);
     }
+    std::optional<HotExpertFfn::Bfp4GateUpView> bfp4_gate_up_view(
+        int layer, const SlotTensors& slots, int variant) const override {
+        return ffn_.bfp4_gate_up_view(layer, slots, variant);
+    }
     void enqueue(
         int layer,
         const SlotTensors& slots,
@@ -70,6 +74,17 @@ public:
         const ttnn::Tensor* live_rows = nullptr,
         const HotExpertFfn::SharedExpertInput* shared = nullptr) override {
         ffn_.enqueue(layer, slots, x, out, set, variant, live_rows, shared);
+    }
+    void enqueue_down_only(
+        int layer,
+        const SlotTensors& slots,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int set,
+        int variant,
+        const ttnn::Tensor* live_rows = nullptr,
+        const HotExpertFfn::SharedExpertInput* shared = nullptr) override {
+        ffn_.enqueue(layer, slots, x, out, set, variant, live_rows, shared, /*skip_gate_up=*/true);
     }
 
 private:

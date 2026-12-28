@@ -112,8 +112,13 @@ void kernel_main() {
     constexpr uint32_t H_SHARD_HT = get_compile_time_arg_val(35);
     constexpr uint32_t H_SHARD_WT = get_compile_time_arg_val(36);
     constexpr uint32_t FAST_DRAM_8B = get_compile_time_arg_val(37);
+    constexpr uint32_t WAIT_ROUTER_SEM = get_compile_time_arg_val(38);
+    constexpr uint32_t SEM_ROUTER_W = get_compile_time_arg_val(39);
+    constexpr uint32_t SEM_ROUTER_R = get_compile_time_arg_val(40);
+    constexpr uint32_t CB_IDX_R = get_compile_time_arg_val(41);
+    constexpr uint32_t ROUTER_R0_XY = get_compile_time_arg_val(42);
 
-    constexpr auto x_args = TensorAccessorArgs<38>();
+    constexpr auto x_args = TensorAccessorArgs<43>();
     constexpr auto w_up_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto idx_args = TensorAccessorArgs<w_up_args.next_compile_time_args_offset()>();
     constexpr auto wgt_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
@@ -157,16 +162,20 @@ void kernel_main() {
         }
     };
 
-    // 1. Read idx (and optional live_rows_table overlapped) into CB_IDX_W scratch.
+    // 1. Read live_rows_table (and idx when WAIT_ROUTER_SEM == 0) into CB_IDX_W scratch.
     const uint32_t idx_base = get_write_ptr(CB_IDX_W);
     const uint32_t live_scratch = idx_base + (3U * IDX_PAGE_BYTES);
-    noc_async_read(idx_acc.get_noc_addr(0), idx_base, IDX_PAGE_BYTES);
+    if constexpr (WAIT_ROUTER_SEM == 0U) {
+        noc_async_read(idx_acc.get_noc_addr(0), idx_base, IDX_PAGE_BYTES);
+    }
     if constexpr (HAS_LIVE_ROWS != 0U) {
         const auto live_acc = TensorAccessor(live_args, live_addr, LIVE_PAGE_BYTES);
         constexpr uint32_t kLiveReadBytes = (LIVE_IS_DRAM != 0U) ? 64U : 4U;
         noc_async_read(live_acc.get_noc_addr(0), live_scratch, kLiveReadBytes);
     }
-    noc_async_read_barrier();
+    if constexpr (WAIT_ROUTER_SEM == 0U || HAS_LIVE_ROWS != 0U) {
+        noc_async_read_barrier();
+    }
 
     uint32_t m_live = CFG_M_LIVE;
     if constexpr (HAS_LIVE_ROWS != 0U) {
@@ -182,6 +191,116 @@ void kernel_main() {
 #else
     const bool half_live = fast_live;
 #endif
+
+    auto read_x_local = [&](uint32_t x_base) {
+        if constexpr (X_IS_L1_SHARDED != 0U) {
+            constexpr uint32_t kNumShards = KT / X_TILES_PER_SHARD;
+            issue_l1_x_reads<X_SHARD_XY_OFFSET, 0U, kNumShards, X_TILES_PER_SHARD>(x_addr, x_base, half_live);
+        } else {
+            const auto x_acc = TensorAccessor(x_args, x_addr, kBf16TileBytes);
+            if (half_live) {
+                constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
+                for (uint32_t k = 0U; k < KT; ++k) {
+                    noc_async_read(x_acc.get_noc_addr(k), x_base + (k * kBf16TileBytes), kHalfTileBytes);
+                }
+            } else {
+                for (uint32_t k = 0U; k < KT; ++k) {
+                    noc_async_read_page(k, x_acc, x_base + (k * kBf16TileBytes));
+                }
+            }
+        }
+    };
+
+    // When WAIT_ROUTER_SEM != 0: send L1 destination addresses from sender (0,0) to router Reducer 0 (if enabled),
+    // overlap x read + multicast with the upstream router op, then wait on the router semaphore, wake NCRISC,
+    // and read idx only if router signaled DRAM fallback (mode == 1).
+    uint32_t router_mode = 1U;
+    if constexpr (WAIT_ROUTER_SEM != 0U) {
+        if constexpr (ROUTER_R0_XY != 0U) {
+            if (cid == 0U) {
+                // Place each 4 B address at a 16 B-aligned offset so src_addr % 16 == dst_addr % 16 == 0.
+                volatile tt_l1_ptr uint32_t* addrs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_base);
+                addrs[0] = get_write_ptr(CB_IDX_R);
+                addrs[4] = idx_base;
+                addrs[8] = get_write_ptr(CB_WGT_RAW);
+                asm volatile("fence" ::: "memory");
+                const uint32_t r0x = ROUTER_R0_XY >> 16U;
+                const uint32_t r0y = ROUTER_R0_XY & 0xFFFFU;
+                noc_async_write(idx_base + 0U, get_noc_addr(r0x, r0y, get_semaphore(6U)), 4U);
+                noc_async_write(idx_base + 16U, get_noc_addr(r0x, r0y, get_semaphore(7U)), 4U);
+                noc_async_write(idx_base + 32U, get_noc_addr(r0x, r0y, get_semaphore(8U)), 4U);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(r0x, r0y, get_semaphore(9U)), 1U);
+            }
+        }
+        {
+            DeviceZoneScopedN("bfp4_gu_x_mcast");
+            cb_reserve_back(CB_X, KT);
+            const uint32_t x_base = get_write_ptr(CB_X);
+            constexpr uint32_t kXXferBytes = KT * kBf16TileBytes;
+            if constexpr (USE_MCAST != 0U && NUM_CORES > 1U) {
+                const uint32_t ready_addr = get_semaphore(SEM_READY);
+                const uint32_t valid_addr = get_semaphore(SEM_VALID);
+                const uint32_t one_addr = get_semaphore(SEM_ONE);
+                volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+                volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);
+                volatile tt_l1_ptr uint32_t* one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr);
+                *one = 1U;
+
+                noc_semaphore_set(valid, 0U);
+                const uint64_t sender_ready = get_noc_addr(SENDER_XY >> 16U, SENDER_XY & 0xFFFFU, ready_addr);
+                noc_semaphore_inc(sender_ready, 1U);
+
+                if (cid == 0U) {
+                    read_x_local(x_base);
+                    noc_async_read_barrier();
+                    noc_semaphore_wait(ready, NUM_CORES);
+                    noc_semaphore_set(ready, 0U);
+
+                    const uint32_t mc_x0 = MCAST_START_XY >> 16U;
+                    const uint32_t mc_y0 = MCAST_START_XY & 0xFFFFU;
+                    const uint32_t mc_x1 = MCAST_END_XY >> 16U;
+                    const uint32_t mc_y1 = MCAST_END_XY & 0xFFFFU;
+                    const uint64_t mc_x = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, x_base);
+                    const uint64_t mc_valid = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr);
+
+                    if (half_live) {
+                        constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
+                        for (uint32_t k = 0U; k < KT; ++k) {
+                            const uint32_t tile_addr = x_base + (k * kBf16TileBytes);
+                            const uint64_t mc_tile = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, tile_addr);
+                            noc_async_write_multicast(tile_addr, mc_tile, kHalfTileBytes, NUM_CORES - 1U, true);
+                        }
+                    } else {
+                        noc_async_write_multicast(x_base, mc_x, kXXferBytes, NUM_CORES - 1U, true);
+                    }
+                    noc_semaphore_set_multicast_loopback_src(one_addr, mc_valid, NUM_CORES);
+                    noc_async_write_barrier();
+                }
+                noc_semaphore_wait(valid, 1U);
+            } else {
+                read_x_local(x_base);
+                noc_async_read_barrier();
+            }
+        }
+        {
+            DeviceZoneScopedN("bfp4_gu_router_wait");
+            const uint32_t sem_w_addr = get_semaphore(SEM_ROUTER_W);
+            volatile tt_l1_ptr uint32_t* sem_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_w_addr);
+            noc_semaphore_wait_min(sem_w, 1U);
+            router_mode = *sem_w;
+            noc_semaphore_set(sem_w, 0U);
+            const uint32_t sem_r_addr = get_semaphore(SEM_ROUTER_R);
+            volatile tt_l1_ptr uint32_t* sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_r_addr);
+            noc_semaphore_set(sem_r, router_mode);
+        }
+        if (router_mode == 2U) {
+            invalidate_l1_cache();
+        } else {
+            noc_async_read(idx_acc.get_noc_addr(0), idx_base, IDX_PAGE_BYTES);
+            noc_async_read_barrier();
+        }
+    }
 
     volatile tt_l1_ptr uint16_t* raw_idx = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_base);
     volatile tt_l1_ptr uint16_t* group_of = raw_idx + (IDX_PAGE_BYTES / 2U);
@@ -237,163 +356,158 @@ void kernel_main() {
     uint32_t prefetched_pushed = 0U;
     uint32_t prefetched_issued = 0U;
 
-    // 2. Read & multicast full-tile x and compact group_weights when active > 0.
+    // 2. Read & multicast full-tile x (when WAIT_ROUTER_SEM == 0) and compact group_weights when active > 0.
+    // When WAIT_ROUTER_SEM != 0 && router_mode == 2, x, idx, and wgt_raw are already in L1 on every core.
     if (active > 0U) {
-        DeviceZoneScopedN("bfp4_gu_x_mcast");
-        cb_reserve_back(CB_X, KT);
-        const uint32_t x_base = get_write_ptr(CB_X);
-        constexpr uint32_t kXXferBytes = KT * kBf16TileBytes;
-        const uint32_t wgt_xfer_bytes =
-            fast_live ? (((active * 16U) + 63U) & ~63U) : (half_live ? (active * 64U) : (active * 128U));
-
-        auto read_x_and_wgt_local = [&]() {
-            // Overlap sender's own item 0 block 0 w_up read with x + group_weights read!
-            if (count > 0U) {
-                const uint32_t slot0 = raw_idx[group_of[start / NT]];
-                issue_w_up_block(slot0, start % NT, 0U);
-                prefetched_issued = 1U;
+        if (router_mode != 2U) {
+            DeviceZoneScopedN("bfp4_gu_x_mcast");
+            if constexpr (WAIT_ROUTER_SEM == 0U) {
+                cb_reserve_back(CB_X, KT);
             }
+            const uint32_t x_base = get_write_ptr(CB_X);
+            constexpr uint32_t kXXferBytes = KT * kBf16TileBytes;
+            const uint32_t wgt_xfer_bytes =
+                fast_live ? (((active * 16U) + 63U) & ~63U) : (half_live ? (active * 64U) : (active * 128U));
 
-            if constexpr (X_IS_L1_SHARDED != 0U) {
-                constexpr uint32_t kNumShards = KT / X_TILES_PER_SHARD;
-                issue_l1_x_reads<X_SHARD_XY_OFFSET, 0U, kNumShards, X_TILES_PER_SHARD>(x_addr, x_base, half_live);
-            } else {
-                const auto x_acc = TensorAccessor(x_args, x_addr, kBf16TileBytes);
-                if (half_live) {
-                    constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
-                    for (uint32_t k = 0U; k < KT; ++k) {
-                        noc_async_read(x_acc.get_noc_addr(k), x_base + (k * kBf16TileBytes), kHalfTileBytes);
+            auto read_x_and_wgt_local = [&]() {
+                // Overlap sender's own item 0 block 0 w_up read with x + group_weights read!
+                if (count > 0U) {
+                    const uint32_t slot0 = raw_idx[group_of[start / NT]];
+                    issue_w_up_block(slot0, start % NT, 0U);
+                    prefetched_issued = 1U;
+                }
+
+                if constexpr (WAIT_ROUTER_SEM == 0U) {
+                    read_x_local(x_base);
+                }
+
+                // Overlap batch 0 of group_weights reads into CB_WGT_TILE scratch (8192 B), then extract into wgt_raw.
+                const uint32_t wgt_scratch = get_write_ptr(CB_WGT_TILE);
+                volatile tt_l1_ptr uint32_t* scratch_u32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wgt_scratch);
+
+                if (fast_live) {
+                    const uint32_t wgt_read_bytes = m_live * kFp32RowBytes;  // <= 256 B
+                    for (uint32_t u0 = 0U; u0 < active; u0 += 32U) {
+                        const uint32_t batch = (active - u0 < 32U) ? (active - u0) : 32U;
+                        for (uint32_t j = 0U; j < batch; ++j) {
+                            const uint32_t g = group_of[u0 + j];
+                            noc_async_read(wgt_acc.get_noc_addr(g), wgt_scratch + (j * 256U), wgt_read_bytes);
+                        }
+                        noc_async_read_barrier();
+                        for (uint32_t j = 0U; j < batch; ++j) {
+                            const uint32_t u = u0 + j;
+                            const uint32_t s_off = j * 64U;
+                            for (uint32_t r = 0U; r < 4U; ++r) {
+                                wgt_raw[(u * 4U) + r] = (r < m_live) ? scratch_u32[s_off + (r * 16U)] : 0U;
+                            }
+                        }
+                    }
+                } else if (half_live) {
+                    const uint32_t wgt_read_bytes = m_live * kFp32RowBytes;  // <= 1024 B (Face 0)
+                    for (uint32_t u0 = 0U; u0 < active; u0 += 8U) {
+                        const uint32_t batch = (active - u0 < 8U) ? (active - u0) : 8U;
+                        for (uint32_t j = 0U; j < batch; ++j) {
+                            const uint32_t g = group_of[u0 + j];
+                            noc_async_read(wgt_acc.get_noc_addr(g), wgt_scratch + (j * kFp32FaceBytes), wgt_read_bytes);
+                        }
+                        noc_async_read_barrier();
+                        for (uint32_t j = 0U; j < batch; ++j) {
+                            const uint32_t u = u0 + j;
+                            const uint32_t s_off = j * 256U;
+                            for (uint32_t r = 0U; r < 16U; ++r) {
+                                wgt_raw[(u * 16U) + r] = (r < m_live) ? scratch_u32[s_off + (r * 16U)] : 0U;
+                            }
+                        }
                     }
                 } else {
-                    for (uint32_t k = 0U; k < KT; ++k) {
-                        noc_async_read_page(k, x_acc, x_base + (k * kBf16TileBytes));
-                    }
-                }
-            }
-
-            // Overlap batch 0 of group_weights reads into CB_WGT_TILE scratch (8192 B), then extract into wgt_raw.
-            const uint32_t wgt_scratch = get_write_ptr(CB_WGT_TILE);
-            volatile tt_l1_ptr uint32_t* scratch_u32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wgt_scratch);
-
-            if (fast_live) {
-                const uint32_t wgt_read_bytes = m_live * kFp32RowBytes;  // <= 256 B
-                for (uint32_t u0 = 0U; u0 < active; u0 += 32U) {
-                    const uint32_t batch = (active - u0 < 32U) ? (active - u0) : 32U;
-                    for (uint32_t j = 0U; j < batch; ++j) {
-                        const uint32_t g = group_of[u0 + j];
-                        noc_async_read(wgt_acc.get_noc_addr(g), wgt_scratch + (j * 256U), wgt_read_bytes);
-                    }
-                    noc_async_read_barrier();
-                    for (uint32_t j = 0U; j < batch; ++j) {
-                        const uint32_t u = u0 + j;
-                        const uint32_t s_off = j * 64U;
-                        for (uint32_t r = 0U; r < 4U; ++r) {
-                            wgt_raw[(u * 4U) + r] = (r < m_live) ? scratch_u32[s_off + (r * 16U)] : 0U;
+                    for (uint32_t u0 = 0U; u0 < active; u0 += 4U) {
+                        const uint32_t batch = (active - u0 < 4U) ? (active - u0) : 4U;
+                        for (uint32_t j = 0U; j < batch; ++j) {
+                            const uint32_t g = group_of[u0 + j];
+                            const uint64_t tile_noc = wgt_acc.get_noc_addr(g);
+                            const uint32_t dst = wgt_scratch + (j * 2048U);
+                            noc_async_read(tile_noc, dst, kFp32FaceBytes);
+                            noc_async_read(tile_noc + (2U * kFp32FaceBytes), dst + kFp32FaceBytes, kFp32FaceBytes);
+                        }
+                        noc_async_read_barrier();
+                        for (uint32_t j = 0U; j < batch; ++j) {
+                            const uint32_t u = u0 + j;
+                            const uint32_t s_off = j * 512U;
+                            for (uint32_t r = 0U; r < 16U; ++r) {
+                                wgt_raw[(u * 32U) + r] = (r < m_live) ? scratch_u32[s_off + (r * 16U)] : 0U;
+                            }
+                            for (uint32_t r = 16U; r < 32U; ++r) {
+                                wgt_raw[(u * 32U) + r] =
+                                    (r < m_live) ? scratch_u32[s_off + 256U + ((r - 16U) * 16U)] : 0U;
+                            }
                         }
                     }
                 }
-            } else if (half_live) {
-                const uint32_t wgt_read_bytes = m_live * kFp32RowBytes;  // <= 1024 B (Face 0)
-                for (uint32_t u0 = 0U; u0 < active; u0 += 8U) {
-                    const uint32_t batch = (active - u0 < 8U) ? (active - u0) : 8U;
-                    for (uint32_t j = 0U; j < batch; ++j) {
-                        const uint32_t g = group_of[u0 + j];
-                        noc_async_read(wgt_acc.get_noc_addr(g), wgt_scratch + (j * kFp32FaceBytes), wgt_read_bytes);
-                    }
-                    noc_async_read_barrier();
-                    for (uint32_t j = 0U; j < batch; ++j) {
-                        const uint32_t u = u0 + j;
-                        const uint32_t s_off = j * 256U;
-                        for (uint32_t r = 0U; r < 16U; ++r) {
-                            wgt_raw[(u * 16U) + r] = (r < m_live) ? scratch_u32[s_off + (r * 16U)] : 0U;
+            };
+
+            if constexpr (USE_MCAST != 0U && NUM_CORES > 1U) {
+                const uint32_t ready_addr = get_semaphore(SEM_READY);
+                const uint32_t valid_addr = get_semaphore(SEM_VALID);
+                const uint32_t one_addr = get_semaphore(SEM_ONE);
+                volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+                volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);
+                volatile tt_l1_ptr uint32_t* one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr);
+                *one = 1U;
+
+                noc_semaphore_set(valid, 0U);
+                const uint64_t sender_ready = get_noc_addr(SENDER_XY >> 16U, SENDER_XY & 0xFFFFU, ready_addr);
+                noc_semaphore_inc(sender_ready, 1U);
+
+                if (cid == 0U) {
+                    read_x_and_wgt_local();
+                    noc_semaphore_wait(ready, NUM_CORES);
+                    noc_semaphore_set(ready, 0U);
+
+                    const uint32_t mc_x0 = MCAST_START_XY >> 16U;
+                    const uint32_t mc_y0 = MCAST_START_XY & 0xFFFFU;
+                    const uint32_t mc_x1 = MCAST_END_XY >> 16U;
+                    const uint32_t mc_y1 = MCAST_END_XY & 0xFFFFU;
+                    const uint64_t mc_x = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, x_base);
+                    const uint64_t mc_wgt = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wgt_raw_base);
+                    const uint64_t mc_valid = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr);
+
+                    if constexpr (WAIT_ROUTER_SEM == 0U) {
+                        if (half_live) {
+                            constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
+                            for (uint32_t k = 0U; k < KT; ++k) {
+                                const uint32_t tile_addr = x_base + (k * kBf16TileBytes);
+                                const uint64_t mc_tile = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, tile_addr);
+                                noc_async_write_multicast(tile_addr, mc_tile, kHalfTileBytes, NUM_CORES - 1U, true);
+                            }
+                        } else {
+                            noc_async_write_multicast(x_base, mc_x, kXXferBytes, NUM_CORES - 1U, true);
                         }
                     }
+                    noc_async_write_multicast(wgt_raw_base, mc_wgt, wgt_xfer_bytes, NUM_CORES - 1U, true);
+                    noc_semaphore_set_multicast_loopback_src(one_addr, mc_valid, NUM_CORES);
+                    noc_async_write_barrier();
+                } else if (count > 0U) {
+                    // Non-sender cores prefetch item 0 w_up on NOC_1 while waiting on x multicast.
+                    const uint32_t slot0 = raw_idx[group_of[start / NT]];
+                    const uint32_t c0 = start % NT;
+                    constexpr uint32_t kPushCap = (NB >= 4U) ? 3U : ((NB >= 2U) ? 1U : 0U);
+                    for (uint32_t pb = 0U; pb < kPushCap; ++pb) {
+                        issue_w_up_block(slot0, c0, pb);
+                        noc_async_read_barrier();
+                        cb_push_back(CB_W_UP, KB);
+                        ++prefetched_pushed;
+                    }
+                    if (prefetched_pushed < NB) {
+                        issue_w_up_block(slot0, c0, prefetched_pushed);
+                        prefetched_issued = prefetched_pushed + 1U;
+                    } else {
+                        prefetched_issued = prefetched_pushed;
+                    }
                 }
+                noc_semaphore_wait(valid, 1U);
             } else {
-                for (uint32_t u0 = 0U; u0 < active; u0 += 4U) {
-                    const uint32_t batch = (active - u0 < 4U) ? (active - u0) : 4U;
-                    for (uint32_t j = 0U; j < batch; ++j) {
-                        const uint32_t g = group_of[u0 + j];
-                        const uint64_t tile_noc = wgt_acc.get_noc_addr(g);
-                        const uint32_t dst = wgt_scratch + (j * 2048U);
-                        noc_async_read(tile_noc, dst, kFp32FaceBytes);
-                        noc_async_read(tile_noc + (2U * kFp32FaceBytes), dst + kFp32FaceBytes, kFp32FaceBytes);
-                    }
-                    noc_async_read_barrier();
-                    for (uint32_t j = 0U; j < batch; ++j) {
-                        const uint32_t u = u0 + j;
-                        const uint32_t s_off = j * 512U;
-                        for (uint32_t r = 0U; r < 16U; ++r) {
-                            wgt_raw[(u * 32U) + r] = (r < m_live) ? scratch_u32[s_off + (r * 16U)] : 0U;
-                        }
-                        for (uint32_t r = 16U; r < 32U; ++r) {
-                            wgt_raw[(u * 32U) + r] = (r < m_live) ? scratch_u32[s_off + 256U + ((r - 16U) * 16U)] : 0U;
-                        }
-                    }
-                }
-            }
-        };
-
-        if constexpr (USE_MCAST != 0U && NUM_CORES > 1U) {
-            const uint32_t ready_addr = get_semaphore(SEM_READY);
-            const uint32_t valid_addr = get_semaphore(SEM_VALID);
-            const uint32_t one_addr = get_semaphore(SEM_ONE);
-            volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
-            volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);
-            volatile tt_l1_ptr uint32_t* one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr);
-            *one = 1U;
-
-            noc_semaphore_set(valid, 0U);
-            const uint64_t sender_ready = get_noc_addr(SENDER_XY >> 16U, SENDER_XY & 0xFFFFU, ready_addr);
-            noc_semaphore_inc(sender_ready, 1U);
-
-            if (cid == 0U) {
                 read_x_and_wgt_local();
-                noc_semaphore_wait(ready, NUM_CORES);
-                noc_semaphore_set(ready, 0U);
-
-                const uint32_t mc_x0 = MCAST_START_XY >> 16U;
-                const uint32_t mc_y0 = MCAST_START_XY & 0xFFFFU;
-                const uint32_t mc_x1 = MCAST_END_XY >> 16U;
-                const uint32_t mc_y1 = MCAST_END_XY & 0xFFFFU;
-                const uint64_t mc_x = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, x_base);
-                const uint64_t mc_wgt = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wgt_raw_base);
-                const uint64_t mc_valid = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr);
-
-                if (half_live) {
-                    constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
-                    for (uint32_t k = 0U; k < KT; ++k) {
-                        const uint32_t tile_addr = x_base + (k * kBf16TileBytes);
-                        const uint64_t mc_tile = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, tile_addr);
-                        noc_async_write_multicast(tile_addr, mc_tile, kHalfTileBytes, NUM_CORES - 1U, true);
-                    }
-                } else {
-                    noc_async_write_multicast(x_base, mc_x, kXXferBytes, NUM_CORES - 1U, true);
-                }
-                noc_async_write_multicast(wgt_raw_base, mc_wgt, wgt_xfer_bytes, NUM_CORES - 1U, true);
-                noc_semaphore_set_multicast_loopback_src(one_addr, mc_valid, NUM_CORES);
-                noc_async_write_barrier();
-            } else if (count > 0U) {
-                // Non-sender cores prefetch item 0 w_up on NOC_1 while waiting on x multicast.
-                const uint32_t slot0 = raw_idx[group_of[start / NT]];
-                const uint32_t c0 = start % NT;
-                constexpr uint32_t kPushCap = (NB >= 4U) ? 3U : ((NB >= 2U) ? 1U : 0U);
-                for (uint32_t pb = 0U; pb < kPushCap; ++pb) {
-                    issue_w_up_block(slot0, c0, pb);
-                    noc_async_read_barrier();
-                    cb_push_back(CB_W_UP, KB);
-                    ++prefetched_pushed;
-                }
-                if (prefetched_pushed < NB) {
-                    issue_w_up_block(slot0, c0, prefetched_pushed);
-                    prefetched_issued = prefetched_pushed + 1U;
-                } else {
-                    prefetched_issued = prefetched_pushed;
-                }
             }
-            noc_semaphore_wait(valid, 1U);
-        } else {
-            read_x_and_wgt_local();
         }
 
         cb_push_back(CB_X, KT);
@@ -437,7 +551,7 @@ void kernel_main() {
             noc_async_write_barrier();
         }
         if constexpr (USE_MCAST != 0U && NUM_CORES > 1U) {
-            if (active > 0U) {
+            if (active > 0U || WAIT_ROUTER_SEM != 0U) {
                 noc_async_atomic_barrier();
             }
         }
