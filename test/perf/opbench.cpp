@@ -5605,6 +5605,9 @@ void add_gr_read(Table& t) {
     using ttiom::ops::gr_up_mix_output_l1_memory_config;
     using ttiom::ops::gr_write_norm_xn_l1_memory_config;
     using ttiom::ops::GrReadConfig;
+    using ttiom::ops::GrReadGrid;
+    using ttiom::ops::GrReadWriteArgs;
+    using ttiom::ops::GrReadWriteMode;
     using ttiom::ops::GrWriteNormXnLayout;
     using ttiom::ops::plan_dense_stream;
     using ttiom::ops::weight_memory_config;
@@ -5616,12 +5619,79 @@ void add_gr_read(Table& t) {
         WeightFormat wf;
         MathFidelity fid;
         std::uint32_t m_live;
+        GrReadWriteMode write_mode = GrReadWriteMode::None;
+        bool res_l1 = false;
+        GrReadGrid grid = GrReadGrid::Direct16c;
     };
 
     const std::vector<Spec> specs = {
         {"gr_read/bfp8_l1", DataType::BFLOAT8_B, WeightFormat::Bfp8B, MathFidelity::HiFi2, 1U},
         {"gr_read/bf16_l1", DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 1U},
         {"gr_read/bfp8_l1_m4", DataType::BFLOAT8_B, WeightFormat::Bfp8B, MathFidelity::HiFi2, 4U},
+        {"gr_read/bfp8_64c",
+         DataType::BFLOAT8_B,
+         WeightFormat::Bfp8B,
+         MathFidelity::HiFi2,
+         1U,
+         GrReadWriteMode::None,
+         false,
+         GrReadGrid::Grid64c},
+        {"gr_read/bf16_64c",
+         DataType::BFLOAT16,
+         WeightFormat::Bf16,
+         MathFidelity::HiFi4,
+         1U,
+         GrReadWriteMode::None,
+         false,
+         GrReadGrid::Grid64c},
+        {"gr_read/write_norm_bfp8_64c",
+         DataType::BFLOAT8_B,
+         WeightFormat::Bfp8B,
+         MathFidelity::HiFi2,
+         1U,
+         GrReadWriteMode::WriteNorm,
+         false,
+         GrReadGrid::Grid64c},
+        {"gr_read/write_norm_bfp8_64c_res_l1",
+         DataType::BFLOAT8_B,
+         WeightFormat::Bfp8B,
+         MathFidelity::HiFi2,
+         1U,
+         GrReadWriteMode::WriteNorm,
+         true,
+         GrReadGrid::Grid64c},
+        {"gr_read/write_norm_ffn_bfp8_64c",
+         DataType::BFLOAT8_B,
+         WeightFormat::Bfp8B,
+         MathFidelity::HiFi2,
+         1U,
+         GrReadWriteMode::WriteNormFfnCombine,
+         false,
+         GrReadGrid::Grid64c},
+        {"gr_read/write_norm_ffn_bfp8_64c_res_l1",
+         DataType::BFLOAT8_B,
+         WeightFormat::Bfp8B,
+         MathFidelity::HiFi2,
+         1U,
+         GrReadWriteMode::WriteNormFfnCombine,
+         true,
+         GrReadGrid::Grid64c},
+        {"gr_read/write_norm_bfp8_64c_m4",
+         DataType::BFLOAT8_B,
+         WeightFormat::Bfp8B,
+         MathFidelity::HiFi2,
+         4U,
+         GrReadWriteMode::WriteNorm,
+         true,
+         GrReadGrid::Grid64c},
+        {"gr_read/write_norm_bf16_64c",
+         DataType::BFLOAT16,
+         WeightFormat::Bf16,
+         MathFidelity::HiFi4,
+         1U,
+         GrReadWriteMode::WriteNorm,
+         true,
+         GrReadGrid::Grid64c},
     };
 
     for (const auto& s : specs) {
@@ -5659,12 +5729,14 @@ void add_gr_read(Table& t) {
                         zeros(dev, {ds_plan.nt_per_bank * 32U, ds_plan.banks * K_UP}, s.w_dt, Layout::TILE, wu_mc));
                 }
 
+                const GrWriteNormXnLayout xn_layout =
+                    s.grid == GrReadGrid::Grid64c ? GrWriteNormXnLayout::Sharded64c : GrWriteNormXnLayout::Sharded16c;
                 const Tensor xn = zeros(
                     dev,
                     {R, K_DOWN},
                     DataType::FLOAT32,
                     Layout::TILE,
-                    gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded16c));
+                    gr_write_norm_xn_l1_memory_config(info, xn_layout));
                 const std::optional<Tensor> post_out =
                     zeros(dev, {128U, 32U}, DataType::FLOAT32, Layout::TILE, gr_down_post_l1_memory_config(info));
                 const std::optional<Tensor> x_bf16 = zeros(
@@ -5688,10 +5760,49 @@ void add_gr_read(Table& t) {
                 cfg.fidelity = s.fid;
                 cfg.down_weight_format = s.wf;
                 cfg.up_weight_format = s.wf;
+                cfg.write_mode = s.write_mode;
+                cfg.eps = 1e-6f;
+                cfg.zero_centred = true;
+                cfg.grid = s.grid;
+                std::optional<GrReadWriteArgs> wn_args;
+                if (s.write_mode != GrReadWriteMode::None) {
+                    const MemoryConfig res_mc =
+                        s.res_l1 ? gr_write_norm_xn_l1_memory_config(info, xn_layout) : MemoryConfig{};
+                    const MemoryConfig y_mc = gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32);
+                    const Tensor res = zeros(dev, {R, K_DOWN}, DataType::FLOAT32, Layout::TILE, res_mc);
+                    const Tensor res_out = zeros(dev, {R, K_DOWN}, DataType::FLOAT32, Layout::TILE, res_mc);
+                    const Tensor y = zeros(dev, {R, OUT_W}, DataType::FLOAT32, Layout::TILE, y_mc);
+                    std::optional<Tensor> sh;
+                    if (s.write_mode == GrReadWriteMode::WriteNormFfnCombine) {
+                        sh = zeros(dev, {R, OUT_W}, DataType::FLOAT32, Layout::TILE, y_mc);
+                    }
+                    const Tensor post_in =
+                        zeros(dev, {128U, 32U}, DataType::FLOAT32, Layout::TILE, gr_down_post_l1_memory_config(info));
+                    const Tensor norm_w = zeros(dev, {R, K_DOWN}, DataType::BFLOAT16, Layout::TILE);
+                    wn_args = GrReadWriteArgs{
+                        .residual = res,
+                        .y = y,
+                        .shared_y = sh,
+                        .post_in = post_in,
+                        .norm_w = norm_w,
+                        .residual_out = res_out};
+                }
                 const auto cursor = std::make_shared<std::size_t>(0);
                 return {.run = [=] {
                     const std::size_t idx = (*cursor)++ % copies;
-                    gr_read(xn, w_downs[idx], w_ups[idx], post_out, x_bf16, std::nullopt, std::nullopt, cfg, live_rows);
+                    gr_read(
+                        xn,
+                        w_downs[idx],
+                        w_ups[idx],
+                        post_out,
+                        x_bf16,
+                        std::nullopt,
+                        std::nullopt,
+                        cfg,
+                        live_rows,
+                        std::nullopt,
+                        std::nullopt,
+                        wn_args);
                 }};
             },
         });

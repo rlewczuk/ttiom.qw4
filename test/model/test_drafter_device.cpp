@@ -526,7 +526,8 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
     CHECK(fdw->top("mtp.hyper_connection_mixer.input_mix_weight_down.weight").buffer()->size() == kDown256Bytes);
     CHECK(fdw->top("mtp.hyper_connection_mixer.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
 
-    // (a) Fused Drafter GR op counts on eager catch_up (D_A attn + D_A ffn + D_H ffn+hc_head = 3 sites * 3 ops).
+    // (a) Fused Drafter GR op counts on eager catch_up (D_A attn NormOnly + D_A fused write_attn+read_ffn +
+    //     D_H ffn write + hc_head read = 2 gr_write_norm + 3 gr_read).
     dt::set_replay(fs.stack(), false);
     const std::vector<std::int32_t> prompt{100, 200, 300, 400};
     const std::vector<std::int32_t> next_tok{200, 300, 400, 500};
@@ -536,7 +537,7 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
     fs.stack().run(step4);
     const auto fused_cu_ops = count_gr_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
     const std::vector<float> logits_cu4_ref = read_logits(fs.stack(), 0, vocab);
-    CHECK(fused_cu_ops.gr_write_norm == 3);
+    CHECK(fused_cu_ops.gr_write_norm == 2);
     CHECK(fused_cu_ops.gr_read == 3);
     CHECK(fused_cu_ops.gr_down == 0);
     CHECK(fused_cu_ops.gr_up_mix == 0);
@@ -544,7 +545,7 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
     CHECK(fused_cu_ops.hc_post == 0);
 
     // (a2) Read-only PointSink with preserves_fused_path() == true keeps DrafterProgram::segment_h fused
-    //      (3 gr_write_norm ops, no ffn_combine) and produces bitwise-identical logits to points == nullptr.
+    //      (2 gr_write_norm ops, no ffn_combine) and produces bitwise-identical logits to points == nullptr.
     {
         struct ReadOnlyFusedSink final : ttiom::dense::PointSink {
             void step_begin(const Step&) override {}
@@ -571,7 +572,7 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
             return count_gr_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
         }();
         const std::vector<float> logits_cu4_probed = read_logits(fs.stack(), 0, vocab);
-        CHECK(probed_cu_ops.gr_write_norm == 3);
+        CHECK(probed_cu_ops.gr_write_norm == 2);
         CHECK(probed_cu_ops.gr_read == 3);
         CHECK(probed_cu_ops.gr_down == 0);
         CHECK(probed_cu_ops.gr_up_mix == 0);

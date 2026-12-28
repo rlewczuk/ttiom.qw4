@@ -72,4 +72,20 @@ std::unique_ptr<Stage> make_gr_write(StageEnv&, Sublayer, const Stage* share = n
 // The PointMap of the posts and injects at dense::kColumnPitch: [R, 128] on the device ↔ [T, 4] golden.
 const dense::PointMap* post_map();
 
+// Fused 64-core decode (R == 32, gr_fused, !gr_deferred_norm, !gr_points_active(), non-Q8) transitions:
+//   can_run_fused_gr_write_*: side-effect-free eligibility predicates for gating L1-only residual handoffs.
+//   try_run_fused_gr_write_attn_read_ffn: gr_write_attn(layer) + gr_read_ffn(layer) in 1 op.
+//   try_run_fused_gr_write_ffn_read_next: gr_write_ffn(prev_layer) + gr_read_attn(prev_layer + 1) or final_mix in 1 op.
+// Return true if eligible / executed fused; try_run_* return false without side effects if any precondition fails.
+bool can_run_fused_gr_write_attn_read_ffn(const Stage& gr_write_attn, const Stage& gr_read_ffn, int layer);
+bool can_run_fused_gr_write_ffn_read_next(const Stage& gr_write_ffn, const Stage& gr_read_next, int prev_layer);
+bool try_run_fused_gr_write_attn_read_ffn(
+    Stage& gr_write_attn, Stage& gr_read_ffn, int layer, bool residual_in_l1 = false, bool residual_out_l1 = false);
+bool try_run_fused_gr_write_ffn_read_next(
+    Stage& gr_write_ffn,
+    Stage& gr_read_next,
+    int prev_layer,
+    bool residual_in_l1 = false,
+    bool residual_out_l1 = false);
+
 }  // namespace ttiom::models::qwen4

@@ -263,6 +263,8 @@ void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(la
 void Program::ffn_tail_fast(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(layer, hooks, /*fast=*/true); }
 
 dense::RouterFastResult Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks, bool run_dpos_at_0) {
+    bool gr_read_attn_done = false;
+    bool streams_in_l1 = false;
     if (layer == 0) {
         if (fast && env_.R == dense::kDecodeRows) {
             if (device_embedding_ != nullptr) {
@@ -276,6 +278,41 @@ dense::RouterFastResult Program::segment_prefix(int layer, bool fast, dense::Seg
         }
         ZoneScopedN("ttiom.stage.embed");
         dense::expand_embedding(b_.e0, b_.streams);
+    } else if (
+        !engram_layer(layer) && env_.gr_fused && env_.R == 32 && !env_.gr_deferred_norm && !env_.gr_points_active()) {
+        const int prev = layer - 1;
+        const bool routed_in_l1 = b_.routed_l1.has_value() && b_.handoff.routed_writes_l1;
+        if (!routed_in_l1) {
+            if (fast) {
+                hooks.moe_copy_hot(prev, b_.routed);
+            } else {
+                hooks.moe_combine(prev, b_.routed);
+            }
+            env_.point("routed.out", prev, b_.routed);
+        }
+        const bool use_streams_l1 = !env_.gr_points_active() && can_run_fused_gr_write_attn_read_ffn(
+                                                                    *slots_.gr_write_attn, *slots_.gr_read_ffn, layer);
+        const bool residual_in_l1 =
+            static_cast<std::size_t>(prev) < mid_in_l1_.size() && mid_in_l1_[static_cast<std::size_t>(prev)];
+        {
+            ZoneScopedN("ttiom.stage.gr_read_attn");
+            gr_read_attn_done = try_run_fused_gr_write_ffn_read_next(
+                *slots_.gr_write_ffn,
+                *slots_.gr_read_attn,
+                prev,
+                /*residual_in_l1=*/residual_in_l1,
+                /*residual_out_l1=*/use_streams_l1);
+        }
+        if (gr_read_attn_done) {
+            streams_in_l1 = use_streams_l1;
+            env_.point("out", prev, b_.streams);
+        } else {
+            {
+                ZoneScopedN("ttiom.stage.gr_write_ffn");
+                slots_.gr_write_ffn->run(prev);
+            }
+            env_.point("out", prev, b_.streams);
+        }
     } else if (fast) {
         ffn_tail_fast(layer - 1, hooks);
     } else {
@@ -288,7 +325,7 @@ dense::RouterFastResult Program::segment_prefix(int layer, bool fast, dense::Seg
             slots_.engram->run(layer, *rows);
         }
     }
-    {
+    if (!gr_read_attn_done) {
         ZoneScopedN("ttiom.stage.gr_read_attn");
         slots_.gr_read_attn->run(layer);  // streams → attn_x, attn_x32, attn_post
     }
@@ -299,14 +336,35 @@ dense::RouterFastResult Program::segment_prefix(int layer, bool fast, dense::Seg
         ZoneScopedN("ttiom.stage.gdn");
         slots_.gdn->run(layer);  // attn_x → attn_y
     }
-    {
-        ZoneScopedN("ttiom.stage.gr_write_attn");
-        slots_.gr_write_attn->run(layer);  // mid = streams + attn_post · attn_y
-    }
-    env_.point("mid", layer, b_.mid);
+    bool gr_ffn_fused = false;
+    const Stage& next_gr_read = (layer == last_) ? *slots_.final_mix : *slots_.gr_read_attn;
+    const bool use_mid_l1 = !env_.gr_points_active() && !engram_layer(layer + 1) &&
+                            can_run_fused_gr_write_ffn_read_next(*slots_.gr_write_ffn, next_gr_read, layer);
     {
         ZoneScopedN("ttiom.stage.gr_read_ffn");
-        slots_.gr_read_ffn->run(layer);  // mid → ffn_x, ffn_x32, ffn_post
+        gr_ffn_fused = try_run_fused_gr_write_attn_read_ffn(
+            *slots_.gr_write_attn,
+            *slots_.gr_read_ffn,
+            layer,
+            /*residual_in_l1=*/streams_in_l1,
+            /*residual_out_l1=*/use_mid_l1);
+    }
+    if (static_cast<std::size_t>(layer) >= mid_in_l1_.size()) {
+        mid_in_l1_.resize(static_cast<std::size_t>(layer) + 1U, false);
+    }
+    mid_in_l1_[static_cast<std::size_t>(layer)] = gr_ffn_fused && use_mid_l1;
+    if (gr_ffn_fused) {
+        env_.point("mid", layer, b_.mid);
+    } else {
+        {
+            ZoneScopedN("ttiom.stage.gr_write_attn");
+            slots_.gr_write_attn->run(layer);  // mid = streams + attn_post · attn_y
+        }
+        env_.point("mid", layer, b_.mid);
+        {
+            ZoneScopedN("ttiom.stage.gr_read_ffn");
+            slots_.gr_read_ffn->run(layer);  // mid → ffn_x, ffn_x32, ffn_post
+        }
     }
     dense::RouterFastResult fast_res{};
     {
@@ -392,9 +450,55 @@ void Program::head_only() {
     }
 }
 
-void Program::segment_h(dense::SegmentHooks& hooks) {
-    ffn_tail_last(hooks);
+void Program::segment_h_impl(dense::SegmentHooks& hooks, bool fast) {
+    if (env_.gr_fused && env_.R == 32 && !env_.gr_deferred_norm && !env_.gr_points_active()) {
+        const bool routed_in_l1 = b_.routed_l1.has_value() && b_.handoff.routed_writes_l1;
+        if (!routed_in_l1) {
+            if (fast) {
+                hooks.moe_copy_hot(last_, b_.routed);
+            } else {
+                hooks.moe_combine(last_, b_.routed);
+            }
+            env_.point("routed.out", last_, b_.routed);
+        }
+        bool fused = false;
+        const bool residual_in_l1 =
+            !env_.gr_points_active() && static_cast<std::size_t>(last_) < mid_in_l1_.size() && mid_in_l1_[last_];
+        {
+            ZoneScopedN("ttiom.stage.gr_write_ffn");
+            fused = try_run_fused_gr_write_ffn_read_next(
+                *slots_.gr_write_ffn,
+                *slots_.final_mix,
+                last_,
+                /*residual_in_l1=*/residual_in_l1,
+                /*residual_out_l1=*/false);
+        }
+        if (fused) {
+            env_.point("out", last_, b_.streams);
+            {
+                ZoneScopedN("ttiom.stage.head");
+                slots_.head->run(kTopLayer);
+            }
+            return;
+        }
+        {
+            ZoneScopedN("ttiom.stage.gr_write_ffn");
+            slots_.gr_write_ffn->run(last_);
+        }
+        env_.point("out", last_, b_.streams);
+        head_only();
+        return;
+    }
+    if (fast) {
+        ffn_tail_fast_last(hooks);
+    } else {
+        ffn_tail_last(hooks);
+    }
     head_only();
 }
+
+void Program::segment_h(dense::SegmentHooks& hooks) { segment_h_impl(hooks, /*fast=*/false); }
+
+void Program::segment_h_fast(dense::SegmentHooks& hooks) { segment_h_impl(hooks, /*fast=*/true); }
 
 }  // namespace ttiom::models::qwen4

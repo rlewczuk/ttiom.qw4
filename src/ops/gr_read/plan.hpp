@@ -31,6 +31,10 @@ GrReadPlan plan_gr_read(
     ttnn::DataType w_down_dtype,
     ttnn::DataType w_up_dtype,
     std::optional<ttnn::DataType> mirror_dtype = std::nullopt,
-    std::optional<ttnn::Shape> up_scales = std::nullopt);
+    std::optional<ttnn::Shape> up_scales = std::nullopt,
+    bool res_is_l1 = false,
+    bool res_out_is_l1 = false,
+    ttnn::DataType y_dtype = ttnn::DataType::FLOAT32,
+    ttnn::DataType shared_dtype = ttnn::DataType::FLOAT32);
 
 }  // namespace ttiom::ops::detail

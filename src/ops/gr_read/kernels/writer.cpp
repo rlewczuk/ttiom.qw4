@@ -124,8 +124,8 @@ void kernel_main() {
     cb_reserve_back(CB_UP_RECV, 16);
     const uint32_t up_recv_base = get_write_ptr(CB_UP_RECV);
 
-    // 1. When XN_DOWN_MODE == 1 (Direct16c L1 zero-copy), publish CB_IN0 immediately so TRISC starts GrDown Phase 1
-    //    without waiting for the live_rows_table read.
+    // 1. When XN_DOWN_MODE == 1 (Direct16c L1 zero-copy), publish CB_IN0 immediately so TRISC starts
+    //    GrDown Phase 1 without waiting for the live_rows_table read.
     if constexpr (XN_DOWN_MODE == 1) {
         cb_reserve_back(CB_IN0, DOWN_KT_PER_WORKER);
         cb_push_back(CB_IN0, DOWN_KT_PER_WORKER);
@@ -203,33 +203,34 @@ void kernel_main() {
         cb_push_back(CB_IN0, DOWN_KT_PER_WORKER);
     }
 
-    // 3. Issue async reads for GrUpMix CB_XN (16 tiles: 4 streams x 4 local output tiles)
-    //    so they overlap completely with GrDown Phase 1 matmul.
+    // 3. Issue async reads for GrUpMix CB_XN (16 tiles: 4 streams x 4 local output tiles), overlapped with GrDown P1.
     const uint32_t xn_up_arg_base = arg_idx;
-    cb_reserve_back(CB_XN, 16);
-    const uint32_t xn_dst_base = get_write_ptr(CB_XN);
-    for (uint32_t s = 0; s < 4; ++s) {
-        for (uint32_t lu = 0; lu < 4; ++lu) {
-            const uint32_t slot = s * 4 + lu;
-            const uint32_t dst = xn_dst_base + slot * kFp32TileBytes;
-            uint64_t src_noc = 0;
-            if constexpr (XN_UP_MODE == 0) {
-                const auto xn_acc = TensorAccessor(xn_args, xn_addr, kFp32TileBytes);
-                src_noc = xn_acc.get_noc_addr(s * 64 + up_out_u_start + lu);
-            } else if constexpr (XN_UP_MODE == 2) {
-                uint32_t sx = 0;
-                uint32_t sy = 0;
-                unpack_xy(get_arg_val<uint32_t>(xn_up_arg_base + s * 2), sx, sy);
-                const uint32_t soff = get_arg_val<uint32_t>(xn_up_arg_base + s * 2 + 1) + lu * kFp32TileBytes;
-                src_noc = get_noc_addr(sx, sy, xn_addr + soff);
-            } else {
-                uint32_t sx = 0;
-                uint32_t sy = 0;
-                unpack_xy(get_arg_val<uint32_t>(xn_up_arg_base + slot * 2), sx, sy);
-                const uint32_t soff = get_arg_val<uint32_t>(xn_up_arg_base + slot * 2 + 1);
-                src_noc = get_noc_addr(sx, sy, xn_addr + soff);
+    {
+        cb_reserve_back(CB_XN, 16);
+        const uint32_t xn_dst_base = get_write_ptr(CB_XN);
+        for (uint32_t s = 0; s < 4; ++s) {
+            for (uint32_t lu = 0; lu < 4; ++lu) {
+                const uint32_t slot = s * 4 + lu;
+                const uint32_t dst = xn_dst_base + slot * kFp32TileBytes;
+                uint64_t src_noc = 0;
+                if constexpr (XN_UP_MODE == 0) {
+                    const auto xn_acc = TensorAccessor(xn_args, xn_addr, kFp32TileBytes);
+                    src_noc = xn_acc.get_noc_addr(s * 64 + up_out_u_start + lu);
+                } else if constexpr (XN_UP_MODE == 2) {
+                    uint32_t sx = 0;
+                    uint32_t sy = 0;
+                    unpack_xy(get_arg_val<uint32_t>(xn_up_arg_base + s * 2), sx, sy);
+                    const uint32_t soff = get_arg_val<uint32_t>(xn_up_arg_base + s * 2 + 1) + lu * kFp32TileBytes;
+                    src_noc = get_noc_addr(sx, sy, xn_addr + soff);
+                } else {
+                    uint32_t sx = 0;
+                    uint32_t sy = 0;
+                    unpack_xy(get_arg_val<uint32_t>(xn_up_arg_base + slot * 2), sx, sy);
+                    const uint32_t soff = get_arg_val<uint32_t>(xn_up_arg_base + slot * 2 + 1);
+                    src_noc = get_noc_addr(sx, sy, xn_addr + soff);
+                }
+                read_fp32_tile_or_live(src_noc, dst, fast_live, live_bytes);
             }
-            read_fp32_tile_or_live(src_noc, dst, fast_live, live_bytes);
         }
     }
 
@@ -294,7 +295,7 @@ void kernel_main() {
         }
     }
 
-    // 6. All 16 cores wait for all 8 act tiles to arrive in CB_ACT, and complete overlapped CB_XN reads.
+    // 6. All 16 cores wait for all 8 act tiles to arrive in CB_ACT, and finish CB_XN reads.
     {
         noc_semaphore_wait(sem_act, UP_KT);
         noc_semaphore_set(sem_act, 0);

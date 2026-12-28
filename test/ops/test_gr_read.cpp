@@ -18,6 +18,7 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
@@ -247,6 +248,54 @@ TEST_SUITE("host") {
         CHECK(p.cb_w_up_tiles == 128U);
         CHECK(p.up_blk_n == 4U);
         CHECK(p.cb_up_part_tiles == 16U);
+    }
+
+    TEST_CASE("plan_gr_read budgets Grid64c WriteNorm and WriteNormFfnCombine CBs and rejects Direct16c WriteNorm") {
+        const DenseStreamDeviceInfo dev = p150a_device();
+        for (const GrReadWriteMode mode : {GrReadWriteMode::WriteNorm, GrReadWriteMode::WriteNormFfnCombine}) {
+            const GrReadConfig cfg{
+                .emit_inject = true,
+                .emit_bf16 = true,
+                .emit_fp32 = false,
+                .mirror_dram = false,
+                .fidelity = MathFidelity::HiFi2,
+                .write_mode = mode,
+                .eps = 1e-6f,
+                .zero_centred = true,
+                .grid = GrReadGrid::Grid64c,
+            };
+            const GrReadPlan p_dram = plan_gr_read(
+                8192,
+                288,
+                dev,
+                cfg,
+                DataType::BFLOAT8_B,
+                DataType::BFLOAT8_B,
+                std::nullopt,
+                std::nullopt,
+                false,
+                false);
+            const GrReadPlan p_l1 = plan_gr_read(
+                8192, 288, dev, cfg, DataType::BFLOAT8_B, DataType::BFLOAT8_B, std::nullopt, std::nullopt, true, true);
+            CHECK(p_dram.cb_bytes <= dev.l1_available_bytes);
+            CHECK(p_l1.cb_bytes < p_dram.cb_bytes);
+
+            const GrReadPlan p_bf16 = plan_gr_read(
+                8192, 288, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, std::nullopt, std::nullopt, false, false);
+            CHECK(p_bf16.cb_bytes <= dev.l1_available_bytes);
+
+            GrReadConfig d16_cfg = cfg;
+            d16_cfg.grid = GrReadGrid::Direct16c;
+            CHECK_THROWS_AS(
+                plan_gr_read(8192, 288, dev, d16_cfg, DataType::BFLOAT8_B, DataType::BFLOAT8_B), std::invalid_argument);
+        }
+
+        GrReadConfig bad_eps;
+        bad_eps.write_mode = GrReadWriteMode::WriteNorm;
+        bad_eps.grid = GrReadGrid::Grid64c;
+        bad_eps.eps = 0.0f;
+        CHECK_THROWS_AS(
+            plan_gr_read(8192, 288, dev, bad_eps, DataType::BFLOAT8_B, DataType::BFLOAT8_B), std::invalid_argument);
     }
 
     TEST_CASE("plan_gr_read supports emit_inject=false and independent weight formats including Q8Code") {
@@ -709,5 +758,325 @@ TEST_SUITE("device") {
                 sd_q8,
                 std::nullopt),
             std::invalid_argument);
+    }
+
+    TEST_CASE(
+        "gr_read Grid64c standalone and write_norm bitwise matches gr_write_norm + gr_read across modes, M_live, "
+        "L1/DRAM, and trace (Exact)") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        const MemoryConfig sh64 = gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded64c);
+        const MemoryConfig sh16 = gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded16c);
+        const MemoryConfig post_l1_mc = gr_down_post_l1_memory_config(info);
+        const MemoryConfig y_l1_fp32_mc = gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32);
+        const MemoryConfig x_l1_bf16_mc = gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16);
+        const MemoryConfig x_l1_fp32_mc = gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32);
+
+        const Tensor res_dram =
+            upload_tile_tensor(dev, make_random_floats(32ULL * 8192ULL, 901, 0.4F), 32, 8192, DataType::FLOAT32);
+        const Tensor res_l1_64 = ttnn::to_memory_config(res_dram, sh64);
+        const Tensor y_dram =
+            upload_tile_tensor(dev, make_random_floats(32ULL * 2048ULL, 902, 0.3F), 32, 2048, DataType::FLOAT32);
+        const Tensor y_l1 = ttnn::to_memory_config(y_dram, y_l1_fp32_mc);
+        const Tensor sh_dram =
+            upload_tile_tensor(dev, make_random_floats(32ULL * 2048ULL, 903, 0.25F), 32, 2048, DataType::FLOAT32);
+        const Tensor sh_l1 = ttnn::to_memory_config(sh_dram, y_l1_fp32_mc);
+        const Tensor norm_w =
+            upload_tile_tensor(dev, make_random_floats(32ULL * 8192ULL, 904, 0.2F), 32, 8192, DataType::BFLOAT16);
+
+        const auto post_vals = make_random_floats(32ULL * 32ULL, 905, 0.5F);
+        const Tensor post_in_dram = upload_tile_tensor(dev, post_vals, 32, 32, DataType::FLOAT32);
+        std::vector<float> post_rep(128ULL * 32ULL);
+        for (std::size_t r = 0; r < 4; ++r) {
+            std::copy(
+                post_vals.begin(), post_vals.end(), post_rep.begin() + static_cast<std::ptrdiff_t>(r * 32ULL * 32ULL));
+        }
+        const Tensor post_in_l1 = upload_tile_tensor(dev, post_rep, 128, 32, DataType::FLOAT32, post_l1_mc);
+
+        const Tensor wd_bfp8 = pack_w_down(dev, 288, DataType::BFLOAT8_B, 906);
+        const Tensor wd_bfp8_256 = pack_w_down(dev, 256, DataType::BFLOAT8_B, 907);
+        const Tensor wu_bfp8 = pack_w_up(dev, DataType::BFLOAT8_B, 908);
+        const Tensor wd_bf16 = pack_w_down(dev, 288, DataType::BFLOAT16, 909);
+        const Tensor wu_bf16 = pack_w_up(dev, DataType::BFLOAT16, 910);
+
+        const Tensor xn_ref16 = alloc_tile_tensor(dev, 32, 8192, DataType::FLOAT32, sh16);
+        const Tensor xn_ref64 = alloc_tile_tensor(dev, 32, 8192, DataType::FLOAT32, sh64);
+        const Tensor xn_got64 = alloc_tile_tensor(dev, 32, 8192, DataType::FLOAT32, sh64);
+        const Tensor rout_ref = alloc_tile_tensor(dev, 32, 8192, DataType::FLOAT32, MemoryConfig{});
+        const Tensor rout_got_dram = alloc_tile_tensor(dev, 32, 8192, DataType::FLOAT32, MemoryConfig{});
+        const Tensor rout_got_l1 = alloc_tile_tensor(dev, 32, 8192, DataType::FLOAT32, sh64);
+        const Tensor post_ref = alloc_tile_tensor(dev, 128, 32, DataType::FLOAT32, post_l1_mc);
+        const Tensor post_got = alloc_tile_tensor(dev, 128, 32, DataType::FLOAT32, post_l1_mc);
+        const Tensor x_bf16_ref = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, x_l1_bf16_mc);
+        const Tensor x_bf16_got = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, x_l1_bf16_mc);
+        const Tensor x_fp32_ref = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, x_l1_fp32_mc);
+        const Tensor x_fp32_got = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, x_l1_fp32_mc);
+
+        constexpr float kEps = 1e-6f;
+
+        // 0. Direct16c rejects write_mode != None on device.
+        CHECK_THROWS_AS(
+            gr_read(
+                xn_ref16,
+                wd_bfp8,
+                wu_bfp8,
+                post_got,
+                x_bf16_got,
+                std::nullopt,
+                std::nullopt,
+                GrReadConfig{
+                    .emit_inject = true,
+                    .emit_bf16 = true,
+                    .fidelity = MathFidelity::HiFi2,
+                    .write_mode = GrReadWriteMode::WriteNorm,
+                    .eps = kEps,
+                    .zero_centred = true,
+                    .grid = GrReadGrid::Direct16c},
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                GrReadWriteArgs{
+                    .residual = res_dram,
+                    .y = y_dram,
+                    .shared_y = std::nullopt,
+                    .post_in = post_in_l1,
+                    .norm_w = norm_w,
+                    .residual_out = rout_got_dram}),
+            std::invalid_argument);
+
+        // 1. Standalone Grid64c (write_mode == None) vs Direct16c across BFP8/BF16 and M_live = 1, 4, 32.
+        for (const bool bfp8 : {true, false}) {
+            const Tensor& wd = bfp8 ? wd_bfp8 : wd_bf16;
+            const Tensor& wu = bfp8 ? wu_bfp8 : wu_bf16;
+            const MathFidelity fid = bfp8 ? MathFidelity::HiFi2 : MathFidelity::HiFi4;
+            for (const std::uint32_t m_live : {1U, 4U, 32U}) {
+                INFO("standalone bfp8=" << bfp8 << " m_live=" << m_live);
+                const Tensor lr = make_live_rows_table(dev, m_live);
+                gr_write_norm(
+                    res_dram,
+                    y_l1,
+                    sh_l1,
+                    post_in_l1,
+                    norm_w,
+                    rout_ref,
+                    xn_ref16,
+                    GrWriteNormConfig{.mode = GrWriteNormMode::WriteNormFfnCombine, .eps = kEps, .zero_centred = true},
+                    lr);
+                gr_write_norm(
+                    res_dram,
+                    y_l1,
+                    sh_l1,
+                    post_in_l1,
+                    norm_w,
+                    rout_ref,
+                    xn_ref64,
+                    GrWriteNormConfig{.mode = GrWriteNormMode::WriteNormFfnCombine, .eps = kEps, .zero_centred = true},
+                    lr);
+                gr_read(
+                    xn_ref16,
+                    wd,
+                    wu,
+                    post_ref,
+                    x_bf16_ref,
+                    std::nullopt,
+                    std::nullopt,
+                    GrReadConfig{.emit_inject = true, .emit_bf16 = true, .fidelity = fid},
+                    lr);
+                gr_read(
+                    xn_ref64,
+                    wd,
+                    wu,
+                    post_got,
+                    x_bf16_got,
+                    std::nullopt,
+                    std::nullopt,
+                    GrReadConfig{.emit_inject = true, .emit_bf16 = true, .fidelity = fid, .grid = GrReadGrid::Grid64c},
+                    lr);
+                check_fp32_bitwise_rows(post_got, post_ref, m_live, 32, 4);
+                check_bf16_bitwise_rows(x_bf16_got, x_bf16_ref, m_live, 2048);
+            }
+        }
+
+        // 2. Fused Grid64c WriteNorm + WriteNormFfnCombine across M_live = 1, 2, 4, 32, L1/DRAM I/O, inject/no-inject,
+        //    BF16/FP32 output, BFP8/BF16 weights.
+        struct Case {
+            GrReadWriteMode mode;
+            bool bfp8;
+            bool emit_inject;
+            bool emit_fp32;
+            bool res_l1;
+            bool y_l1;
+            bool post_l1;
+        };
+        const std::vector<Case> cases = {
+            {GrReadWriteMode::WriteNorm, true, true, false, false, false, true},
+            {GrReadWriteMode::WriteNorm, true, true, true, true, true, true},
+            {GrReadWriteMode::WriteNormFfnCombine, true, true, false, false, true, true},
+            {GrReadWriteMode::WriteNormFfnCombine, true, false, true, true, true, false},
+            {GrReadWriteMode::WriteNorm, false, true, false, false, false, true},
+        };
+        for (const Case& c : cases) {
+            const bool ffn = (c.mode == GrReadWriteMode::WriteNormFfnCombine);
+            const Tensor& wd = c.bfp8 ? (c.emit_inject ? wd_bfp8 : wd_bfp8_256) : wd_bf16;
+            const Tensor& wu = c.bfp8 ? wu_bfp8 : wu_bf16;
+            const MathFidelity fid = c.bfp8 ? MathFidelity::HiFi2 : MathFidelity::HiFi4;
+            const Tensor& y_in = c.y_l1 ? y_l1 : y_dram;
+            const std::optional<Tensor> sh_in = ffn ? std::optional<Tensor>(c.y_l1 ? sh_l1 : sh_dram) : std::nullopt;
+            const Tensor& pin = c.post_l1 ? post_in_l1 : post_in_dram;
+
+            for (const std::uint32_t m_live : {1U, 2U, 4U, 32U}) {
+                INFO(
+                    "mode=" << static_cast<int>(c.mode) << " bfp8=" << c.bfp8 << " inject=" << c.emit_inject
+                            << " fp32=" << c.emit_fp32 << " res_l1=" << c.res_l1 << " y_l1=" << c.y_l1
+                            << " post_l1=" << c.post_l1 << " m_live=" << m_live);
+                const Tensor lr = make_live_rows_table(dev, m_live);
+
+                gr_write_norm(
+                    res_dram,
+                    y_in,
+                    sh_in,
+                    pin,
+                    norm_w,
+                    rout_ref,
+                    xn_ref16,
+                    GrWriteNormConfig{
+                        .mode = ffn ? GrWriteNormMode::WriteNormFfnCombine : GrWriteNormMode::WriteNorm,
+                        .eps = kEps,
+                        .zero_centred = true},
+                    lr);
+                gr_read(
+                    xn_ref16,
+                    wd,
+                    wu,
+                    c.emit_inject ? std::optional<Tensor>(post_ref) : std::nullopt,
+                    x_bf16_ref,
+                    c.emit_fp32 ? std::optional<Tensor>(x_fp32_ref) : std::nullopt,
+                    std::nullopt,
+                    GrReadConfig{
+                        .emit_inject = c.emit_inject, .emit_bf16 = true, .emit_fp32 = c.emit_fp32, .fidelity = fid},
+                    lr);
+
+                const Tensor& res_in = c.res_l1 ? res_l1_64 : res_dram;
+                const Tensor& rout_got = c.res_l1 ? rout_got_l1 : rout_got_dram;
+                gr_read(
+                    xn_got64,
+                    wd,
+                    wu,
+                    c.emit_inject ? std::optional<Tensor>(post_got) : std::nullopt,
+                    x_bf16_got,
+                    c.emit_fp32 ? std::optional<Tensor>(x_fp32_got) : std::nullopt,
+                    std::nullopt,
+                    GrReadConfig{
+                        .emit_inject = c.emit_inject,
+                        .emit_bf16 = true,
+                        .emit_fp32 = c.emit_fp32,
+                        .fidelity = fid,
+                        .write_mode = c.mode,
+                        .eps = kEps,
+                        .zero_centred = true,
+                        .grid = GrReadGrid::Grid64c},
+                    lr,
+                    std::nullopt,
+                    std::nullopt,
+                    GrReadWriteArgs{
+                        .residual = res_in,
+                        .y = y_in,
+                        .shared_y = sh_in,
+                        .post_in = pin,
+                        .norm_w = norm_w,
+                        .residual_out = rout_got});
+
+                check_fp32_bitwise_rows(rout_got, rout_ref, m_live, 8192);
+                check_fp32_bitwise_rows(xn_got64, xn_ref16, m_live, 8192);
+                check_bf16_bitwise_rows(x_bf16_got, x_bf16_ref, m_live, 2048);
+                if (c.emit_fp32) {
+                    check_fp32_bitwise_rows(x_fp32_got, x_fp32_ref, m_live, 2048);
+                }
+                if (c.emit_inject) {
+                    check_fp32_bitwise_rows(post_got, post_ref, m_live, 32, 4);
+                }
+            }
+        }
+
+        // 3. Metal trace replay parity on Grid64c with dynamic M_live = 1 -> 4 -> 32.
+        const Tensor lr_trace = make_live_rows_table(dev, 1U);
+        const GrReadConfig trace_cfg{
+            .emit_inject = true,
+            .emit_bf16 = true,
+            .fidelity = MathFidelity::HiFi2,
+            .write_mode = GrReadWriteMode::WriteNormFfnCombine,
+            .eps = kEps,
+            .zero_centred = true,
+            .grid = GrReadGrid::Grid64c};
+        const GrReadWriteArgs trace_wn{
+            .residual = res_l1_64,
+            .y = y_l1,
+            .shared_y = sh_l1,
+            .post_in = post_in_l1,
+            .norm_w = norm_w,
+            .residual_out = rout_got_l1};
+        // Warmup compile before trace capture.
+        gr_read(
+            xn_got64,
+            wd_bfp8,
+            wu_bfp8,
+            post_got,
+            x_bf16_got,
+            std::nullopt,
+            std::nullopt,
+            trace_cfg,
+            lr_trace,
+            std::nullopt,
+            std::nullopt,
+            trace_wn);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+        const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, std::nullopt);
+        gr_read(
+            xn_got64,
+            wd_bfp8,
+            wu_bfp8,
+            post_got,
+            x_bf16_got,
+            std::nullopt,
+            std::nullopt,
+            trace_cfg,
+            lr_trace,
+            std::nullopt,
+            std::nullopt,
+            trace_wn);
+        ttnn::operations::trace::end_trace_capture(&dev, tid, std::nullopt);
+
+        for (const std::uint32_t m_live : {1U, 4U, 32U}) {
+            const Tensor lr_src = make_live_rows_table(dev, m_live);
+            ttnn::copy(lr_src, lr_trace);
+            ttnn::operations::trace::execute_trace(&dev, tid, std::nullopt, true);
+
+            gr_write_norm(
+                res_dram,
+                y_l1,
+                sh_l1,
+                post_in_l1,
+                norm_w,
+                rout_ref,
+                xn_ref16,
+                GrWriteNormConfig{.mode = GrWriteNormMode::WriteNormFfnCombine, .eps = kEps, .zero_centred = true},
+                lr_src);
+            gr_read(
+                xn_ref16,
+                wd_bfp8,
+                wu_bfp8,
+                post_ref,
+                x_bf16_ref,
+                std::nullopt,
+                std::nullopt,
+                GrReadConfig{.emit_inject = true, .emit_bf16 = true, .fidelity = MathFidelity::HiFi2},
+                lr_src);
+
+            check_fp32_bitwise_rows(rout_got_l1, rout_ref, m_live, 8192);
+            check_bf16_bitwise_rows(x_bf16_got, x_bf16_ref, m_live, 2048);
+            check_fp32_bitwise_rows(post_got, post_ref, m_live, 32, 4);
+        }
+        ttnn::operations::trace::release_trace(&dev, tid);
     }
 }  // TEST_SUITE("device")

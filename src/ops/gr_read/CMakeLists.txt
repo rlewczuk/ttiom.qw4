@@ -7,6 +7,9 @@ ttiom_embed_kernels(gr_read
         reader
         writer
         compute
+        reader_64c
+        writer_64c
+        compute_64c
 )
 
 target_sources(libttiom

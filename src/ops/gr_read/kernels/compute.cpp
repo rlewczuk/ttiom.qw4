@@ -131,19 +131,19 @@ void kernel_main() {
 
     const uint32_t reduce_n = get_arg_val<uint32_t>(0);
 
+    uint32_t m_live = 32;
+    bool fast_live = false;
+    bool half_live = false;
+
     compute_kernel_hw_startup(CB_W_DOWN, CB_IN0, CB_DOWN_PART);
     do_matmul_init_shape(CB_IN0, CB_W_DOWN, 1, 1, false);
     pack_reconfig_data_format(CB_DOWN_PART);
 
-    // ---- GrDown Phase 1: split-K matmul -> CB_DOWN_PART ----
     // Wait for CB_LIVE on TRISC0 before ni=0 so that after ni=0's unpack->math->pack sync, all 3 TRISCs
     // are causally after BRISC's CB_LIVE write and can safely switch ni=1..DOWN_NT-1 to 16x32 half-tile matmul.
     if constexpr (HAS_LIVE_ROWS != 0) {
         cb_wait_front(CB_LIVE, 1);
     }
-    uint32_t m_live = 32;
-    bool fast_live = false;
-    bool half_live = false;
     cb_wait_front(CB_IN0, DOWN_KT_PER_WORKER);
     {
         DeviceZoneScopedN("grr_c_down_p1");

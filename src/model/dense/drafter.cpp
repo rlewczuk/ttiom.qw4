@@ -542,9 +542,13 @@ void DrafterProgram::segment_a() {
     gr_read_attn_->run(drafter_layer_);
     qsa_->run(drafter_layer_);
     env_.point("attn.y", drafter_layer_, b_.attn_y);
-    gr_write_attn_->run(drafter_layer_);
-    env_.point("mid", drafter_layer_, b_.mid);
-    gr_read_ffn_->run(drafter_layer_);
+    if (!try_run_fused_gr_write_attn_read_ffn(*gr_write_attn_, *gr_read_ffn_, drafter_layer_)) {
+        gr_write_attn_->run(drafter_layer_);
+        env_.point("mid", drafter_layer_, b_.mid);
+        gr_read_ffn_->run(drafter_layer_);
+    } else {
+        env_.point("mid", drafter_layer_, b_.mid);
+    }
     router_->run(drafter_layer_);
 }
 

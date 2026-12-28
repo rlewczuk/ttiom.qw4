@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include <ttnn/tensor/tensor.hpp>
 
@@ -83,6 +84,7 @@ public:
     void segment_b_shared(int layer);
     void segment_b_hot(int layer, dense::SegmentHooks&);
     void segment_h(dense::SegmentHooks&);
+    void segment_h_fast(dense::SegmentHooks&);
     // Split H for Prefill Sweeps with drafter_fill: ffn_tail_last runs per chunk (forming streams for DrafterPrefill),
     // head_only runs on the last chunk only.
     void ffn_tail_last(dense::SegmentHooks&);
@@ -111,11 +113,13 @@ private:
     bool qsa_layer(int layer) const;
     void ffn_tail(int layer, dense::SegmentHooks&);  // layer's, in segment A of the next layer or H
     void ffn_tail_impl(int layer, dense::SegmentHooks&, bool fast);
+    void segment_h_impl(dense::SegmentHooks&, bool fast);
     dense::RouterFastResult segment_prefix(int layer, bool fast, dense::SegmentHooks&, bool run_dpos_at_0 = true);
 
     dense::ShapeEnv& shape_;  // the Runtime's per-step fields; env_.shape refers to it
     Recipe& recipe_;
-    int last_;  // the last layer
+    int last_;                     // the last layer
+    std::vector<bool> mid_in_l1_;  // per-layer: true when layer's gr_write_attn wrote residual_out to mid_l1_64c
     Buffers b_;
     StepTables tables_;
     StageEnv env_;

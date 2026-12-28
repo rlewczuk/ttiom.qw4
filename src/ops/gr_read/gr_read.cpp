@@ -3,6 +3,7 @@
 #include "ttiom/ops/gr_read.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -25,6 +26,7 @@
 #include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
+#include "ttiom/ops/gr_write_norm.hpp"
 #include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::ops {
@@ -126,6 +128,10 @@ struct GrReadDeviceOperation {
         std::optional<WeightFormat> down_weight_format = std::nullopt;
         std::optional<WeightFormat> up_weight_format = std::nullopt;
         std::uint32_t n_down = 0;
+        GrReadWriteMode write_mode = GrReadWriteMode::None;
+        std::uint32_t eps_bits = 0;
+        bool zero_centred = true;
+        GrReadGrid grid = GrReadGrid::Direct16c;
     };
     struct tensor_args_t {
         const Tensor& xn;
@@ -138,6 +144,12 @@ struct GrReadDeviceOperation {
         std::optional<Tensor> live_rows_table;
         std::optional<Tensor> down_scales;
         std::optional<Tensor> up_scales;
+        std::optional<Tensor> wn_residual;
+        std::optional<Tensor> wn_y;
+        std::optional<Tensor> wn_shared_y;
+        std::optional<Tensor> wn_post_in;
+        std::optional<Tensor> wn_norm_w;
+        std::optional<Tensor> wn_residual_out;
         std::optional<ttnn::Shape> up_scale_shape() const {
             return up_scales ? std::optional(up_scales->logical_shape()) : std::nullopt;
         }
@@ -150,6 +162,7 @@ struct GrReadDeviceOperation {
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t&) {
             auto* dev = args.xn.device();
             const DenseStreamDeviceInfo info = dense_stream_device_info(*dev);
+
             const GrReadConfig cfg{
                 .emit_inject = attrs.emit_inject,
                 .emit_bf16 = attrs.emit_bf16,
@@ -158,6 +171,8 @@ struct GrReadDeviceOperation {
                 .fidelity = attrs.fidelity,
                 .down_weight_format = attrs.down_weight_format,
                 .up_weight_format = attrs.up_weight_format,
+                .write_mode = GrReadWriteMode::None,
+                .grid = GrReadGrid::Direct16c,
             };
             const std::optional<ttnn::DataType> mirror_dt =
                 args.x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(args.x_dram_mirror->dtype())
@@ -529,9 +544,404 @@ struct GrReadDeviceOperation {
         }
     };
 
-    using program_factory_t = std::variant<MultiCore>;
+    struct MultiCore64c {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t&) {
+            auto* dev = args.xn.device();
+            const DenseStreamDeviceInfo info = dense_stream_device_info(*dev);
+            const bool has_wn = (attrs.write_mode != GrReadWriteMode::None);
+            const bool has_wn_combine = (attrs.write_mode == GrReadWriteMode::WriteNormFfnCombine);
+            const bool wn_res_l1 = has_wn && is_l1_width_sharded(*args.wn_residual);
+            const bool wn_res_out_l1 = has_wn && is_l1_width_sharded(*args.wn_residual_out);
+            const bool wn_y_l1 = has_wn && is_l1_width_sharded(*args.wn_y);
+            const bool wn_sh_l1 = has_wn_combine && is_l1_width_sharded(*args.wn_shared_y);
+            const bool wn_post_in_l1 = has_wn && is_l1_height_sharded(*args.wn_post_in);
+            const ttnn::DataType wn_y_dt = has_wn ? args.wn_y->dtype() : ttnn::DataType::FLOAT32;
+            const ttnn::DataType wn_sh_dt = has_wn_combine ? args.wn_shared_y->dtype() : ttnn::DataType::FLOAT32;
 
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
+            const std::uint32_t down_nt = attrs.n_down / detail::kGrDownTile;
+            const bool xn_l1 = is_l1_width_sharded(args.xn);
+            const bool post_l1 = attrs.emit_inject && args.post_out.has_value() && is_l1_height_sharded(*args.post_out);
+            const std::uint32_t out_bf16_mode =
+                !attrs.emit_bf16 ? 0U : (is_l1_width_sharded(*args.x_bf16_out) ? 2U : 1U);
+            const std::uint32_t out_fp32_mode =
+                !attrs.emit_fp32 ? 0U : (is_l1_width_sharded(*args.x_fp32_out) ? 2U : 1U);
+            const bool mirror_bf16 = attrs.mirror_dram && args.x_dram_mirror->dtype() == ttnn::DataType::BFLOAT16;
+            const bool mirror_fp32 = attrs.mirror_dram && args.x_dram_mirror->dtype() == ttnn::DataType::FLOAT32;
+            const bool pack_bf16 = attrs.emit_bf16 || mirror_bf16;
+            const bool pack_fp32 = attrs.emit_fp32 || mirror_fp32;
+            const bool has_live_rows = args.live_rows_table.has_value();
+            const bool live_is_dram =
+                has_live_rows && args.live_rows_table->memory_config().buffer_type() == BufferType::DRAM;
+
+            const CoreRangeSet worker_crs(CoreRange({0, 0}, {7, 7}));
+            const std::vector<CoreCoord> cores_64 = corerange_to_cores(worker_crs, std::nullopt, true);
+            const std::vector<CoreCoord> d16_cores = select_cores(info, DenseStreamPlacement::Direct16c, 2);
+
+            constexpr std::uint32_t cb_in0 = tt::CBIndex::c_0;
+            constexpr std::uint32_t cb_w_down = tt::CBIndex::c_1;
+            constexpr std::uint32_t cb_down_part = tt::CBIndex::c_2;
+            constexpr std::uint32_t cb_down_in = tt::CBIndex::c_3;
+            constexpr std::uint32_t cb_down_recv = tt::CBIndex::c_4;
+            constexpr std::uint32_t cb_down_out = tt::CBIndex::c_5;
+            constexpr std::uint32_t cb_act = tt::CBIndex::c_6;
+            constexpr std::uint32_t cb_w_up = tt::CBIndex::c_7;
+            constexpr std::uint32_t cb_xn = tt::CBIndex::c_8;
+            constexpr std::uint32_t cb_up_part = tt::CBIndex::c_9;
+            constexpr std::uint32_t cb_up_recv = tt::CBIndex::c_10;
+            constexpr std::uint32_t cb_live = tt::CBIndex::c_11;
+            constexpr std::uint32_t cb_out_bf16 = tt::CBIndex::c_16;
+            constexpr std::uint32_t cb_out_fp32 = tt::CBIndex::c_17;
+            constexpr std::uint32_t cb_wn_res = tt::CBIndex::c_18;
+            constexpr std::uint32_t cb_wn_y = tt::CBIndex::c_19;
+            constexpr std::uint32_t cb_wn_shared = tt::CBIndex::c_20;
+            constexpr std::uint32_t cb_wn_post = tt::CBIndex::c_21;
+            constexpr std::uint32_t cb_wn_post_raw = tt::CBIndex::c_22;
+            constexpr std::uint32_t cb_wn_rprime = tt::CBIndex::c_23;
+            constexpr std::uint32_t cb_wn_w = tt::CBIndex::c_24;
+            constexpr std::uint32_t cb_wn_part = tt::CBIndex::c_25;
+            constexpr std::uint32_t cb_wn_recv = tt::CBIndex::c_26;
+            constexpr std::uint32_t cb_wn_s = tt::CBIndex::c_27;
+            constexpr std::uint32_t cb_wn_scale = tt::CBIndex::c_28;
+
+            constexpr std::uint32_t sem_local_recv = 0;
+            constexpr std::uint32_t sem_down_recv = 1;
+            constexpr std::uint32_t sem_up_recv = 2;
+            constexpr std::uint32_t sem_wn_part = 3;
+            constexpr std::uint32_t sem_wn_scale = 4;
+            constexpr std::uint32_t sem_one = 5;
+            constexpr std::uint32_t sem_act_base = 6;  // 8 semaphores: 6..13 for act[0..7]
+
+            constexpr std::uint32_t fp32_tile = 4096U;
+            constexpr std::uint32_t bf16_tile = 2048U;
+            const tt::DataFormat w_down_fmt = to_data_format(args.w_down_inject.dtype());
+            const std::uint32_t w_down_tile = detail::dense_stream_tile_bytes(args.w_down_inject.dtype());
+            const tt::DataFormat w_up_fmt = to_data_format(args.w_up.dtype());
+            const std::uint32_t w_up_tile = detail::dense_stream_tile_bytes(args.w_up.dtype());
+
+            ProgramDescriptor desc;
+            auto add_cb = [&](std::uint32_t idx, std::uint32_t total_size, tt::DataFormat fmt, std::uint32_t page) {
+                desc.cbs.push_back(CBDescriptor{
+                    .total_size = total_size,
+                    .core_ranges = worker_crs,
+                    .format_descriptors = {{CBFormatDescriptor{
+                        .buffer_index = static_cast<std::uint8_t>(idx),
+                        .data_format = fmt,
+                        .page_size = page,
+                        .tile = std::nullopt,
+                        .face_geometry = std::nullopt}}},
+                    .remote_format_descriptors = {},
+                });
+            };
+
+            if (xn_l1) {
+                desc.cbs.push_back(cb_descriptor_from_sharded_tensor(cb_in0, args.xn));
+            } else {
+                add_cb(cb_in0, 4U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            }
+            add_cb(cb_w_down, 32U * w_down_tile, w_down_fmt, w_down_tile);
+            add_cb(cb_down_part, down_nt * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_down_in, 16U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_down_recv, 16U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_down_out, fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_act, 8U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_w_up, 32U * w_up_tile, w_up_fmt, w_up_tile);
+            add_cb(cb_xn, 4U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_up_part, 4U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_up_recv, 4U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            if (has_live_rows) {
+                add_cb(cb_live, 64U, tt::DataFormat::RawUInt32, 64U);
+            }
+            if (pack_bf16) {
+                add_cb(cb_out_bf16, bf16_tile, tt::DataFormat::Float16_b, bf16_tile);
+            }
+            if (pack_fp32) {
+                add_cb(cb_out_fp32, fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            }
+
+            const std::uint32_t wn_y_tile = detail::dense_stream_tile_bytes(wn_y_dt);
+            const std::uint32_t wn_sh_tile = detail::dense_stream_tile_bytes(wn_sh_dt);
+            if (has_wn) {
+                if (wn_res_l1) {
+                    desc.cbs.push_back(cb_descriptor_from_sharded_tensor(cb_wn_res, *args.wn_residual));
+                } else {
+                    add_cb(cb_wn_res, 4U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+                }
+                add_cb(cb_wn_y, 4U * wn_y_tile, to_data_format(wn_y_dt), wn_y_tile);
+                if (has_wn_combine) {
+                    add_cb(cb_wn_shared, 4U * wn_sh_tile, to_data_format(wn_sh_dt), wn_sh_tile);
+                }
+                add_cb(cb_wn_post, fp32_tile, tt::DataFormat::Float32, fp32_tile);
+                add_cb(cb_wn_post_raw, fp32_tile, tt::DataFormat::Float32, fp32_tile);
+                if (wn_res_out_l1) {
+                    desc.cbs.push_back(cb_descriptor_from_sharded_tensor(cb_wn_rprime, *args.wn_residual_out));
+                } else {
+                    add_cb(cb_wn_rprime, 4U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+                }
+                add_cb(cb_wn_w, 4U * bf16_tile, tt::DataFormat::Float16_b, bf16_tile);
+                add_cb(cb_wn_part, fp32_tile, tt::DataFormat::Float32, fp32_tile);
+                add_cb(cb_wn_recv, 16U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+                add_cb(cb_wn_s, fp32_tile, tt::DataFormat::Float32, fp32_tile);
+                add_cb(cb_wn_scale, fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            }
+
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_local_recv, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_down_recv, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_up_recv, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_wn_part, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_wn_scale, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_one, .core_ranges = worker_crs, .initial_value = 1});
+            for (std::uint32_t r = 0; r < 8U; ++r) {
+                desc.semaphores.push_back(
+                    SemaphoreDescriptor{.id = sem_act_base + r, .core_ranges = worker_crs, .initial_value = 0});
+            }
+
+            KernelDescriptor reader;
+            reader.kernel_source = gr_read_kernels::reader_64c;
+            reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            reader.core_ranges = worker_crs;
+            reader.compile_time_args = {
+                cb_w_down,
+                down_nt,
+                32U,  // DOWN_KT_PER_BANK
+                16U,  // DOWN_KT_PER_WORKER (16 K-tiles on 16 worker cores -> exact Direct16c GrDown order)
+                w_down_tile,
+                cb_w_up,
+                8U,  // UP_KT
+                4U,  // UP_NT_PER_CORE
+                w_up_tile,
+            };
+            reader.config = ReaderConfigDescriptor{};
+
+            const std::uint32_t live_page_bytes =
+                has_live_rows ? static_cast<std::uint32_t>(args.live_rows_table->buffer()->aligned_page_size()) : 4U;
+
+            KernelDescriptor writer;
+            writer.kernel_source = gr_read_kernels::writer_64c;
+            writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            writer.core_ranges = worker_crs;
+            writer.compile_time_args = {
+                cb_in0,
+                cb_down_part,
+                cb_down_in,
+                cb_down_recv,
+                cb_down_out,
+                cb_act,
+                cb_xn,
+                cb_up_part,
+                cb_up_recv,
+                cb_live,
+                cb_out_bf16,
+                cb_out_fp32,
+                down_nt,
+                xn_l1 ? 1U : 0U,
+                attrs.emit_inject ? 1U : 0U,
+                post_l1 ? 1U : 0U,
+                out_bf16_mode,
+                out_fp32_mode,
+                mirror_bf16 ? 1U : 0U,
+                mirror_fp32 ? 1U : 0U,
+                has_live_rows ? 1U : 0U,
+                live_is_dram ? 1U : 0U,
+                live_page_bytes,
+                sem_local_recv,
+                sem_down_recv,
+                sem_up_recv,
+                static_cast<std::uint32_t>(attrs.write_mode),
+                cb_wn_res,
+                cb_wn_y,
+                cb_wn_shared,
+                cb_wn_post,
+                cb_wn_post_raw,
+                cb_wn_rprime,
+                cb_wn_w,
+                cb_wn_part,
+                cb_wn_recv,
+                cb_wn_s,
+                cb_wn_scale,
+                wn_res_l1 ? 1U : 0U,
+                wn_res_out_l1 ? 1U : 0U,
+                wn_y_l1 ? 1U : 0U,
+                wn_y_tile,
+                wn_sh_l1 ? 1U : 0U,
+                wn_sh_tile,
+                wn_post_in_l1 ? 1U : 0U,
+                sem_wn_part,
+                sem_wn_scale,
+                sem_one,
+                sem_act_base,
+            };
+
+            const Buffer* xn_buf = args.xn.buffer();
+            const Buffer* post_buf =
+                (attrs.emit_inject && !post_l1 && args.post_out.has_value()) ? args.post_out->buffer() : xn_buf;
+            const Buffer* bf16_buf = args.x_bf16_out.has_value() ? args.x_bf16_out->buffer() : xn_buf;
+            const Buffer* fp32_buf = args.x_fp32_out.has_value() ? args.x_fp32_out->buffer() : xn_buf;
+            const Buffer* mirror_buf = args.x_dram_mirror.has_value() ? args.x_dram_mirror->buffer() : xn_buf;
+            const Buffer* live_buf = has_live_rows ? args.live_rows_table->buffer() : xn_buf;
+            const Buffer* wn_res_buf = (has_wn && !wn_res_l1) ? args.wn_residual->buffer() : xn_buf;
+            const Buffer* wn_y_buf = (has_wn && !wn_y_l1) ? args.wn_y->buffer() : xn_buf;
+            const Buffer* wn_sh_buf = (has_wn_combine && !wn_sh_l1) ? args.wn_shared_y->buffer() : xn_buf;
+            const Buffer* wn_pin_buf = (has_wn && !wn_post_in_l1) ? args.wn_post_in->buffer() : xn_buf;
+            const Buffer* wn_nw_buf = has_wn ? args.wn_norm_w->buffer() : xn_buf;
+            const Buffer* wn_rout_buf = (has_wn && !wn_res_out_l1) ? args.wn_residual_out->buffer() : xn_buf;
+
+            TensorAccessorArgs(*xn_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*post_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*bf16_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*fp32_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*mirror_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*live_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*wn_res_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*wn_y_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*wn_sh_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*wn_pin_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*wn_nw_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*wn_rout_buf).append_to(writer.compile_time_args);
+            writer.config = WriterConfigDescriptor{};
+
+            // Common runtime args: [0..63]=phys_64c, [64..79]=d16_phys, [80..83]=post_phys,
+            // [84..85]=mcast_all (NOC_1: max->min), [86..89]=mcast_stream_start, [90..93]=mcast_stream_end.
+            writer.common_runtime_args.reserve(94U);
+            for (const CoreCoord& c : cores_64) {
+                writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(c)));
+            }
+            for (const CoreCoord& c : d16_cores) {
+                writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(c)));
+            }
+            for (std::uint32_t p = 0; p < 4U; ++p) {
+                writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(CoreCoord{0, p})));
+            }
+            writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(CoreCoord{7, 7})));
+            writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(CoreCoord{0, 0})));
+            for (std::uint32_t s = 0; s < 4U; ++s) {
+                writer.common_runtime_args.push_back(
+                    pack_xy(dev->worker_core_from_logical_core(CoreCoord{7, 2U * s + 1U})));
+            }
+            for (std::uint32_t s = 0; s < 4U; ++s) {
+                writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(CoreCoord{0, 2U * s})));
+            }
+
+            constexpr float kInvG = 1.0f / static_cast<float>(detail::kGrUpMixOutCols);
+            const bool wn_y_bf16 = has_wn && (wn_y_dt == ttnn::DataType::BFLOAT16);
+            const bool wn_sh_bf16 = has_wn_combine && (wn_sh_dt == ttnn::DataType::BFLOAT16);
+
+            KernelDescriptor compute;
+            compute.kernel_source = gr_read_kernels::compute_64c;
+            compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            compute.core_ranges = worker_crs;
+            compute.compile_time_args = {
+                cb_in0,
+                cb_w_down,
+                cb_down_part,
+                cb_down_in,
+                cb_down_recv,
+                cb_down_out,
+                cb_act,
+                cb_w_up,
+                cb_xn,
+                cb_up_part,
+                cb_up_recv,
+                cb_out_bf16,
+                cb_out_fp32,
+                cb_live,
+                down_nt,
+                pack_bf16 ? 1U : 0U,
+                pack_fp32 ? 1U : 0U,
+                has_live_rows ? 1U : 0U,
+                static_cast<std::uint32_t>(attrs.write_mode),
+                cb_wn_res,
+                cb_wn_y,
+                cb_wn_shared,
+                cb_wn_post,
+                cb_wn_rprime,
+                cb_wn_w,
+                cb_wn_part,
+                cb_wn_recv,
+                cb_wn_s,
+                cb_wn_scale,
+                attrs.zero_centred ? 1U : 0U,
+                attrs.eps_bits,
+                std::bit_cast<std::uint32_t>(kInvG),
+                wn_y_bf16 ? 1U : 0U,
+                wn_sh_bf16 ? 1U : 0U,
+            };
+            ComputeConfigDescriptor cc{
+                .math_fidelity = attrs.fidelity,
+                .fp32_dest_acc_en = true,
+                .unpack_to_dest_mode = {},
+                .math_approx_mode = false};
+            cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+            cc.unpack_to_dest_mode[cb_down_recv] = UnpackToDestMode::UnpackToDestFp32;
+            cc.unpack_to_dest_mode[cb_xn] = UnpackToDestMode::UnpackToDestFp32;
+            cc.unpack_to_dest_mode[cb_up_recv] = UnpackToDestMode::UnpackToDestFp32;
+            if (has_wn) {
+                cc.unpack_to_dest_mode[cb_wn_res] = UnpackToDestMode::UnpackToDestFp32;
+                cc.unpack_to_dest_mode[cb_wn_y] = UnpackToDestMode::UnpackToDestFp32;
+                if (has_wn_combine) {
+                    cc.unpack_to_dest_mode[cb_wn_shared] = UnpackToDestMode::UnpackToDestFp32;
+                }
+                cc.unpack_to_dest_mode[cb_wn_post] = UnpackToDestMode::UnpackToDestFp32;
+                cc.unpack_to_dest_mode[cb_wn_rprime] = UnpackToDestMode::UnpackToDestFp32;
+                cc.unpack_to_dest_mode[cb_wn_w] = UnpackToDestMode::UnpackToDestFp32;
+                cc.unpack_to_dest_mode[cb_wn_recv] = UnpackToDestMode::UnpackToDestFp32;
+                cc.unpack_to_dest_mode[cb_wn_scale] = UnpackToDestMode::UnpackToDestFp32;
+            }
+            compute.config = cc;
+
+            for (std::uint32_t cid = 0; cid < 64U; ++cid) {
+                const CoreCoord c = cores_64[cid];
+                const std::uint32_t bank = cid / 8U;
+                const std::uint32_t idx_in_bank = cid % 8U;
+                const std::uint32_t local_id = cid >> 2;
+                const std::uint32_t is_down_worker = ((cid & 3U) == 0U) ? 1U : 0U;
+                const std::uint32_t down_k_start = (local_id % 2U) * 16U;
+                reader.emplace_runtime_args(
+                    c,
+                    {args.w_down_inject.buffer(),
+                     args.w_up.buffer(),
+                     bank,
+                     down_k_start,
+                     idx_in_bank * 4U,
+                     is_down_worker});
+
+                std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
+                w_args.emplace_back(args.xn.buffer());
+                w_args.emplace_back(args.post_out.has_value() ? args.post_out->buffer() : args.xn.buffer());
+                w_args.emplace_back(args.x_bf16_out.has_value() ? args.x_bf16_out->buffer() : args.xn.buffer());
+                w_args.emplace_back(args.x_fp32_out.has_value() ? args.x_fp32_out->buffer() : args.xn.buffer());
+                w_args.emplace_back(args.x_dram_mirror.has_value() ? args.x_dram_mirror->buffer() : args.xn.buffer());
+                w_args.emplace_back(has_live_rows ? args.live_rows_table->buffer() : args.xn.buffer());
+                w_args.emplace_back(cid);
+                if (has_wn) {
+                    w_args.emplace_back(args.wn_residual->buffer());
+                    w_args.emplace_back(args.wn_y->buffer());
+                    w_args.emplace_back(has_wn_combine ? args.wn_shared_y->buffer() : args.xn.buffer());
+                    w_args.emplace_back(args.wn_post_in->buffer());
+                    w_args.emplace_back(args.wn_norm_w->buffer());
+                    w_args.emplace_back(args.wn_residual_out->buffer());
+                }
+                writer.emplace_runtime_args(c, std::move(w_args));
+                compute.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{cid});
+            }
+
+            desc.kernels = {std::move(reader), std::move(writer), std::move(compute)};
+            return desc;
+        }
+    };
+
+    using program_factory_t = std::variant<MultiCore, MultiCore64c>;
+
+    static program_factory_t select_program_factory(const operation_attributes_t& attrs, const tensor_args_t&) {
+        if (attrs.grid == GrReadGrid::Grid64c) {
+            return MultiCore64c{};
+        }
         return MultiCore{};
     }
 
@@ -566,7 +976,29 @@ struct GrReadDeviceOperation {
             throw std::invalid_argument("gr_read: xn shape must be [..., 32, 8192]");
         }
 
+        const bool has_wn = (attrs.write_mode != GrReadWriteMode::None);
+        const bool has_wn_combine = (attrs.write_mode == GrReadWriteMode::WriteNormFfnCombine);
+        if (has_wn) {
+            if (!args.wn_residual.has_value() || !args.wn_y.has_value() || !args.wn_post_in.has_value() ||
+                !args.wn_norm_w.has_value() || !args.wn_residual_out.has_value()) {
+                throw std::invalid_argument(
+                    "gr_read: write_args (residual, y, post_in, norm_w, residual_out) required when write_mode != "
+                    "None");
+            }
+            if (has_wn_combine != args.wn_shared_y.has_value()) {
+                throw std::invalid_argument("gr_read: shared_y presence must match WriteNormFfnCombine");
+            }
+        } else if (
+            args.wn_residual.has_value() || args.wn_y.has_value() || args.wn_shared_y.has_value() ||
+            args.wn_post_in.has_value() || args.wn_norm_w.has_value() || args.wn_residual_out.has_value()) {
+            throw std::invalid_argument("gr_read: write_args must be nullopt when write_mode == None");
+        }
+
         const DenseStreamDeviceInfo info = dense_stream_device_info(*dev);
+        const bool wn_res_l1 = has_wn && is_l1_width_sharded(*args.wn_residual);
+        const bool wn_res_out_l1 = has_wn && is_l1_width_sharded(*args.wn_residual_out);
+        const ttnn::DataType wn_y_dt = has_wn ? args.wn_y->dtype() : ttnn::DataType::FLOAT32;
+        const ttnn::DataType wn_sh_dt = has_wn_combine ? args.wn_shared_y->dtype() : ttnn::DataType::FLOAT32;
         const GrReadConfig cfg{
             .emit_inject = attrs.emit_inject,
             .emit_bf16 = attrs.emit_bf16,
@@ -575,6 +1007,10 @@ struct GrReadDeviceOperation {
             .fidelity = attrs.fidelity,
             .down_weight_format = attrs.down_weight_format,
             .up_weight_format = attrs.up_weight_format,
+            .write_mode = attrs.write_mode,
+            .eps = std::bit_cast<float>(attrs.eps_bits),
+            .zero_centred = attrs.zero_centred,
+            .grid = attrs.grid,
         };
         const std::optional<ttnn::DataType> mirror_dt =
             args.x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(args.x_dram_mirror->dtype()) : std::nullopt;
@@ -586,9 +1022,107 @@ struct GrReadDeviceOperation {
             args.w_down_inject.dtype(),
             args.w_up.dtype(),
             mirror_dt,
-            args.up_scale_shape());
+            args.up_scale_shape(),
+            wn_res_l1,
+            wn_res_out_l1,
+            wn_y_dt,
+            wn_sh_dt);
 
-        (void)inspect_xn(args.xn, plan.down);
+        const bool is_64c = (attrs.grid == GrReadGrid::Grid64c);
+        if (has_wn && !is_64c) {
+            throw std::invalid_argument("gr_read: write_mode != None requires GrReadGrid::Grid64c");
+        }
+        if (is_64c) {
+            const MemoryConfig sh64_mc = gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded64c);
+            if (!is_dram_interleaved(args.xn) && args.xn.memory_config() != sh64_mc) {
+                throw std::invalid_argument("gr_read: Grid64c xn must be DRAM INTERLEAVED or Sharded64c L1");
+            }
+            if (has_wn && args.xn.memory_config() != sh64_mc) {
+                throw std::invalid_argument("gr_read: Grid64c xn must be Sharded64c L1 when write_mode != None");
+            }
+        } else {
+            (void)inspect_xn(args.xn, plan.down);
+        }
+
+        if (has_wn) {
+            const MemoryConfig res_sh_mc = gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded64c);
+            auto check_res_tensor = [&](const Tensor& t, const char* name) {
+                if (t.device() != dev || t.layout() != Layout::TILE || t.dtype() != ttnn::DataType::FLOAT32) {
+                    throw std::invalid_argument(std::string("gr_read: ") + name + " must be FLOAT32 TILE on device");
+                }
+                const auto& s = t.logical_shape();
+                validate_unit_batch_dims(s, name);
+                if (s[-2] != detail::kGrDownTile || s[-1] != detail::kGrDownK) {
+                    throw std::invalid_argument(std::string("gr_read: ") + name + " shape must be [..., 32, 8192]");
+                }
+                if (!is_dram_interleaved(t) && t.memory_config() != res_sh_mc) {
+                    throw std::invalid_argument(
+                        std::string("gr_read: ") + name + " must be DRAM INTERLEAVED or matching L1 shard layout");
+                }
+                if (t.buffer() == args.xn.buffer()) {
+                    throw std::invalid_argument(std::string("gr_read: ") + name + " must not alias xn");
+                }
+            };
+            check_res_tensor(*args.wn_residual, "write_args.residual");
+            check_res_tensor(*args.wn_residual_out, "write_args.residual_out");
+            if ((wn_res_l1 || wn_res_out_l1) && args.wn_residual->buffer() == args.wn_residual_out->buffer()) {
+                throw std::invalid_argument(
+                    "gr_read: L1-sharded write_args.residual_out must not alias write_args.residual");
+            }
+
+            auto check_y_tensor = [&](const Tensor& t, const char* name) {
+                if (t.device() != dev || t.layout() != Layout::TILE ||
+                    (t.dtype() != ttnn::DataType::FLOAT32 && t.dtype() != ttnn::DataType::BFLOAT16)) {
+                    throw std::invalid_argument(
+                        std::string("gr_read: ") + name + " must be FLOAT32 or BFLOAT16 TILE on device");
+                }
+                const auto& s = t.logical_shape();
+                validate_unit_batch_dims(s, name);
+                if (s[-2] != detail::kGrUpMixTile || s[-1] != detail::kGrUpMixOutCols) {
+                    throw std::invalid_argument(std::string("gr_read: ") + name + " shape must be [..., 32, 2048]");
+                }
+                if (!is_dram_interleaved(t) &&
+                    t.memory_config() != gr_up_mix_output_l1_memory_config(info, t.dtype())) {
+                    throw std::invalid_argument(
+                        std::string("gr_read: ") + name +
+                        " must be DRAM INTERLEAVED or match gr_up_mix_output_l1_memory_config");
+                }
+            };
+            check_y_tensor(*args.wn_y, "write_args.y");
+            if (has_wn_combine) {
+                check_y_tensor(*args.wn_shared_y, "write_args.shared_y");
+            }
+
+            const Tensor& pin = *args.wn_post_in;
+            if (pin.device() != dev || pin.layout() != Layout::TILE || pin.dtype() != ttnn::DataType::FLOAT32) {
+                throw std::invalid_argument("gr_read: write_args.post_in must be FLOAT32 TILE on device");
+            }
+            const auto& ps = pin.logical_shape();
+            validate_unit_batch_dims(ps, "write_args.post_in");
+            if (is_dram_interleaved(pin)) {
+                if (ps[-2] != detail::kGrDownTile || ps[-1] != detail::kGrDownTile) {
+                    throw std::invalid_argument("gr_read: DRAM write_args.post_in shape must be [..., 32, 32]");
+                }
+            } else if (pin.memory_config() == gr_down_post_l1_memory_config(info)) {
+                if (ps[-2] != detail::kGrDownPostReplicas * detail::kGrDownTile || ps[-1] != detail::kGrDownTile) {
+                    throw std::invalid_argument("gr_read: L1 write_args.post_in shape must be [..., 128, 32]");
+                }
+            } else {
+                throw std::invalid_argument(
+                    "gr_read: write_args.post_in must be DRAM INTERLEAVED or match gr_down_post_l1_memory_config");
+            }
+
+            const Tensor& nw = *args.wn_norm_w;
+            if (nw.device() != dev || nw.layout() != Layout::TILE || nw.dtype() != ttnn::DataType::BFLOAT16 ||
+                !is_dram_interleaved(nw)) {
+                throw std::invalid_argument("gr_read: write_args.norm_w must be DRAM INTERLEAVED BFLOAT16 TILE");
+            }
+            const auto& ns = nw.logical_shape();
+            validate_unit_batch_dims(ns, "write_args.norm_w");
+            if ((ns[-2] != 1U && ns[-2] != detail::kGrDownTile) || ns[-1] != detail::kGrDownK) {
+                throw std::invalid_argument("gr_read: write_args.norm_w shape must be [..., 1|32, 8192]");
+            }
+        }
 
         // Validate w_down_inject and optional Q8 down_scales.
         const auto& wd_shape = args.w_down_inject.logical_shape();
@@ -800,7 +1334,18 @@ struct GrReadDeviceOperation {
             opt_dt(args.x_dram_mirror),
             opt_mc(args.x_dram_mirror),
             args.live_rows_table.has_value(),
-            opt_mc(args.live_rows_table));
+            opt_mc(args.live_rows_table),
+            attrs.write_mode,
+            attrs.eps_bits,
+            attrs.zero_centred,
+            attrs.grid,
+            opt_mc(args.wn_residual),
+            opt_dt(args.wn_y),
+            opt_mc(args.wn_y),
+            opt_dt(args.wn_shared_y),
+            opt_mc(args.wn_shared_y),
+            opt_mc(args.wn_post_in),
+            opt_mc(args.wn_residual_out));
     }
 };
 
@@ -817,9 +1362,24 @@ void gr_read(
     const GrReadConfig& cfg,
     std::optional<ttnn::Tensor> live_rows_table,
     std::optional<ttnn::Tensor> down_scales,
-    std::optional<ttnn::Tensor> up_scales) {
+    std::optional<ttnn::Tensor> up_scales,
+    std::optional<GrReadWriteArgs> write_args) {
     const auto& wd_shape = w_down_inject.logical_shape();
     const std::uint32_t n_down = wd_shape.rank() >= 2 ? wd_shape[-2] : 0U;
+    std::optional<Tensor> wn_residual;
+    std::optional<Tensor> wn_y;
+    std::optional<Tensor> wn_shared_y;
+    std::optional<Tensor> wn_post_in;
+    std::optional<Tensor> wn_norm_w;
+    std::optional<Tensor> wn_residual_out;
+    if (write_args.has_value()) {
+        wn_residual = std::move(write_args->residual);
+        wn_y = std::move(write_args->y);
+        wn_shared_y = std::move(write_args->shared_y);
+        wn_post_in = std::move(write_args->post_in);
+        wn_norm_w = std::move(write_args->norm_w);
+        wn_residual_out = std::move(write_args->residual_out);
+    }
     (void)ttnn::device_operation::launch<GrReadDeviceOperation>(
         GrReadDeviceOperation::operation_attributes_t{
             .emit_inject = cfg.emit_inject,
@@ -830,6 +1390,10 @@ void gr_read(
             .down_weight_format = cfg.down_weight_format,
             .up_weight_format = cfg.up_weight_format,
             .n_down = n_down,
+            .write_mode = cfg.write_mode,
+            .eps_bits = std::bit_cast<std::uint32_t>(cfg.eps),
+            .zero_centred = cfg.zero_centred,
+            .grid = cfg.grid,
         },
         GrReadDeviceOperation::tensor_args_t{
             .xn = xn,
@@ -842,6 +1406,12 @@ void gr_read(
             .live_rows_table = std::move(live_rows_table),
             .down_scales = std::move(down_scales),
             .up_scales = std::move(up_scales),
+            .wn_residual = std::move(wn_residual),
+            .wn_y = std::move(wn_y),
+            .wn_shared_y = std::move(wn_shared_y),
+            .wn_post_in = std::move(wn_post_in),
+            .wn_norm_w = std::move(wn_norm_w),
+            .wn_residual_out = std::move(wn_residual_out),
         });
 }
 

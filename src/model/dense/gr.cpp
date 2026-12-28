@@ -452,13 +452,16 @@ void exact_fp32_select(
 // Shared intra-GR scratch at decode shape R = 32 under gr_fused (gr_read_attn, gr_write_attn, gr_read_ffn,
 // gr_write_ffn, final_mix never overlap on CQ0).
 struct FusedGrScratch {
-    ttnn::Tensor xn;            // [1, 1, 32, 8192] FP32 TILE, L1 Sharded16c (zero-copy write/norm -> down/up_mix)
-    ttnn::Tensor act;           // [1, 1, 32, 256] FP32 TILE, L1 Direct16c[0..7] (zero-copy down/deferred -> up_mix)
-    ttnn::Tensor post_attn_l1;  // [1, 1, 128, 32] FP32 TILE, L1 4-core replicated (attn post -> gr_write_attn)
-    ttnn::Tensor post_ffn_l1;   // [1, 1, 128, 32] FP32 TILE, L1 4-core replicated (ffn post -> gr_write_ffn)
-    ttnn::Tensor post_dram;     // [1, 1, 32, 32] FP32 TILE, DRAM interleaved (compact post for scatter/gather)
-    ttnn::Tensor scatter_post;  // [1, 1, 32, 128] BF16 TILE, DRAM interleaved
-    ttnn::Tensor gather_post;   // [1, 1, 128, 32] BF16 TILE, DRAM interleaved
+    ttnn::Tensor xn;              // [1, 1, 32, 8192] FP32 TILE, L1 Sharded16c (zero-copy write/norm -> down/up_mix)
+    ttnn::Tensor xn_64c;          // [1, 1, 32, 8192] FP32 TILE, L1 Sharded64c (16 KiB/core, 64c fused GR transition)
+    ttnn::Tensor streams_l1_64c;  // [1, 1, 32, 8192] FP32 TILE, L1 Sharded64c (16 KiB/core, intra-segment streams)
+    ttnn::Tensor mid_l1_64c;      // [1, 1, 32, 8192] FP32 TILE, L1 Sharded64c (16 KiB/core, intra-segment mid)
+    ttnn::Tensor act;             // [1, 1, 32, 256] FP32 TILE, L1 Direct16c[0..7] (zero-copy down/deferred -> up_mix)
+    ttnn::Tensor post_attn_l1;    // [1, 1, 128, 32] FP32 TILE, L1 4-core replicated (attn post -> gr_write_attn)
+    ttnn::Tensor post_ffn_l1;     // [1, 1, 128, 32] FP32 TILE, L1 4-core replicated (ffn post -> gr_write_ffn)
+    ttnn::Tensor post_dram;       // [1, 1, 32, 32] FP32 TILE, DRAM interleaved (compact post for scatter/gather)
+    ttnn::Tensor scatter_post;    // [1, 1, 32, 128] BF16 TILE, DRAM interleaved
+    ttnn::Tensor gather_post;     // [1, 1, 128, 32] BF16 TILE, DRAM interleaved
     ExactSelectScratch scatter_sc;
     ExactSelectScratch gather_sc;
 };
@@ -467,6 +470,8 @@ std::shared_ptr<FusedGrScratch> make_fused_gr_scratch(StageEnv& env) {
     const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(env.device);
     const std::uint32_t streams = static_cast<std::uint32_t>(env.args.hc_count * env.args.hidden_size);
     const std::uint32_t lowrank = static_cast<std::uint32_t>(env.args.hc_lowrank);
+    const tt::tt_metal::MemoryConfig sh64 =
+        ops::gr_write_norm_xn_l1_memory_config(info, ops::GrWriteNormXnLayout::Sharded64c);
     ttnn::Tensor post_attn = fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info));
     // Alias post_ffn_l1 = post_attn_l1 when !gr_deferred_norm (disjoint lifetimes; keeps total L1 <= 112 KiB/core).
     ttnn::Tensor post_ffn =
@@ -474,6 +479,9 @@ std::shared_ptr<FusedGrScratch> make_fused_gr_scratch(StageEnv& env) {
     return std::make_shared<FusedGrScratch>(FusedGrScratch{
         .xn = fp32_tile_zeros(
             env, 32U, streams, ops::gr_write_norm_xn_l1_memory_config(info, ops::GrWriteNormXnLayout::Sharded16c)),
+        .xn_64c = fp32_tile_zeros(env, 32U, streams, sh64),
+        .streams_l1_64c = fp32_tile_zeros(env, 32U, streams, sh64),
+        .mid_l1_64c = fp32_tile_zeros(env, 32U, streams, sh64),
         .act = fp32_tile_zeros(env, 32U, lowrank, ops::gr_down_act_l1_memory_config(info)),
         .post_attn_l1 = std::move(post_attn),
         .post_ffn_l1 = std::move(post_ffn),
@@ -506,6 +514,87 @@ public:
     const std::shared_ptr<FusedGrScratch>& scratch() const { return s_; }
 
     const ttnn::Tensor& xn() const { return s_->xn; }
+
+    bool is_top() const { return spec_.top; }
+
+    bool can_run_fused_with_write(int layer) const {
+        if (!env_.gr_fused || env_.R != 32 || env_.gr_deferred_norm || env_.gr_points_active()) {
+            return false;
+        }
+        const std::string dn = down_name();
+        const std::string un = spec_.weights + "input_mix_weight_up.weight";
+        const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, dn));
+        const dense::MatrixPlan& up_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, un));
+        return gr_plan_fidelity(down_plan) == gr_plan_fidelity(up_plan) &&
+               down_plan.logical != dense::LogicalFormat::Q8Code && up_plan.logical != dense::LogicalFormat::Q8Code;
+    }
+
+    bool run_fused_with_write(
+        int layer,
+        ops::GrReadWriteMode write_mode,
+        const ttnn::Tensor& residual,
+        const ttnn::Tensor& y,
+        std::optional<ttnn::Tensor> shared_y,
+        const ttnn::Tensor& post_in,
+        const ttnn::Tensor& norm_w,
+        const ttnn::Tensor& residual_out) {
+        if (!can_run_fused_with_write(layer)) {
+            return false;
+        }
+        const std::string dn = down_name();
+        const std::string un = spec_.weights + "input_mix_weight_up.weight";
+        const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, dn));
+        const dense::MatrixPlan& up_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, un));
+        FusedGrScratch& s = *s_;
+        const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
+        const bool has_post = spec_.post != nullptr;
+        const bool post_direct_l1 = has_post && spec_.post_to_l1;
+        ttnn::Tensor& post_l1_slot = spec_.post_slot == PostSlot::ffn ? s.post_ffn_l1 : s.post_attn_l1;
+        std::optional<ttnn::Tensor> post_out = std::nullopt;
+        if (has_post) {
+            post_out = post_direct_l1 ? post_l1_slot : s.post_dram;
+        }
+
+        const ttnn::Tensor& down_w = top_or_layer(layer, dn);
+        const ttnn::Tensor& up_w = top_or_layer(layer, un);
+        ResolvedOutputs out = resolve_outputs(layer, /*points_on=*/false);
+
+        ops::gr_read(
+            s.xn_64c,
+            down_w,
+            up_w,
+            std::move(post_out),
+            std::move(out.x_bf16_out),
+            std::move(out.x_fp32_out),
+            std::move(out.x_dram_mirror),
+            ops::GrReadConfig{
+                .emit_inject = has_post,
+                .emit_bf16 = out.emit_bf16,
+                .emit_fp32 = out.emit_fp32,
+                .mirror_dram = out.mirror_dram,
+                .fidelity = gr_plan_fidelity(up_plan),
+                .down_weight_format = gr_plan_format(down_plan),
+                .up_weight_format = gr_plan_format(up_plan),
+                .write_mode = write_mode,
+                .eps = eps_,
+                .zero_centred = true,
+                .grid = ops::GrReadGrid::Grid64c},
+            live_rows,
+            std::nullopt,
+            std::nullopt,
+            ops::GrReadWriteArgs{
+                .residual = residual,
+                .y = y,
+                .shared_y = std::move(shared_y),
+                .post_in = post_in,
+                .norm_w = norm_w,
+                .residual_out = residual_out});
+
+        if (has_post && !post_direct_l1) {
+            exact_fp32_select(s.post_dram, s.scatter_post, *spec_.post, s.scatter_sc, compute_);
+        }
+        return true;
+    }
 
     void run(int layer) override {
         FusedGrScratch& s = *s_;
@@ -672,131 +761,40 @@ public:
             }
         };
 
-        if (!points_on && b.attn_x_l1.has_value()) {
-            std::optional<ttnn::Tensor> x_bf16_out = std::nullopt;
-            std::optional<ttnn::Tensor> x_fp32_out = std::nullopt;
-            std::optional<ttnn::Tensor> x_dram_mirror = std::nullopt;
-            bool emit_bf16 = false;
-            bool emit_fp32 = false;
-            bool mirror_dram = false;
+        ResolvedOutputs out = resolve_outputs(layer, points_on);
+        dispatch_read(
+            std::move(out.x_bf16_out),
+            std::move(out.x_fp32_out),
+            std::move(out.x_dram_mirror),
+            out.emit_bf16,
+            out.emit_fp32,
+            out.mirror_dram);
 
-            if (spec_.top) {
-                if (spec_.x != nullptr) {
-                    emit_bf16 = true;
-                    x_bf16_out = *spec_.x;
-                } else {
-                    emit_fp32 = true;
-                    x_fp32_out = spec_.x32;
-                }
-            } else if (spec_.points == "ffn") {
-                const bool need_dram = is_drafter || !b.handoff.router_reads_l1 || !b.handoff.shared_expert_reads_l1 ||
-                                       !b.handoff.moe_hot_reads_l1;
-                emit_bf16 = true;
-                x_bf16_out = *b.ffn_x_l1;
-                if (need_dram && spec_.x != nullptr) {
-                    mirror_dram = true;
-                    x_dram_mirror = *spec_.x;
-                }
-            } else if (spec_.points == "attn" && !is_qsa) {
-                if (!b.handoff.gdn_needs_x32) {
-                    emit_bf16 = true;
-                    x_bf16_out = *b.attn_x_l1;
-                    if (!b.handoff.gdn_reads_l1 && spec_.x != nullptr) {
-                        mirror_dram = true;
-                        x_dram_mirror = *spec_.x;
-                    }
-                } else {
-                    emit_bf16 = true;
-                    emit_fp32 = true;
-                    if (b.handoff.gdn_reads_l1) {
-                        x_bf16_out = *b.attn_x_l1;
-                        x_fp32_out = *b.attn_x32_l1;
-                    } else {
-                        x_bf16_out = spec_.x != nullptr ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
-                        x_fp32_out = spec_.x32;
-                        emit_bf16 = x_bf16_out.has_value();
-                    }
-                }
-            } else if (spec_.points == "attn" && is_qsa) {
-                const bool qsa_l1 = !is_drafter && b.handoff.qsa_reads_l1;
-                if (qsa_need_fp32 && !qsa_need_bf16) {
-                    emit_fp32 = true;
-                    x_fp32_out = *b.attn_x32_l1;
-                    if (!qsa_l1) {
-                        mirror_dram = true;
-                        x_dram_mirror = spec_.x32;
-                    }
-                } else if (qsa_need_bf16 && !qsa_need_fp32) {
-                    emit_bf16 = true;
-                    x_bf16_out = *b.attn_x_l1;
-                    if (!qsa_l1 && spec_.x != nullptr) {
-                        mirror_dram = true;
-                        x_dram_mirror = *spec_.x;
-                    }
-                } else {
-                    emit_bf16 = true;
-                    emit_fp32 = true;
-                    if (qsa_l1) {
-                        x_bf16_out = *b.attn_x_l1;
-                        x_fp32_out = *b.attn_x32_l1;
-                    } else {
-                        x_bf16_out = spec_.x != nullptr ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
-                        x_fp32_out = spec_.x32;
-                        emit_bf16 = x_bf16_out.has_value();
-                    }
-                }
-            } else {
-                emit_bf16 = spec_.x != nullptr;
-                emit_fp32 = true;
-                x_bf16_out = emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
-                x_fp32_out = spec_.x32;
+        if (points_on) {
+            env_.point(spec_.points + ".x", layer, spec_.x32);
+            if (spec_.x != nullptr) {
+                ttnn::typecast(spec_.x32, ttnn::DataType::BFLOAT16, std::nullopt, *spec_.x);
             }
-
-            dispatch_read(
-                std::move(x_bf16_out),
-                std::move(x_fp32_out),
-                std::move(x_dram_mirror),
-                emit_bf16,
-                emit_fp32,
-                mirror_dram);
-        } else {
-            const bool emit_bf16 = !points_on && spec_.x != nullptr;
-            dispatch_read(
-                emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt,
-                spec_.x32,
-                std::nullopt,
-                emit_bf16,
-                true,
-                false);
-
-            if (points_on) {
-                env_.point(spec_.points + ".x", layer, spec_.x32);
-                if (spec_.x != nullptr) {
-                    ttnn::typecast(spec_.x32, ttnn::DataType::BFLOAT16, std::nullopt, *spec_.x);
-                }
-                if (!is_drafter && !spec_.top && b.attn_x_l1.has_value()) {
-                    if (spec_.points == "attn" && !is_qsa && b.handoff.gdn_reads_l1) {
-                        if (spec_.x != nullptr) {
-                            ttnn::to_memory_config(*spec_.x, b.attn_x_l1->memory_config(), std::nullopt, *b.attn_x_l1);
-                        }
-                        if (b.handoff.gdn_needs_x32) {
-                            ttnn::to_memory_config(
-                                spec_.x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
-                        }
-                    } else if (spec_.points == "attn" && is_qsa && b.handoff.qsa_reads_l1) {
-                        if (qsa_need_bf16 && spec_.x != nullptr) {
-                            ttnn::to_memory_config(*spec_.x, b.attn_x_l1->memory_config(), std::nullopt, *b.attn_x_l1);
-                        }
-                        if (qsa_need_fp32) {
-                            ttnn::to_memory_config(
-                                spec_.x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
-                        }
-                    } else if (
-                        spec_.points == "ffn" &&
-                        (b.handoff.router_reads_l1 || b.handoff.shared_expert_reads_l1 || b.handoff.moe_hot_reads_l1)) {
-                        if (spec_.x != nullptr) {
-                            ttnn::to_memory_config(*spec_.x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
-                        }
+            if (!is_drafter && !spec_.top && b.attn_x_l1.has_value()) {
+                if (spec_.points == "attn" && !is_qsa && b.handoff.gdn_reads_l1) {
+                    if (spec_.x != nullptr) {
+                        ttnn::to_memory_config(*spec_.x, b.attn_x_l1->memory_config(), std::nullopt, *b.attn_x_l1);
+                    }
+                    if (b.handoff.gdn_needs_x32) {
+                        ttnn::to_memory_config(spec_.x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+                    }
+                } else if (spec_.points == "attn" && is_qsa && b.handoff.qsa_reads_l1) {
+                    if (qsa_need_bf16 && spec_.x != nullptr) {
+                        ttnn::to_memory_config(*spec_.x, b.attn_x_l1->memory_config(), std::nullopt, *b.attn_x_l1);
+                    }
+                    if (qsa_need_fp32) {
+                        ttnn::to_memory_config(spec_.x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+                    }
+                } else if (
+                    spec_.points == "ffn" &&
+                    (b.handoff.router_reads_l1 || b.handoff.shared_expert_reads_l1 || b.handoff.moe_hot_reads_l1)) {
+                    if (spec_.x != nullptr) {
+                        ttnn::to_memory_config(*spec_.x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
                     }
                 }
             }
@@ -808,6 +806,103 @@ public:
     }
 
 private:
+    struct ResolvedOutputs {
+        std::optional<ttnn::Tensor> x_bf16_out = std::nullopt;
+        std::optional<ttnn::Tensor> x_fp32_out = std::nullopt;
+        std::optional<ttnn::Tensor> x_dram_mirror = std::nullopt;
+        bool emit_bf16 = false;
+        bool emit_fp32 = false;
+        bool mirror_dram = false;
+    };
+
+    ResolvedOutputs resolve_outputs(int layer, bool points_on) const {
+        ResolvedOutputs out;
+        Buffers& b = env_.buffers;
+        if (points_on || !b.attn_x_l1.has_value()) {
+            out.emit_bf16 = !points_on && spec_.x != nullptr;
+            out.emit_fp32 = true;
+            out.x_bf16_out = out.emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
+            out.x_fp32_out = spec_.x32;
+            return out;
+        }
+        const bool is_drafter = !spec_.top && layer >= env_.args.num_hidden_layers;
+        const bool is_qsa = is_drafter || (!spec_.top && is_qsa_layer(env_.args, layer));
+        const bool qsa_need_fp32 = env_.precision.qsa || env_.precision.indexer;
+        const bool qsa_need_bf16 = !env_.precision.qsa || !env_.precision.indexer;
+
+        if (spec_.top) {
+            if (spec_.x != nullptr) {
+                out.emit_bf16 = true;
+                out.x_bf16_out = *spec_.x;
+            } else {
+                out.emit_fp32 = true;
+                out.x_fp32_out = spec_.x32;
+            }
+        } else if (spec_.points == "ffn") {
+            const bool need_dram = is_drafter || !b.handoff.router_reads_l1 || !b.handoff.shared_expert_reads_l1 ||
+                                   !b.handoff.moe_hot_reads_l1;
+            out.emit_bf16 = true;
+            out.x_bf16_out = *b.ffn_x_l1;
+            if (need_dram && spec_.x != nullptr) {
+                out.mirror_dram = true;
+                out.x_dram_mirror = *spec_.x;
+            }
+        } else if (spec_.points == "attn" && !is_qsa) {
+            if (!b.handoff.gdn_needs_x32) {
+                out.emit_bf16 = true;
+                out.x_bf16_out = *b.attn_x_l1;
+                if (!b.handoff.gdn_reads_l1 && spec_.x != nullptr) {
+                    out.mirror_dram = true;
+                    out.x_dram_mirror = *spec_.x;
+                }
+            } else {
+                out.emit_bf16 = true;
+                out.emit_fp32 = true;
+                if (b.handoff.gdn_reads_l1) {
+                    out.x_bf16_out = *b.attn_x_l1;
+                    out.x_fp32_out = *b.attn_x32_l1;
+                } else {
+                    out.x_bf16_out = spec_.x != nullptr ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
+                    out.x_fp32_out = spec_.x32;
+                    out.emit_bf16 = out.x_bf16_out.has_value();
+                }
+            }
+        } else if (spec_.points == "attn" && is_qsa) {
+            const bool qsa_l1 = !is_drafter && b.handoff.qsa_reads_l1;
+            if (qsa_need_fp32 && !qsa_need_bf16) {
+                out.emit_fp32 = true;
+                out.x_fp32_out = *b.attn_x32_l1;
+                if (!qsa_l1) {
+                    out.mirror_dram = true;
+                    out.x_dram_mirror = spec_.x32;
+                }
+            } else if (qsa_need_bf16 && !qsa_need_fp32) {
+                out.emit_bf16 = true;
+                out.x_bf16_out = *b.attn_x_l1;
+                if (!qsa_l1 && spec_.x != nullptr) {
+                    out.mirror_dram = true;
+                    out.x_dram_mirror = *spec_.x;
+                }
+            } else {
+                out.emit_bf16 = true;
+                out.emit_fp32 = true;
+                if (qsa_l1) {
+                    out.x_bf16_out = *b.attn_x_l1;
+                    out.x_fp32_out = *b.attn_x32_l1;
+                } else {
+                    out.x_bf16_out = spec_.x != nullptr ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
+                    out.x_fp32_out = spec_.x32;
+                    out.emit_bf16 = out.x_bf16_out.has_value();
+                }
+            }
+        } else {
+            out.emit_bf16 = spec_.x != nullptr;
+            out.emit_fp32 = true;
+            out.x_bf16_out = out.emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
+            out.x_fp32_out = spec_.x32;
+        }
+        return out;
+    }
     std::string down_name() const {
         return spec_.weights + (spec_.post != nullptr ? "down_inject.weight" : "input_mix_weight_down.weight");
     }
@@ -844,6 +939,10 @@ public:
     }
 
     const ttnn::Tensor& xn() const { return s_->xn; }
+
+    StageEnv& env() { return env_; }
+    const StageEnv& env() const { return env_; }
+    FusedGrScratch& scratch_ref() { return *s_; }
 
     void run(int layer) override {
         Buffers& b = env_.buffers;
@@ -956,6 +1055,10 @@ public:
     }
 
     const ttnn::Tensor& xn() const { return s_->xn; }
+
+    StageEnv& env() { return env_; }
+    const StageEnv& env() const { return env_; }
+    FusedGrScratch& scratch_ref() { return *s_; }
 
     void run(int layer) override {
         Buffers& b = env_.buffers;
@@ -1267,6 +1370,97 @@ std::unique_ptr<Stage> make_gr_write(StageEnv& env, Sublayer sublayer, const Sta
         return std::make_unique<FusedGrWriteFfn>(env, share);
     }
     return std::make_unique<GrWrite>(env, b.ffn_y, b.mid, b.ffn_post, b.streams);
+}
+
+bool can_run_fused_gr_write_attn_read_ffn(const Stage& gr_write_attn, const Stage& gr_read_ffn, int layer) {
+    const auto* wa = dynamic_cast<const FusedGrWriteAttn*>(&gr_write_attn);
+    const auto* rf = dynamic_cast<const FusedGrRead*>(&gr_read_ffn);
+    return wa != nullptr && rf != nullptr && rf->can_run_fused_with_write(layer);
+}
+
+bool can_run_fused_gr_write_ffn_read_next(const Stage& gr_write_ffn, const Stage& gr_read_next, int prev_layer) {
+    const auto* wf = dynamic_cast<const FusedGrWriteFfn*>(&gr_write_ffn);
+    const auto* rn = dynamic_cast<const FusedGrRead*>(&gr_read_next);
+    if (wf == nullptr || rn == nullptr) {
+        return false;
+    }
+    const StageEnv& env = wf->env();
+    const bool is_drafter = prev_layer >= env.args.num_hidden_layers;
+    const int next = prev_layer + 1;
+    if (!is_drafter && next < env.args.num_hidden_layers && is_engram_layer(env.args, next)) {
+        return false;
+    }
+    const bool is_final = rn->is_top() || is_drafter || next == env.args.num_hidden_layers;
+    return rn->can_run_fused_with_write(is_final ? kTopLayer : next);
+}
+
+bool try_run_fused_gr_write_attn_read_ffn(
+    Stage& gr_write_attn, Stage& gr_read_ffn, int layer, bool residual_in_l1, bool residual_out_l1) {
+    auto* wa = dynamic_cast<FusedGrWriteAttn*>(&gr_write_attn);
+    auto* rf = dynamic_cast<FusedGrRead*>(&gr_read_ffn);
+    if (wa == nullptr || rf == nullptr) {
+        return false;
+    }
+    StageEnv& env = wa->env();
+    if (!env.gr_fused || env.R != 32 || env.gr_deferred_norm || env.gr_points_active()) {
+        return false;
+    }
+    Buffers& b = env.buffers;
+    FusedGrScratch& s = wa->scratch_ref();
+    const bool is_drafter = layer >= env.args.num_hidden_layers;
+    const bool y_l1 = !is_drafter && b.attn_y_l1.has_value() &&
+                      (is_qsa_layer(env.args, layer) ? b.handoff.qsa_writes_l1 : b.handoff.gdn_writes_l1);
+    const ttnn::Tensor& y_in = y_l1 ? *b.attn_y_l1 : b.attn_y;
+    const ttnn::Tensor& res_in = residual_in_l1 ? s.streams_l1_64c : b.streams;
+    const ttnn::Tensor& res_out = residual_out_l1 ? s.mid_l1_64c : b.mid;
+    const ttnn::Tensor& norm_w = env.weight(layer, "mlp_hyper_connection.hc_norm.weight");
+    return rf->run_fused_with_write(
+        layer, ops::GrReadWriteMode::WriteNorm, res_in, y_in, std::nullopt, s.post_attn_l1, norm_w, res_out);
+}
+
+bool try_run_fused_gr_write_ffn_read_next(
+    Stage& gr_write_ffn, Stage& gr_read_next, int prev_layer, bool residual_in_l1, bool residual_out_l1) {
+    auto* wf = dynamic_cast<FusedGrWriteFfn*>(&gr_write_ffn);
+    auto* rn = dynamic_cast<FusedGrRead*>(&gr_read_next);
+    if (wf == nullptr || rn == nullptr) {
+        return false;
+    }
+    StageEnv& env = wf->env();
+    if (!env.gr_fused || env.R != 32 || env.gr_deferred_norm || env.gr_points_active()) {
+        return false;
+    }
+    const bool is_drafter = prev_layer >= env.args.num_hidden_layers;
+    const int next = prev_layer + 1;
+    if (!is_drafter && next < env.args.num_hidden_layers && is_engram_layer(env.args, next)) {
+        return false;
+    }
+    Buffers& b = env.buffers;
+    FusedGrScratch& s = wf->scratch_ref();
+    const ttnn::Tensor& routed_in =
+        (!is_drafter && b.routed_l1.has_value() && b.handoff.routed_writes_l1) ? *b.routed_l1 : b.routed;
+    const ttnn::Tensor& shared_y_in =
+        (!is_drafter && b.shared_y_l1.has_value() && b.handoff.shared_y_writes_l1) ? *b.shared_y_l1 : b.shared_y;
+    const bool is_final = rn->is_top() || is_drafter || next == env.args.num_hidden_layers;
+    const ttnn::Tensor& norm_w = [&]() -> const ttnn::Tensor& {
+        if (is_drafter) {
+            return env.top("mtp.hyper_connection_mixer.hc_norm.weight");
+        }
+        if (is_final) {
+            return env.top("hyper_connection_mixer.hc_norm.weight");
+        }
+        return env.weight(next, "attn_hyper_connection.hc_norm.weight");
+    }();
+    const ttnn::Tensor& res_in = residual_in_l1 ? s.mid_l1_64c : b.mid;
+    const ttnn::Tensor& res_out = residual_out_l1 ? s.streams_l1_64c : b.streams;
+    return rn->run_fused_with_write(
+        is_final ? kTopLayer : next,
+        ops::GrReadWriteMode::WriteNormFfnCombine,
+        res_in,
+        routed_in,
+        shared_y_in,
+        s.post_ffn_l1,
+        norm_w,
+        res_out);
 }
 
 }  // namespace ttiom::models::qwen4

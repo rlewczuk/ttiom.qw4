@@ -704,10 +704,9 @@ void Runtime::segment(Shape& s, SegmentId id) {
             for (int layer = 0; layer < moe_shape.backbone_layers; ++layer) {
                 s.program->segment_ab(layer, s.hooks, fast_v);
             }
-            s.program->ffn_tail_fast_last(s.hooks);
             s.env.variant = h_variant;
             s.env.h_logits = h_variant == 1;
-            s.program->head_only();
+            s.program->segment_h_fast(s.hooks);
             break;
         }
         case SegmentId::Kind::D_A: drafter_program->segment_a(); break;
