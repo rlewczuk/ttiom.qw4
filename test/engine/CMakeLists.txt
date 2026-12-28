@@ -95,8 +95,9 @@ ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device L
 # 014-QW4-MTP/SPEC-SAMPLING: the Verify Window's masks, penalty counts and acceptance rule (src/engine/draft_path.hpp).
 ttiom_add_test(NAME host_engine_draft_path COMMAND test_engine --test-suite=draft_path LABEL host)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
-# Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms).
-set_tests_properties(host_engine_process host_engine_protocol host_engine_requests PROPERTIES RUN_SERIAL TRUE)
+# Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms, bounded diff within 2 s).
+set_tests_properties(host_engine_cache_dump host_engine_process host_engine_protocol host_engine_requests
+                     PROPERTIES RUN_SERIAL TRUE)
 # build/ttiom on $TTIOM_MODEL with memory.cap_mib=1024, which fails at step memory before the device (no lock, ≈ 1 s).
 # A suite of its own, because host_engine_process runs without the model.
 ttiom_add_test(NAME host_engine_startup COMMAND test_engine --test-suite=startup LABEL host NEEDS TTIOM_MODEL)
