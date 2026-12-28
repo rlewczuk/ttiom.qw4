@@ -188,16 +188,25 @@ __attribute__((noinline)) void row_tile(l1_words dst, const uint32_t (&r)[4], ui
     for (uint32_t t = 0; t < nv; ++t) {
         for (uint32_t j = 0; j < 4; ++j) {
             l1_words d = dst + (16 * ((4 * t) + j));
-            for (uint32_t h = 0; h < 4; ++h) {
-                word v[8];
-                load8<bf16>(v, r[j] + (((32 * t) + (8 * h)) * esz));
-                l1_words e = d + ((h >> 1) * 256) + ((h & 1) * 8);
+            const uint32_t base = r[j] + (32 * t * esz);
+            word v0[8], v1[8];
+            load8<bf16>(v0, base);
+            load8<bf16>(v1, base + (8 * esz));
 #ifndef WATCHER_ENABLED
 #pragma GCC unroll 8
 #endif
-                for (uint32_t k = 0; k < 8; ++k) {
-                    e[k] = v[k];
-                }
+            for (uint32_t k = 0; k < 8; ++k) {
+                d[k] = v0[k];
+                d[8 + k] = v1[k];
+            }
+            load8<bf16>(v0, base + (16 * esz));
+            load8<bf16>(v1, base + (24 * esz));
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 8
+#endif
+            for (uint32_t k = 0; k < 8; ++k) {
+                d[256 + k] = v0[k];
+                d[264 + k] = v1[k];
             }
         }
     }
@@ -311,34 +320,33 @@ __attribute__((noinline)) void widen_norm_w(uint32_t norm_w_l1, uint32_t nw_t0, 
 #endif
 
 void kernel_main() {
-    uint32_t arg = 0;
-    const uint32_t qkv_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t g_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t beta_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t conv_w_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t parts_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t state_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t conv_state_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t core = get_arg_val<uint32_t>(arg++);
-    const uint32_t sender = get_arg_val<uint32_t>(arg++);
-    const uint32_t sender_x = get_arg_val<uint32_t>(arg++);
-    const uint32_t sender_y = get_arg_val<uint32_t>(arg++);
-    const uint32_t mc_x0 = get_arg_val<uint32_t>(arg++);
-    const uint32_t mc_y0 = get_arg_val<uint32_t>(arg++);
-    const uint32_t mc_x1 = get_arg_val<uint32_t>(arg++);
-    const uint32_t mc_y1 = get_arg_val<uint32_t>(arg++);
+    uint32_t carg = 0;
+    const uint32_t qkv_addr = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t g_addr = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t beta_addr = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t conv_w_addr = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t parts_addr = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t conv_state_addr = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t sender_x = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t sender_y = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t mc_x0 = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t mc_y0 = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t mc_x1 = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t mc_y1 = get_common_arg_val<uint32_t>(carg++);
 #ifdef FOLD_GATES
-    const uint32_t neg_a_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t dt_bias_addr = get_arg_val<uint32_t>(arg++);
+    const uint32_t neg_a_addr = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t dt_bias_addr = get_common_arg_val<uint32_t>(carg++);
     const auto neg_a = TensorAccessor(neg_a_args, neg_a_addr, f32_tile);
     const auto dt_bias = TensorAccessor(dt_bias_args, dt_bias_addr, f32_tile);
 #endif
 #ifdef FOLD_NORM
-    const uint32_t z_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t norm_w_addr = get_arg_val<uint32_t>(arg++);
+    const uint32_t z_addr = get_common_arg_val<uint32_t>(carg++);
+    const uint32_t norm_w_addr = get_common_arg_val<uint32_t>(carg++);
     const auto z_acc = TensorAccessor(z_args, z_addr, 2048);
     const auto norm_w_acc = TensorAccessor(norm_w_args, norm_w_addr, 2048);
 #endif
+    const uint32_t core = get_arg_val<uint32_t>(0);
+    const uint32_t sender = core == 0 ? 1U : 0U;
 
     const auto qkv = TensorAccessor(qkv_args, qkv_addr, qkv_tile);
     const auto g = TensorAccessor(g_args, g_addr, f32_tile);
@@ -498,13 +506,23 @@ void kernel_main() {
 
     constexpr uint32_t v_base = 2 * hk * 128;  // v's first channel
     const bool early_hist = (n_parts == 1 && per_part <= num_cores);
+    // When early_hist && DEDUP_QK && (num_cores % per_part == 0) && most <= 4 && total <= 65535, every key head's
+    // owner core satisfies p_owner == c_owner_lo, so only qk_tx owners read/write q,k in conv_state and every core
+    // reads/writes only its own disjoint v strip: no cross-core conv_state hazard exists, skipping the 64-core sync.
+#ifdef DEDUP_QK
+    const bool disjoint_hist = early_hist && (num_cores % per_part == 0) && most <= 4 && total <= 65535;
+#else
+    constexpr bool disjoint_hist = false;
+#endif
     const uint32_t count_addr = get_semaphore(sem_count);
     const uint32_t go_addr = get_semaphore(sem_go);
     const uint32_t one_addr = get_semaphore(sem_one);
     if (early_hist && count == 0) {
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr) = 1;
-        noc_semaphore_inc(get_noc_addr(sender_x, sender_y, count_addr), 1);
-        conv_barrier_finish(sender, count_addr, go_addr, one_addr, mc_x0, mc_y0, mc_x1, mc_y1);
+        if (!disjoint_hist) {
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr) = 1;
+            noc_semaphore_inc(get_noc_addr(sender_x, sender_y, count_addr), 1);
+            conv_barrier_finish(sender, count_addr, go_addr, one_addr, mc_x0, mc_y0, mc_x1, mc_y1);
+        }
         return;
     }
     const l1_words window = reinterpret_cast<l1_words>(window_l1);
@@ -593,7 +611,7 @@ void kernel_main() {
             compiler_fence();
             if (n == 0) {
                 *words(get_semaphore(sem_fed)) = 1;  // the writer's state reads may start (they would delay these)
-                if (early_hist) {
+                if (early_hist && !disjoint_hist) {
                     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(one_addr) = 1;
                     noc_semaphore_inc(get_noc_addr(sender_x, sender_y, count_addr), 1);
                 }
@@ -745,7 +763,9 @@ void kernel_main() {
                     first_row,
                     rows);
 #endif
-                conv_barrier_finish(sender, count_addr, go_addr, one_addr, mc_x0, mc_y0, mc_x1, mc_y1);
+                if (!disjoint_hist) {
+                    conv_barrier_finish(sender, count_addr, go_addr, one_addr, mc_x0, mc_y0, mc_x1, mc_y1);
+                }
                 if (slot_plus1 != 0) {
                     const uint32_t slot = slot_plus1 - 1;
                     for (uint32_t sr = 0; sr < rows; ++sr) {
@@ -802,17 +822,12 @@ void kernel_main() {
                     widen<true>(zw + (16 * t), zsrc + (e * 2), 16);
                     widen<true>(zw + 256 + (16 * t), zsrc + ((e + 256) * 2), 16);
                     const uint32_t wo = (z_t0 + t) * 32;
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 8
+#endif
                     for (uint32_t k = 0; k < 16; ++k) {
                         zw[512 + (16 * t) + k] = nw[wo + k];
                         zw[768 + (16 * t) + k] = nw[wo + 16 + k];
-                    }
-                }
-                for (uint32_t t = z_n; t < 4; ++t) {
-                    for (uint32_t k = 0; k < 16; ++k) {
-                        zw[(16 * t) + k] = 0;
-                        zw[256 + (16 * t) + k] = 0;
-                        zw[512 + (16 * t) + k] = 0;
-                        zw[768 + (16 * t) + k] = 0;
                     }
                 }
 #if FOLD_NORM == 3
@@ -821,6 +836,9 @@ void kernel_main() {
                     const uint32_t rx_buf = o_inbox_l1 + 16384 + (strip == 1 ? 0 : 512) + (r * 16);
                     noc_semaphore_wait_min(words(get_semaphore(rx_sem)), r + 1);
                     const word peer_sum = *words(rx_buf);
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 16
+#endif
                     for (uint32_t k = 0; k < 64; ++k) {
                         zw[512 + 64 + k] = peer_sum;  // face 2, rows 4-7: entry 18
                     }

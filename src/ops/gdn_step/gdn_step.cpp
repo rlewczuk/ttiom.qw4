@@ -377,34 +377,34 @@ struct GdnStepDeviceOperation {
             compute.config = cc;
 
             const CoreCoord sender = dev->worker_core_from_logical_core(core_at(0, grid));
+            KernelDescriptor::RTArgList r_common;
+            r_common.reserve(16);
+            r_common.push_back(args.qkv.buffer());
+            r_common.push_back(args.g.buffer());
+            r_common.push_back(args.beta.buffer());
+            r_common.push_back(args.conv_w.buffer());
+            r_common.push_back(args.parts.buffer());
+            r_common.push_back(args.conv_state.buffer());
+            r_common.push_back(static_cast<std::uint32_t>(sender.x));
+            r_common.push_back(static_cast<std::uint32_t>(sender.y));
+            r_common.push_back(rect.x0);
+            r_common.push_back(rect.y0);
+            r_common.push_back(rect.x1);
+            r_common.push_back(rect.y1);
+            if (attrs.fold_gates) {
+                r_common.push_back(args.neg_a->buffer());
+                r_common.push_back(args.dt_bias->buffer());
+            }
+            if (attrs.fold_norm) {
+                r_common.push_back(args.z->buffer());
+                r_common.push_back(args.norm_w->buffer());
+            }
+            reader.emplace_common_runtime_args(r_common);
+            writer.emplace_common_runtime_args({out.buffer(), args.state.buffer(), args.conv_w.buffer()});
             for (std::uint32_t i = 0; i < cores; ++i) {
                 const CoreCoord c = core_at(i, grid);
-                std::vector<std::variant<std::uint32_t, Buffer*>> rargs = {
-                    args.qkv.buffer(),
-                    args.g.buffer(),
-                    args.beta.buffer(),
-                    args.conv_w.buffer(),
-                    args.parts.buffer(),
-                    args.state.buffer(),
-                    args.conv_state.buffer(),
-                    i,
-                    i == 0 ? 1U : 0U,
-                    static_cast<std::uint32_t>(sender.x),
-                    static_cast<std::uint32_t>(sender.y),
-                    rect.x0,
-                    rect.y0,
-                    rect.x1,
-                    rect.y1};
-                if (attrs.fold_gates) {
-                    rargs.push_back(args.neg_a->buffer());
-                    rargs.push_back(args.dt_bias->buffer());
-                }
-                if (attrs.fold_norm) {
-                    rargs.push_back(args.z->buffer());
-                    rargs.push_back(args.norm_w->buffer());
-                }
-                reader.emplace_runtime_args(c, std::move(rargs));
-                writer.emplace_runtime_args(c, {out.buffer(), args.state.buffer(), args.conv_w.buffer(), i});
+                reader.emplace_runtime_args(c, {i});
+                writer.emplace_runtime_args(c, {i});
             }
             desc.kernels.push_back(std::move(reader));
             desc.kernels.push_back(std::move(writer));

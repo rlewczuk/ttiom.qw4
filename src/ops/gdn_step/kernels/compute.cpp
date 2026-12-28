@@ -222,8 +222,10 @@ sfpi_inline void rep_lanes(int e, vFloat r0, vFloat r1) {
 // (Dest entries 8-23 of tile tn are its scratch: the SFPU's 8 registers hold one SFPTRANSP's operands and no more.)
 constexpr int scratch = (tn * T) + 8;
 
-sfpi_inline void rep(int e, vFloat c) {
-    dst_reg[scratch] = c;
+// Compute the 8 rep vectors of `dst_reg[scratch]` into `dst_reg[scratch + 0..7]` (noinline: avoids 8x code
+// duplication of rep_lanes/spread in norm_apply, shrinking trisc1 binary size and dispatch gap).
+__attribute__((noinline)) void rep_to_scratch() {
+    const vFloat c = dst_reg[scratch];
     dst_reg[scratch + 1] = ror<7>(c);  // lane l: c's lane l + 1
     {
         vFloat x0 = dst_reg[scratch], x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
@@ -242,17 +244,27 @@ sfpi_inline void rep(int e, vFloat c) {
     vFloat y4 = dst_reg[scratch + 12], y5 = dst_reg[scratch + 13], y6 = dst_reg[scratch + 14],
            y7 = dst_reg[scratch + 15];
     sfpi::subvec_transp(y0, y1, y2, y3, y4, y5, y6, y7);  // y0: R_0, y4: R_1
-    dst_reg[scratch + 2] = y0;
-    dst_reg[scratch + 3] = y4;
-    rep_lanes(e, dst_reg[scratch + 2], dst_reg[scratch + 3]);
+    dst_reg[scratch + 8] = y0;
+    dst_reg[scratch + 9] = y4;
+    rep_lanes(scratch, dst_reg[scratch + 8], dst_reg[scratch + 9]);
 }
 
 // q̂ = (q · 1/‖q‖) · 128^(−1/2), k̂ = k · 1/‖k‖, from compact entries b (q) and 4 + b (k) to rep tiles tq, tk.
 template <int b = 0>
 inline void norm_apply() {
     const vFloat scale = __builtin_bit_cast(float, 0x3DB504F3U);  // fp32(128^(−1/2))
-    rep((tq * T) + (8 * b), (vFloat(dst_reg[(tc * T) + b]) * vFloat(dst_reg[tn * T])) * scale);
-    rep((tk * T) + (8 * b), vFloat(dst_reg[(tc * T) + 4 + b]) * vFloat(dst_reg[(tn * T) + 1]));
+    dst_reg[scratch] = (vFloat(dst_reg[(tc * T) + b]) * vFloat(dst_reg[tn * T])) * scale;
+    rep_to_scratch();
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; ++i) {
+        dst_reg[(tq * T) + (8 * b) + i] = vFloat(dst_reg[scratch + i]);
+    }
+    dst_reg[scratch] = vFloat(dst_reg[(tc * T) + 4 + b]) * vFloat(dst_reg[(tn * T) + 1]);
+    rep_to_scratch();
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; ++i) {
+        dst_reg[(tk * T) + (8 * b) + i] = vFloat(dst_reg[scratch + i]);
+    }
     if constexpr (b < 3) {
         norm_apply<b + 1>();
     }
@@ -346,22 +358,38 @@ __attribute__((noinline)) void norm_mul() {
 // The delta rule on one V tile column j (v rep entries 8cf + 2j + p of tile cv). j is a run-time argument: one
 // instantiation for every j, so the unrolled loops are in the kernel once. Only the u step's 4 v loads use it (the
 // SFPI compiler writes those SFPLOADs with the address added in): no branch, and no copy, on the column's path.
+// Pass A inverts to n-outer across all 4 column groups (7 live SFPU regs: d, acc0..3, k, s) to load ck[n] once and
+// hide SFPMAD RAW latency; Pass B inverts to 2-group pairs (7 live SFPU regs: u0, u1, acc0, acc1, k/q, s0, s1).
+// Every group's summation order (n = 0..31) is identical to the original loop (bitwise Exact).
 inline void column(int j) {
     const vFloat d = dst_reg[(cv * T) + e_g];
-#pragma GCC unroll 4
-    for (int g = 0; g < 4; ++g) {
-        const int cf = g >> 1, p = g & 1;
-        vFloat acc = 0.0f;
+    vFloat acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 #pragma GCC unroll 32
-        for (int n = 0; n < 32; ++n) {
-            const int b = n >> 3, rf = (n >> 2) & 1, q = n & 3;
-            const int e = (b * T) + (8 * ((2 * rf) + cf)) + (2 * q) + p;
-            const vFloat s = vFloat(dst_reg[e]) * d;
-            dst_reg[e] = s;
-            acc = acc + (s * vFloat(dst_reg[(ck * T) + n]));
+    for (int n = 0; n < 32; ++n) {
+        const int b = n >> 3, rf = (n >> 2) & 1, q = n & 3;
+        const int base = (b * T) + (16 * rf) + (2 * q);
+        const vFloat k = dst_reg[(ck * T) + n];
+        {
+            const vFloat s0 = vFloat(dst_reg[base]) * d;
+            const vFloat s1 = vFloat(dst_reg[base + 1]) * d;
+            dst_reg[base] = s0;
+            acc0 = acc0 + (s0 * k);
+            dst_reg[base + 1] = s1;
+            acc1 = acc1 + (s1 * k);
         }
-        dst_reg[(co * T) + 16 + g] = acc;
+        {
+            const vFloat s0 = vFloat(dst_reg[base + 8]) * d;
+            const vFloat s1 = vFloat(dst_reg[base + 9]) * d;
+            dst_reg[base + 8] = s0;
+            acc2 = acc2 + (s0 * k);
+            dst_reg[base + 9] = s1;
+            acc3 = acc3 + (s1 * k);
+        }
     }
+    dst_reg[(co * T) + 16] = acc0;
+    dst_reg[(co * T) + 17] = acc1;
+    dst_reg[(co * T) + 18] = acc2;
+    dst_reg[(co * T) + 19] = acc3;
     rows_sum(
         (co * T) + 16,
         (co * T) + 17,
@@ -378,20 +406,26 @@ inline void column(int j) {
         const vFloat v = dst_reg[(cv * T) + (8 * cf) + (2 * j) + p];
         dst_reg[(co * T) + 20 + g] = (v - vFloat(dst_reg[(co * T) + 16 + g])) * beta;
     }
-#pragma GCC unroll 4
-    for (int g = 0; g < 4; ++g) {
-        const int cf = g >> 1, p = g & 1;
-        const vFloat u = dst_reg[(co * T) + 20 + g];
-        vFloat acc = 0.0f;
+#pragma GCC unroll 2
+    for (int cf = 0; cf < 2; ++cf) {
+        const vFloat u0 = dst_reg[(co * T) + 20 + (2 * cf)];
+        const vFloat u1 = dst_reg[(co * T) + 21 + (2 * cf)];
+        vFloat acc0 = 0.0f, acc1 = 0.0f;
 #pragma GCC unroll 32
         for (int n = 0; n < 32; ++n) {
             const int b = n >> 3, rf = (n >> 2) & 1, q = n & 3;
-            const int e = (b * T) + (8 * ((2 * rf) + cf)) + (2 * q) + p;
-            const vFloat s = vFloat(dst_reg[e]) + (vFloat(dst_reg[(ck * T) + n]) * u);
-            dst_reg[e] = s;
-            acc = acc + (s * vFloat(dst_reg[(cq * T) + n]));
+            const int base = (b * T) + (8 * ((2 * rf) + cf)) + (2 * q);
+            const vFloat k = dst_reg[(ck * T) + n];
+            const vFloat s0 = vFloat(dst_reg[base]) + (k * u0);
+            const vFloat s1 = vFloat(dst_reg[base + 1]) + (k * u1);
+            const vFloat qv = dst_reg[(cq * T) + n];
+            dst_reg[base] = s0;
+            dst_reg[base + 1] = s1;
+            acc0 = acc0 + (s0 * qv);
+            acc1 = acc1 + (s1 * qv);
         }
-        dst_reg[(co * T) + 24 + g] = acc;
+        dst_reg[(co * T) + 24 + (2 * cf)] = acc0;
+        dst_reg[(co * T) + 25 + (2 * cf)] = acc1;
     }
     rows_sum(
         (co * T) + 24, (co * T) + 25, (co * T) + 26, (co * T) + 27, co * T, (co * T) + 1, (co * T) + 8, (co * T) + 9);
@@ -474,8 +508,13 @@ inline void prep_v(uint32_t nv) {
     MATH((sfpu(ttiom_gdn_step::gates_mul_neg_a)));
 #endif
     silu_tile_init();
-    MATH((
-        _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_silu<DST_ACCUM_MODE, 16>, tv, VectorMode::None)));
+    if (nv <= 2) {
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            ckernel::sfpu::calculate_silu<DST_ACCUM_MODE, 12>, tv, VectorMode::None)));
+    } else {
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            ckernel::sfpu::calculate_silu<DST_ACCUM_MODE, 16>, tv, VectorMode::None)));
+    }
 #ifdef FOLD_GATES
     MATH((_llk_math_eltwise_unary_sfpu_params_(
         ckernel::sfpu::calculate_sigmoid<false, DST_ACCUM_MODE, 1>, tc, VectorMode::None)));

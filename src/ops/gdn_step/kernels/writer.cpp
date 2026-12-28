@@ -124,16 +124,25 @@ __attribute__((noinline)) void row_tile(l1_words dst, const uint32_t (&r)[4], ui
     for (uint32_t t = 0; t < nv; ++t) {
         for (uint32_t j = 0; j < 4; ++j) {
             l1_words d = dst + (16 * ((4 * t) + j));
-            for (uint32_t h = 0; h < 4; ++h) {
-                word v[8];
-                load8<bf16>(v, r[j] + (((32 * t) + (8 * h)) * esz));
-                l1_words e = d + ((h >> 1) * 256) + ((h & 1) * 8);
+            const uint32_t base = r[j] + (32 * t * esz);
+            word v0[8], v1[8];
+            load8<bf16>(v0, base);
+            load8<bf16>(v1, base + (8 * esz));
 #ifndef WATCHER_ENABLED
 #pragma GCC unroll 8
 #endif
-                for (uint32_t k = 0; k < 8; ++k) {
-                    e[k] = v[k];
-                }
+            for (uint32_t k = 0; k < 8; ++k) {
+                d[k] = v0[k];
+                d[8 + k] = v1[k];
+            }
+            load8<bf16>(v0, base + (16 * esz));
+            load8<bf16>(v1, base + (24 * esz));
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 8
+#endif
+            for (uint32_t k = 0; k < 8; ++k) {
+                d[256 + k] = v0[k];
+                d[264 + k] = v1[k];
             }
         }
     }
@@ -200,11 +209,23 @@ inline uint32_t to_bf16(uint32_t x) {
     return (x + 0x7FFFU + ((x >> 16) & 1U)) >> 16;
 }
 
+// Pack 16 fp32 elements at `src` into 8 packed bf16 words (32 B) at `dst` (non-volatile, 2 bf16 per store).
+GDN_INLINE void pack16_bf16(l1_words dst, const tt_l1_ptr word* src) {
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 8
+#endif
+    for (uint32_t c = 0; c < 8; ++c) {
+        const word x0 = src[2 * c];
+        const word x1 = src[(2 * c) + 1];
+        dst[c] = to_bf16(x0) | (to_bf16(x1) << 16);
+    }
+}
+
 void kernel_main() {
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t state_addr = get_arg_val<uint32_t>(1);
-    const uint32_t conv_w_addr = get_arg_val<uint32_t>(2);
-    const uint32_t core = get_arg_val<uint32_t>(3);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t state_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t conv_w_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t core = get_arg_val<uint32_t>(0);
     const auto out = TensorAccessor(out_args, out_addr, out_tile);
     const auto state = TensorAccessor(state_args, state_addr, f32_tile);
     const auto conv_w = TensorAccessor(conv_w_args, conv_w_addr, conv_w_page);
@@ -213,7 +234,7 @@ void kernel_main() {
     const uint32_t bf16_l1 = scratch;
     const uint32_t staging = scratch + 256;  // 4 KiB: the q, k conv_w slices
     const uint32_t zeros = staging + 4096;   // a tile of zeros
-    volatile tt_l1_ptr uint16_t* bf = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(bf16_l1);
+    const l1_words bf32 = reinterpret_cast<l1_words>(bf16_l1);
 #ifdef DEDUP_QK
     const uint32_t qk_rx_base = get_read_ptr(cb_qk_rx);
     const uint32_t qk_rx_sem_addr = get_semaphore(sem_qk_rx);
@@ -422,11 +443,10 @@ void kernel_main() {
                 const uint32_t src = get_read_ptr(cb_out);
                 const uint32_t tile = (4 * head) + col;
                 if constexpr (out_bf16) {
-                    volatile tt_l1_ptr uint32_t* o = words(src);
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        bf[c] = static_cast<uint16_t>(to_bf16(o[c]));
-                        bf[16 + c] = static_cast<uint16_t>(to_bf16(o[256 + c]));
-                    }
+                    const tt_l1_ptr word* o = reinterpret_cast<const tt_l1_ptr word*>(src);
+                    pack16_bf16(bf32, o);
+                    pack16_bf16(bf32 + 8, o + 256);
+                    asm volatile("" ::: "memory");
                     noc_async_write(bf16_l1, out.get_noc_addr(tile, row_offset(row, false)), face_row);
                     noc_async_write(bf16_l1 + 32, out.get_noc_addr(tile, row_offset(row, true)), face_row);
                 } else {
@@ -441,15 +461,15 @@ void kernel_main() {
             if (norm_mode != 1) {
                 cb_wait_front(cb_out, 1);
                 const uint32_t src = get_read_ptr(cb_out);
-                volatile tt_l1_ptr uint32_t* o = words(src);
+                const tt_l1_ptr word* o = reinterpret_cast<const tt_l1_ptr word*>(src);
                 const uint32_t out_n = norm_mode == 3 ? nv : 4;
                 const uint32_t out_t0 = norm_mode == 3 ? (strip * nv) : 0;
                 for (uint32_t t = 0; t < out_n; ++t) {
-                    volatile tt_l1_ptr uint16_t* bft = bf + (32 * t);
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        bft[c] = static_cast<uint16_t>(to_bf16(o[(16 * t) + c]));
-                        bft[16 + c] = static_cast<uint16_t>(to_bf16(o[256 + (16 * t) + c]));
-                    }
+                    pack16_bf16(bf32 + (16 * t), o + (16 * t));
+                    pack16_bf16(bf32 + (16 * t) + 8, o + 256 + (16 * t));
+                }
+                asm volatile("" ::: "memory");
+                for (uint32_t t = 0; t < out_n; ++t) {
                     const uint32_t tile = (4 * head) + out_t0 + t;
                     noc_async_write(bf16_l1 + (64 * t), out.get_noc_addr(tile, row_offset(row, false)), face_row);
                     noc_async_write(bf16_l1 + (64 * t) + 32, out.get_noc_addr(tile, row_offset(row, true)), face_row);
