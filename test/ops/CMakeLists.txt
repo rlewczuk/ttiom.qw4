@@ -864,3 +864,28 @@ ttiom_add_test(NAME op_expert_shared_host COMMAND test_ops_expert_shared --test-
 # bitwise parity, G in {8, 32}, trace replay, program-cache reuse, and validation.
 ttiom_add_test(NAME op_expert_shared_device COMMAND test_ops_expert_shared --test-suite=device LABEL device
                TIMEOUT 180)
+
+# bfp4_prefill_ffn (015-QW4-PERF/R4-PREFILL-OPT/OP-BFP4-PREFILL-FFN): fused chunk-mode Bfp4_b routed-expert FFN.
+add_executable(test_ops_bfp4_prefill_ffn
+        test_bfp4_prefill_ffn.cpp
+)
+
+target_include_directories(test_ops_bfp4_prefill_ffn
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_bfp4_prefill_ffn
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_bfp4_prefill_ffn_host COMMAND test_ops_bfp4_prefill_ffn --test-suite=host LABEL host)
+# Device tests for bfp4_prefill_ffn: validation, zero-picks, mini/Qwen4 accuracy, skewed slots, cache reuse.
+ttiom_add_test(NAME op_bfp4_prefill_ffn_device COMMAND test_ops_bfp4_prefill_ffn --test-suite=device LABEL device
+               TIMEOUT 180)
+# Opt-in microbenchmark for bfp4_prefill_ffn (AC 4: Qwen4 R=2048 skewed routing, <= 6.0 ms/layer and >= 45% cut).
+# Run: scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^op_bfp4_prefill_ffn_bench$'
+ttiom_add_test(NAME op_bfp4_prefill_ffn_bench COMMAND test_ops_bfp4_prefill_ffn --test-suite=long LABEL long
+               LOCKS device TIMEOUT 450)
