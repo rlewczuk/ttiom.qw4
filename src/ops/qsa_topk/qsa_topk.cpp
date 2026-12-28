@@ -197,6 +197,7 @@ struct QsaTopkDeviceOperation {
                 l1.meta_off,
                 l1.win_stage_off,
                 l1.sync_off,
+                l1.my_hist_off,
             };
             std::vector<std::uint32_t> rt = build_common_rt_args_prefix(attrs, args);
             append_tensor_accessor_args(args, &master.compile_time_args, rt);

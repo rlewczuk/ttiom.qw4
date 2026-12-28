@@ -301,7 +301,7 @@ struct QsaProjDeviceOperation {
                                    qsa_proj_kernels::q8_reader + qsa_proj_kernels::decode_reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             reader.core_ranges = worker_crs;
-            reader.compile_time_args = {p.kt, p.blk_k, fmts[0], fmts[1], fmts[2], fmts[3]};
+            reader.compile_time_args = {p.kt, p.blk_k, fmts[0], fmts[1], fmts[2], fmts[3], p.ring_depth};
             bind_weights(reader, args);
             reader.config = ReaderConfigDescriptor{};
 

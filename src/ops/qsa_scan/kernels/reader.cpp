@@ -2,7 +2,7 @@
 // NCRISC (NOC_0): root core (0,0) reads dynamic metadata (kv_start, kv_len, optional live_rows_table,
 // row_kv_len) once and 2D-multicasts {start_tile, end_tile, write_rows} + row_kv_len to the compute grid,
 // then reads ix_q once (Face 0+1 only when 1 <= write_rows <= 4) and 2D-multicasts cb_q. Active cores
-// fill cb_w (BF16 mode) and stream pooled_keys in batches of B = 8 (BF16) or B = 4 (FP32) k-tiles.
+// fill cb_w (BF16 mode) and stream pooled_keys in batches of B = 4 k-tiles.
 
 #include <cstdint>
 
@@ -54,7 +54,7 @@ void kernel_main() {
     constexpr auto live_args = TensorAccessorArgs<kv_len_args.next_compile_time_args_offset()>();
     constexpr auto row_len_args = TensorAccessorArgs<live_args.next_compile_time_args_offset()>();
 
-    constexpr uint32_t kBatchTiles = (FP32_SCORES != 0U) ? 4U : 8U;
+    constexpr uint32_t kBatchTiles = 4U;
     constexpr uint32_t kTileBytes = (KEYS_IS_BFP8 != 0U) ? kBfp8TileBytes : kBf16TileBytes;
 
     const uint32_t q_addr = get_common_arg_val<uint32_t>(0);
@@ -197,6 +197,26 @@ void kernel_main() {
 
     // 4. Root reads ix_q once and 2D-multicasts cb_q; active cores overlap K0 DRAM reads + cb_w L1 fill.
     const auto k_acc = TensorAccessor(k_args, k_addr, kTileBytes);
+    uint64_t k_bank_addr[8];
+    uint32_t k_stride = 0U;
+    if constexpr (k_args.is_dram && NUM_DRAM_BANKS == 8U) {
+        for (uint32_t b = 0U; b < 8U; ++b) {
+            k_bank_addr[b] = k_acc.get_noc_addr(b, 0U);
+        }
+        k_stride = static_cast<uint32_t>(k_acc.get_noc_addr(8U, 0U)) - static_cast<uint32_t>(k_bank_addr[0]);
+    }
+    auto issue_k_batch = [&](uint32_t first_page, uint32_t n_tiles, uint32_t dst) __attribute__((always_inline)) {
+        if constexpr (k_args.is_dram && NUM_DRAM_BANKS == 8U) {
+            for (uint32_t i = 0U; i < n_tiles; ++i) {
+                const uint32_t p = first_page + i;
+                noc_async_read(k_bank_addr[p & 7U] + (p >> 3U) * k_stride, dst + i * kTileBytes, kTileBytes);
+            }
+        } else {
+            for (uint32_t i = 0U; i < n_tiles; ++i) {
+                noc_async_read_page(first_page + i, k_acc, dst + i * kTileBytes);
+            }
+        }
+    };
     uint32_t n0 = 0U;
 
     {
@@ -234,9 +254,7 @@ void kernel_main() {
         cb_reserve_back(CB_K, n0_tiles);
         const uint32_t k0_base = get_write_ptr(CB_K);
         const uint32_t first_page0 = my_start * kDimTiles;
-        for (uint32_t i = 0; i < n0_tiles; ++i) {
-            noc_async_read_page(first_page0 + i, k_acc, k0_base + i * kTileBytes);
-        }
+        issue_k_batch(first_page0, n0_tiles, k0_base);
 
         if constexpr (FP32_SCORES == 0U) {
             cb_reserve_back(CB_W, 1);
@@ -268,9 +286,7 @@ void kernel_main() {
             cb_reserve_back(CB_K, n_tiles);
             const uint32_t dst = get_write_ptr(CB_K);
             const uint32_t first_page = kt * kDimTiles;
-            for (uint32_t i = 0; i < n_tiles; ++i) {
-                noc_async_read_page(first_page + i, k_acc, dst + i * kTileBytes);
-            }
+            issue_k_batch(first_page, n_tiles, dst);
             noc_async_read_barrier();
             cb_push_back(CB_K, n_tiles);
         }

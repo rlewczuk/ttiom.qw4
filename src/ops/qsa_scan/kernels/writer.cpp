@@ -14,6 +14,9 @@ namespace {
 constexpr uint32_t kRows = 32U;
 constexpr uint32_t kTileWidth = 32U;
 
+using u32_alias = uint32_t __attribute__((may_alias));
+using u16_alias = uint16_t __attribute__((may_alias));
+
 inline __attribute__((always_inline)) void wait_l1_store(uint32_t addr) {
     asm volatile("fence" ::: "memory");
     uint32_t value = *reinterpret_cast<const volatile uint32_t*>(addr & ~3U);
@@ -56,7 +59,7 @@ void kernel_main() {
         }
     }
 
-    constexpr uint32_t kBatchTiles = (FP32_SCORES != 0U) ? 4U : 8U;
+    constexpr uint32_t kBatchTiles = 4U;
     constexpr uint32_t kElemBytes = (FP32_SCORES != 0U) ? 4U : 2U;
     constexpr uint32_t kTileWords = (FP32_SCORES != 0U) ? 1024U : 512U;
     constexpr uint32_t kFaceRowWords = (FP32_SCORES != 0U) ? 16U : 8U;
@@ -65,15 +68,16 @@ void kernel_main() {
     constexpr uint32_t kFace2WordOff = (FP32_SCORES != 0U) ? 512U : 256U;
     constexpr uint32_t kStageRowBytes = kBatchTiles * kTileWidth * kElemBytes;
     constexpr uint32_t kStageRowWords = kStageRowBytes / 4U;
+    constexpr uint32_t kStageBufBytes = kRows * kStageRowBytes;
     constexpr uint32_t kNegInfWord = (FP32_SCORES != 0U) ? 0xFF800000U : 0xFF80FF80U;
 
     const auto out_acc = TensorAccessor(out_args, out_addr, out_page);
-    const uint32_t stage_addr = get_write_ptr(CB_STAGE);
-    auto* stage_u32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage_addr);
+    const uint32_t stage_base = get_write_ptr(CB_STAGE);
 
     {
         DeviceZoneScopedN("qsa_scan_write");
-        for (uint32_t kt = my_start; kt < my_end; kt += kBatchTiles) {
+        uint32_t batch_idx = 0U;
+        for (uint32_t kt = my_start; kt < my_end; kt += kBatchTiles, ++batch_idx) {
             const uint32_t n = (kt + kBatchTiles <= my_end) ? kBatchTiles : (my_end - kt);
             const uint32_t batch_col0 = kt * kTileWidth;
             const uint32_t batch_cols = n * kTileWidth;
@@ -83,8 +87,13 @@ void kernel_main() {
             const uint32_t col_off_bytes = batch_col0 * kElemBytes;
 
             cb_wait_front(CB_ACC, n);
+            if (batch_idx >= 2U) {
+                noc_async_writes_flushed();
+            }
             invalidate_l1_cache();
-            const auto* acc_u32 = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(CB_ACC));
+            const uint32_t stage_addr = stage_base + ((batch_idx & 1U) * kStageBufBytes);
+            auto* stage_u32 = reinterpret_cast<u32_alias*>(stage_addr);
+            const auto* acc_u32 = reinterpret_cast<const uint32_t*>(get_read_ptr(CB_ACC));
 
             uint32_t last_store_addr = stage_addr;
             for (uint32_t r = 0; r < write_rows; ++r) {
@@ -102,9 +111,11 @@ void kernel_main() {
                         const auto* src0 = acc_u32 + t * kTileWords + row_word_base;
                         const auto* src1 = src0 + kFace1WordOff;
                         auto* d = dst_row + t * kTileRowWords;
+#pragma GCC unroll 8
                         for (uint32_t w = 0; w < kFaceRowWords; ++w) {
                             d[w] = src0[w];
                         }
+#pragma GCC unroll 8
                         for (uint32_t w = 0; w < kFaceRowWords; ++w) {
                             d[kFaceRowWords + w] = src1[w];
                         }
@@ -120,16 +131,18 @@ void kernel_main() {
                         } else {
                             const auto* src0 = acc_u32 + t * kTileWords + row_word_base;
                             const auto* src1 = src0 + kFace1WordOff;
+#pragma GCC unroll 8
                             for (uint32_t w = 0; w < kFaceRowWords; ++w) {
                                 d[w] = src0[w];
                             }
+#pragma GCC unroll 8
                             for (uint32_t w = 0; w < kFaceRowWords; ++w) {
                                 d[kFaceRowWords + w] = src1[w];
                             }
                             if (len < t_col0 + kTileWidth) {
                                 const uint32_t mask_from = len - t_col0;
                                 if constexpr (FP32_SCORES == 0U) {
-                                    auto* d16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(d);
+                                    auto* d16 = reinterpret_cast<u16_alias*>(d);
                                     for (uint32_t c = mask_from; c < kTileWidth; ++c) {
                                         d16[c] = 0xFF80U;
                                     }
@@ -150,7 +163,6 @@ void kernel_main() {
             for (uint32_t r = 0; r < write_rows; ++r) {
                 noc_async_write(stage_addr + r * kStageRowBytes, out_acc.get_noc_addr(r, col_off_bytes), write_bytes);
             }
-            noc_async_writes_flushed();
         }
         noc_async_write_barrier();
     }

@@ -44,7 +44,7 @@ QsaScanPlan plan_qsa_scan(const DenseStreamDeviceInfo& dev, ttnn::DataType keys_
     cb.meta_brisc_bytes = kQsaScanMetaMailboxBytes;
     cb.meta_scratch_bytes = kQsaScanMetaMcastBytes;
     cb.meta_mcast_bytes = kQsaScanMetaMcastBytes;
-    cb.stage_bytes = kQsaScanRows * batch_tiles * kQsaScanTile * elem_bytes;
+    cb.stage_bytes = 2U * kQsaScanRows * batch_tiles * kQsaScanTile * elem_bytes;
     cb.total_bytes = std::uint64_t{cb.q_bytes} + cb.k_bytes + cb.acc_bytes + cb.qk_bytes + cb.w_bytes +
                      cb.meta_trisc_bytes + cb.meta_brisc_bytes + cb.meta_scratch_bytes + cb.meta_mcast_bytes +
                      cb.stage_bytes;

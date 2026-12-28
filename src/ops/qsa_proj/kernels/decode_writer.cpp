@@ -56,21 +56,21 @@ struct L1ShardGatherer<true, ShardOff, In0TileBytes> {
             get_compile_time_arg_val(ShardOff + 14),
             get_compile_time_arg_val(ShardOff + 15),
         };
+        const uint32_t live_span = kFaceBytes + in0_live_bytes;
         for (uint32_t step = 0; step < 16U; ++step) {
             const uint32_t s = (cid + step) & 15U;
             uint32_t sx = 0;
             uint32_t sy = 0;
             unpack_xy(shard_xy[s], sx, sy);
-            const uint64_t src_noc = get_noc_addr(sx, sy, x_addr);
             const uint32_t dst_shard = cb0_base + s * kShardBytes;
             if (fast_live) {
+                noc_async_read_one_packet_set_state(get_noc_addr(sx, sy, 0), live_span);
                 for (uint32_t t = 0; t < 4U; ++t) {
                     const uint32_t toff = t * In0TileBytes;
-                    noc_async_read(src_noc + toff, dst_shard + toff, in0_live_bytes);
-                    noc_async_read(src_noc + toff + kFaceBytes, dst_shard + toff + kFaceBytes, in0_live_bytes);
+                    noc_async_read_one_packet_with_state(x_addr + toff, dst_shard + toff);
                 }
             } else {
-                noc_async_read(src_noc, dst_shard, kShardBytes);
+                noc_async_read(get_noc_addr(sx, sy, x_addr), dst_shard, kShardBytes);
             }
         }
         noc_async_read_barrier();

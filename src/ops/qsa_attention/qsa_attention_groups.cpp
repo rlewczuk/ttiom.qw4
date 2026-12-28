@@ -291,7 +291,8 @@ struct QsaAttentionGroupsDeviceOperation {
                     kStageBytes,
                     cb_vjob,
                     cb_lfirst,
-                    cb_lmin};
+                    cb_lmin,
+                    p.part.grid_y};
                 TensorAccessorArgs(*args.q.buffer()).append_to(k.compile_time_args);
                 TensorAccessorArgs(*args.k.buffer()).append_to(k.compile_time_args);
                 TensorAccessorArgs(*args.v.buffer()).append_to(k.compile_time_args);
@@ -299,23 +300,20 @@ struct QsaAttentionGroupsDeviceOperation {
                 TensorAccessorArgs(*args.list_tails.buffer()).append_to(k.compile_time_args);
                 TensorAccessorArgs(*out.buffer()).append_to(k.compile_time_args);
                 TensorAccessorArgs(*live_buf).append_to(k.compile_time_args);
-                k.common_runtime_args = xy;
+                k.emplace_common_runtime_args({
+                    args.q.buffer(),
+                    args.k.buffer(),
+                    args.v.buffer(),
+                    args.picks.buffer(),
+                    args.list_tails.buffer(),
+                    out.buffer(),
+                    live_buf,
+                });
+                k.common_runtime_args.insert(k.common_runtime_args.end(), xy.begin(), xy.end());
                 if (role == 0) {
                     k.config = ReaderConfigDescriptor{};
                 } else {
                     k.config = WriterConfigDescriptor{};
-                }
-                for (std::uint32_t i = 0; i < cores; ++i) {
-                    k.emplace_runtime_args(
-                        CoreCoord{p.part.core_x(i), p.part.core_y(i)},
-                        {args.q.buffer(),
-                         args.k.buffer(),
-                         args.v.buffer(),
-                         args.picks.buffer(),
-                         args.list_tails.buffer(),
-                         out.buffer(),
-                         live_buf,
-                         i});
                 }
                 return k;
             };

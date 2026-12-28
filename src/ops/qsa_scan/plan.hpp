@@ -17,7 +17,7 @@ constexpr std::uint32_t kQsaScanDim = 128;
 constexpr std::uint32_t kQsaScanTile = 32;
 constexpr std::uint32_t kQsaScanDimTiles = kQsaScanDim / kQsaScanTile;      // 4
 constexpr std::uint32_t kQsaScanQTiles = kQsaScanHeads * kQsaScanDimTiles;  // 16
-constexpr std::uint32_t kQsaScanBatchTilesBf16 = 8;                         // B = 8 k-tiles (256 keys, BF16 Dest)
+constexpr std::uint32_t kQsaScanBatchTilesBf16 = 4;                         // B = 4 k-tiles (128 keys, BF16 Dest)
 constexpr std::uint32_t kQsaScanBatchTilesFp32 = 4;                         // B = 4 k-tiles (128 keys, FP32 Dest)
 constexpr std::uint32_t kQsaScanMetaMailboxBytes = 64;
 constexpr std::uint32_t kQsaScanMetaMcastBytes = 192;

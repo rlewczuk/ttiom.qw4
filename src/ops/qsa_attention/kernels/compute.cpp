@@ -120,12 +120,15 @@ constexpr uint32_t kRec = 4;  // tiles of a record
 constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
 
-uint32_t pack_cb = cb_s;  // the CB the packer is configured for
+bool pack_is_f32 = true;  // packer format state (cb_s/cb_sr/cb_m/cb_part/cb_node are always f32)
 
 inline void pack_to(uint32_t dst, uint32_t cb) {
-    if (pack_cb != cb) {
-        pack_reconfig_data_format(cb);
-        pack_cb = cb;
+    if constexpr (!q_fp32) {
+        const bool need_f32 = (cb != cb_p && cb != cb_out);
+        if (pack_is_f32 != need_f32) {
+            pack_reconfig_data_format(cb);
+            pack_is_f32 = need_f32;
+        }
     }
     pack_tile(dst, cb);
 }
@@ -196,12 +199,11 @@ inline void piece(uint32_t chunks, bool masked, bool last) {
     cb_wait_front(cb_m, 1);
     cb_wait_front(cb_s, max_chunks);
     cb_reserve_back(cb_p, max_chunks);
+    copy_from(cb_m);
     for (uint32_t c0 = 0; c0 < chunks; c0 += 7) {
         const uint32_t n = chunks - c0 < 7 ? chunks - c0 : 7;
         tile_regs_acquire();
-        copy_from(cb_m);
         copy_tile(cb_m, 0, 0);
-        copy_from(cb_s);
         for (uint32_t c = 0; c < n; ++c) {
             copy_tile(cb_s, c0 + c, 1 + c);
         }
@@ -328,7 +330,6 @@ inline void node(uint32_t inputs, bool finish_it, bool local) {
         DeviceZoneScopedN("fold");
         cb_wait_front(others, kRec);
         const uint32_t m_new = 2 - m_reg;
-        copy_from(others);
         copy_tile(others, 0, 1);
         binary_max_tile_init();
         binary_max_tile(m_reg, 1, m_new, VectorMode::C);
@@ -338,7 +339,6 @@ inline void node(uint32_t inputs, bool finish_it, bool local) {
         exp_tile_init<false>();
         exp_tile<false>(m_reg, VectorMode::C);
         exp_tile<false>(1, VectorMode::C);
-        copy_from(others);
         copy_tile(others, 1, 4);
         copy_tile(others, 2, 6);
         sfpu_mul_bcast_col_init();
@@ -350,7 +350,6 @@ inline void node(uint32_t inputs, bool finish_it, bool local) {
         add_binary_tile_init();
         add_binary_tile(3, 4, 3);
         add_binary_tile(5, 6, 5);
-        copy_from(others);
         copy_tile(others, 3, 4);
         sfpu_mul_bcast_col_init();
         sfpu_mul_bcast_col(4, 1);

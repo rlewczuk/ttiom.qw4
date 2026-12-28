@@ -43,6 +43,7 @@ QsaTopkL1Layout compute_l1_layout(std::uint32_t grid_w, std::uint32_t grid_h, bo
     alloc(grid_w * kQsaTopkHistBytes, l.hist_row_off, l.hist_row_bytes);
     alloc(grid_h * kQsaTopkHistBytes, l.hist_col_off, l.hist_col_bytes);
     alloc(kQsaTopkHistBytes, l.nc_hist_off, l.nc_hist_bytes);
+    alloc(kQsaTopkHistBytes, l.my_hist_off, l.my_hist_bytes);
     alloc(total_cores * 2U * sizeof(std::uint32_t), l.counts_all_off, l.counts_all_bytes);
     const std::uint32_t bcast_words = std::max(total_cores * 2U + 4U, grid_w * 4U + 4U);
     alloc(bcast_words * sizeof(std::uint32_t), l.bcast_off, l.bcast_bytes);

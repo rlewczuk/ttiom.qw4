@@ -273,7 +273,7 @@ struct QsaScanDeviceOperation {
             const CommonRuntimeArgsPack rt = pack_common_runtime_args(attrs, args);
 
             // NCRISC (NOC_0): root (0,0) reads metadata + row_kv_len + ix_q once and 2D-multicasts across the grid;
-            // active cores stream pooled_keys in double-buffered batches of B = 8 (BF16) or B = 4 (FP32) k-tiles.
+            // active cores stream pooled_keys in double-buffered batches of B = 4 k-tiles.
             KernelDescriptor reader;
             reader.kernel_source = qsa_scan_kernels::reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;

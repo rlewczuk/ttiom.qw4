@@ -68,47 +68,41 @@ QsaOutGatePlan plan_qsa_out_gate(const DenseStreamDeviceInfo& dev, ttnn::DataTyp
     p.attn_dtype = attn_dtype;
     p.out_sharded = out_sharded;
 
-    if (out_sharded) {
-        const MemoryConfig l1_mc = qsa_out_gate_l1_memory_config(dev);
-        p.worker_grid = l1_mc.shard_spec()->grid;
-        p.rect_grid_w = 0U;
-        p.cores = tt::tt_metal::corerange_to_cores(p.worker_grid, std::nullopt, true);
-    } else {
-        // Choose a single rectangular CoreRange starting at (0, 0) for 1-range multicast dispatch.
-        std::uint32_t rect_w = 0U;
-        std::uint32_t rect_h = 0U;
-        const auto root = static_cast<std::uint32_t>(std::sqrt(static_cast<double>(num_cores)));
-        for (std::uint32_t h = root; h >= 1U; --h) {
-            if (num_cores % h != 0U) {
-                continue;
-            }
-            const std::uint32_t w = num_cores / h;
-            if (w <= dev.grid_x && h <= dev.grid_y) {
-                rect_w = w;
-                rect_h = h;
-                break;
-            }
-            if (h <= dev.grid_x && w <= dev.grid_y) {
-                rect_w = h;
-                rect_h = w;
-                break;
-            }
+    // Always choose a single rectangular CoreRange starting at (0, 0) for 1-range multicast dispatch (avoids
+    // Direct16c's fragmented CoreRange dispatch gap when out_sharded == true; writer DMAs each shard directly to the
+    // target Direct16c core's L1 buffer).
+    std::uint32_t rect_w = 0U;
+    std::uint32_t rect_h = 0U;
+    const auto root = static_cast<std::uint32_t>(std::sqrt(static_cast<double>(num_cores)));
+    for (std::uint32_t h = root; h >= 1U; --h) {
+        if (num_cores % h != 0U) {
+            continue;
         }
-        if (rect_w == 0U) {
-            throw std::invalid_argument("qsa_out_gate: cannot form rectangular worker grid on device");
+        const std::uint32_t w = num_cores / h;
+        if (w <= dev.grid_x && h <= dev.grid_y) {
+            rect_w = w;
+            rect_h = h;
+            break;
         }
-        p.rect_grid_w = rect_w;
-        p.worker_grid = CoreRangeSet(CoreRange({0, 0}, {rect_w - 1U, rect_h - 1U}));
-        p.cores = tt::tt_metal::corerange_to_cores(p.worker_grid, std::nullopt, true);
+        if (h <= dev.grid_x && w <= dev.grid_y) {
+            rect_w = h;
+            rect_h = w;
+            break;
+        }
     }
+    if (rect_w == 0U) {
+        throw std::invalid_argument("qsa_out_gate: cannot form rectangular worker grid on device");
+    }
+    p.rect_grid_w = rect_w;
+    p.worker_grid = CoreRangeSet(CoreRange({0, 0}, {rect_w - 1U, rect_h - 1U}));
+    p.cores = tt::tt_metal::corerange_to_cores(p.worker_grid, std::nullopt, true);
 
     const std::uint64_t attn_tile = dense_stream_tile_bytes(attn_dtype);
     const std::uint64_t gate_tile = dense_stream_tile_bytes(ttnn::DataType::FLOAT32);
     const std::uint64_t cb_attn = std::uint64_t{p.cb_tiles} * attn_tile;
     const std::uint64_t cb_gate = std::uint64_t{p.cb_tiles} * gate_tile;
-    const std::uint64_t cb_out =
-        out_sharded ? (std::uint64_t{p.tiles_per_core} * attn_tile) : (std::uint64_t{p.cb_tiles} * attn_tile);
-    constexpr std::uint64_t cb_live = 2ULL * 64ULL;
+    const std::uint64_t cb_out = std::uint64_t{p.cb_tiles} * attn_tile;
+    constexpr std::uint64_t cb_live = 64ULL;
     p.cb_bytes = cb_attn + cb_gate + cb_out + cb_live;
     if (p.cb_bytes > dev.l1_available_bytes) {
         throw std::invalid_argument("qsa_out_gate: circular buffers exceed available L1");

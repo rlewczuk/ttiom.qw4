@@ -63,8 +63,9 @@ constexpr uint32_t kStageBytes = get_compile_time_arg_val(35);
 constexpr uint32_t cb_vjob = get_compile_time_arg_val(36);
 constexpr uint32_t cb_lfirst = get_compile_time_arg_val(37);
 constexpr uint32_t cb_lmin = get_compile_time_arg_val(38);
+constexpr uint32_t grid_y = get_compile_time_arg_val(39);
 
-constexpr auto q_args = TensorAccessorArgs<39>();
+constexpr auto q_args = TensorAccessorArgs<40>();
 constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
 constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
 constexpr auto picks_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
@@ -497,7 +498,7 @@ struct Core {
 };
 
 Core core_xy(uint32_t i) {
-    const uint32_t xy = get_common_arg_val<uint32_t>(i);
+    const uint32_t xy = get_common_arg_val<uint32_t>(7U + i);
     return {xy & 0xFFFFU, xy >> 16};
 }
 
@@ -675,14 +676,15 @@ struct Reader {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t q_addr = get_arg_val<uint32_t>(0);
-    const uint32_t k_addr = get_arg_val<uint32_t>(1);
-    const uint32_t v_addr = get_arg_val<uint32_t>(2);
-    const uint32_t picks_addr = get_arg_val<uint32_t>(3);
-    const uint32_t tails_addr = get_arg_val<uint32_t>(4);
-    const uint32_t out_addr = get_arg_val<uint32_t>(5);
-    const uint32_t live_addr = get_arg_val<uint32_t>(6);
-    const uint32_t core = get_arg_val<uint32_t>(7);
+    const uint32_t q_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t k_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t v_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t picks_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t tails_addr = get_common_arg_val<uint32_t>(4);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(5);
+    const uint32_t live_addr = get_common_arg_val<uint32_t>(6);
+    const uint32_t core =
+        (static_cast<uint32_t>(get_absolute_logical_x()) * grid_y) + static_cast<uint32_t>(get_absolute_logical_y());
 
     const auto q = TensorAccessor(q_args, q_addr, q_tile);
     const auto picks = TensorAccessor(picks_args, picks_addr, picks_page);

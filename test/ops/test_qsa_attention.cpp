@@ -2709,4 +2709,79 @@ TEST_SUITE("long") {
             }
         }
     }
+
+    TEST_CASE("qsa_attention_groups: Score Window M_live=16 repeated calls and piece chunks=8") {
+        // Regression (R3-QSA-OPT v-001): Score Window (M_live = 16, R = 32) with scattered non-identity picks
+        // exercising multi-chunk gather_piece_pipelined and multi-input node() fold back-to-back without Watcher,
+        // plus piece() with chunks = 8 (> 7, two passes of the c0 += 7 softmax loop) and node() with inputs = 3.
+        constexpr std::uint32_t kRows = 32;
+        constexpr std::uint32_t kSeq = 4096;
+        constexpr std::uint32_t kTop = 512;
+        constexpr std::uint32_t kLen = (4 * kTop) + 4;
+        constexpr float kSentinel = 7.0F;
+
+        std::vector<float> kv_host(std::size_t{kKvHeads} * kSeq * kHeadDim);
+        const auto kv_spec =
+            spec(DataType::BFLOAT8_B, Layout::TILE, {1, static_cast<std::uint32_t>(kKvHeads), kSeq, kHeadDim});
+        fill(901, kv_host, -1.0F, 1.0F, true);
+        const ttnn::Tensor k_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+        fill(902, kv_host, -1.0F, 1.0F, true);
+        const ttnn::Tensor v_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+
+        Ids picks(std::size_t{kRows} * kTop, kSkipRow);
+        Ids tails(std::size_t{kRows} * 2, 0U);
+        for (std::uint32_t r = 0; r < 16; ++r) {
+            // Varying lengths 515..1027 (5..9 pieces => node() with inputs = 2..3) and scattered non-identity groups.
+            const std::uint32_t n = 515U + (r * 34U);
+            const RowPicks rp = region_picks(950 + r, 0, kSeq, n);
+            const auto dst_off = static_cast<std::ptrdiff_t>(std::size_t{r} * kTop);
+            std::copy(rp.picks.begin(), rp.picks.end(), picks.begin() + dst_off);
+            tails[(2 * r) + 0] = rp.tb;
+            tails[(2 * r) + 1] = rp.tc;
+        }
+        const ttnn::Tensor picks_dev =
+            ttnn::Tensor::from_vector(picks, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kTop}), &device());
+        const ttnn::Tensor tails_dev =
+            ttnn::Tensor::from_vector(tails, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2}), &device());
+        const ttnn::Tensor list_dev =
+            ttnn::create_device_tensor(spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kLen}), &device());
+        ttiom::ops::qsa_index_list(picks_dev, tails_dev, list_dev);
+        const ttnn::Tensor live16 =
+            ttnn::Tensor::from_vector(Ids{16U}, spec(DataType::UINT32, Layout::ROW_MAJOR, {1}), &device());
+
+        for (const DataType qd : {DataType::FLOAT32, DataType::BFLOAT16}) {
+            CAPTURE(qd);
+            std::vector<float> q_host(std::size_t{kQHeads} * kRows * kHeadDim);
+            fill(qd == DataType::FLOAT32 ? 903 : 904, q_host, -1.0F, 1.0F, qd == DataType::BFLOAT16);
+            const ttnn::Tensor q_dev = ttnn::Tensor::from_vector(
+                q_host, spec(qd, Layout::TILE, {1, static_cast<std::uint32_t>(kQHeads), kRows, kHeadDim}), &device());
+            const auto out_spec = spec(qd, Layout::TILE, {1, 1, kRows, static_cast<std::uint32_t>(kOutWidth)});
+            const ttnn::Tensor out_ref = ttnn::Tensor::from_vector(
+                std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+            ttiom::ops::qsa_attention(q_dev, k_dev, v_dev, list_dev, kScale, out_ref);
+            const std::vector<float> ref_v = out_ref.to_vector<float>();
+
+            // Repeated back-to-back calls to catch timing-sensitive L1/NoC barrier races.
+            for (int rep = 0; rep < 8; ++rep) {
+                CAPTURE(rep);
+                const ttnn::Tensor out_grp = ttnn::Tensor::from_vector(
+                    std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+                ttiom::ops::qsa_attention_groups(q_dev, k_dev, v_dev, picks_dev, tails_dev, kScale, out_grp, live16);
+                const std::vector<float> grp_v = out_grp.to_vector<float>();
+                for (std::uint32_t r = 0; r < 16; ++r) {
+                    CHECK(differing_bits(out_row(grp_v, r), out_row(ref_v, r)) == 0);
+                }
+            }
+
+            // Exercise piece() with chunks = 8 (> 7) and node() with inputs = 3 (P = 256, n = 515..1027).
+            const ttnn::Tensor out_p256 = ttnn::Tensor::from_vector(
+                std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+            ttiom::ops::detail::qsa_attention(q_dev, k_dev, v_dev, list_dev, kScale, out_p256, 256U);
+            const std::vector<float> p256_v = out_p256.to_vector<float>();
+            const std::vector<double> ref_d(ref_v.begin(), ref_v.end());
+            for (std::uint32_t r = 0; r < 16; ++r) {
+                CHECK(row_rel_l2(ref_d, p256_v, static_cast<int>(r)) <= 5e-3);
+            }
+        }
+    }
 }

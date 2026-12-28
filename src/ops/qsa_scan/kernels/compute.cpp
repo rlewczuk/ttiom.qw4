@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// TRISC: computes QSA indexer scores over [my_start, my_end) in batches of B = 8 (BF16) or B = 4 (FP32) k-tiles.
+// TRISC: computes QSA indexer scores over [my_start, my_end) in batches of B = 4 k-tiles.
 //   FP32_SCORES == 0 (Exact): HiFi2, BF16 Dest, matmul_block + packer ReLU -> cb_qk, then
 //     mul_tiles_bcast_cols (ELWMUL, acc_to_dest=1) + packer L1-acc in strict head order h = 0..3 -> cb_acc
 //     (matches indexer_score_dsa's default head_group_size=1 path bitwise; DEST-MAC across heads diverges by 1 ULP).
@@ -68,8 +68,7 @@ constexpr uint32_t kQTiles = kHeads * kDimTiles;
 
 template <uint32_t CB_Q, uint32_t CB_K, uint32_t CB_QK, uint32_t CB_W, uint32_t CB_ACC>
 inline void set_matmul_mode() {
-    reconfig_data_format(CB_QK, CB_K, CB_W, CB_Q);
-    pack_reconfig_data_format(CB_ACC, CB_QK);
+    reconfig_data_format_srca(CB_QK, CB_K);
     pack_reconfig_l1_acc(0);
     matmul_block_init(CB_Q, CB_K, 1 /*transpose k*/, 1 /*ct_dim*/, kHeads /*rt_dim*/, kDimTiles /*kt_dim*/);
     pack_relu_config(ReluConfig::zero());
@@ -78,8 +77,7 @@ inline void set_matmul_mode() {
 template <uint32_t CB_Q, uint32_t CB_K, uint32_t CB_QK, uint32_t CB_W, uint32_t CB_ACC>
 inline void set_mul_mode() {
     pack_relu_config(ReluConfig::none());
-    reconfig_data_format(CB_K, CB_QK, CB_Q, CB_W);
-    pack_reconfig_data_format(CB_QK, CB_ACC);
+    reconfig_data_format_srca(CB_K, CB_QK);
     mul_bcast_cols_init(CB_QK, CB_W);
     MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, ckernel::BroadcastType::COL, MATH_FIDELITY>(
         CB_QK, CB_W, 1 /*acc_to_dest*/)));
@@ -95,7 +93,7 @@ void kernel_main() {
     constexpr uint32_t CB_ACC = get_compile_time_arg_val(4);
     constexpr uint32_t CB_META_TRISC = get_compile_time_arg_val(5);
     constexpr uint32_t FP32_SCORES = get_compile_time_arg_val(6);
-    constexpr uint32_t kBatchTiles = (FP32_SCORES != 0U) ? 4U : 8U;
+    constexpr uint32_t kBatchTiles = 4U;
 
     cb_wait_front(CB_META_TRISC, 1);
     const uint32_t my_start = read_tile_value(CB_META_TRISC, 0, 0);
@@ -172,10 +170,11 @@ void kernel_main() {
 
             cb_wait_front(CB_K, n_tiles);
 
-            // Phase 1: matmul + packer ReLU for all n k-tiles into cb_qk.
+            // Phase 1: matmul + packer ReLU for all n k-tiles into cb_qk (2 k-tiles = 8 Dest tiles per acquire).
             set_matmul_mode<CB_Q, CB_K, CB_QK, CB_W, CB_ACC>();
             cb_reserve_back(CB_QK, n * kHeads);
-            for (uint32_t c = 0; c < n; ++c) {
+            for (uint32_t c = 0; c < n;) {
+                const uint32_t pair = (c + 1U < n) ? 2U : 1U;
                 tile_regs_acquire();
                 for (uint32_t d = 0; d < kDimTiles; ++d) {
                     matmul_block(
@@ -189,10 +188,25 @@ void kernel_main() {
                         kHeads /*rt_dim*/,
                         kDimTiles /*kt_dim*/);
                 }
+                if (pair == 2U) {
+                    for (uint32_t d = 0; d < kDimTiles; ++d) {
+                        matmul_block(
+                            CB_Q,
+                            CB_K,
+                            d /*q_base*/,
+                            (c + 1U) * kDimTiles + d /*k_base*/,
+                            kHeads /*idst*/,
+                            1 /*transpose k*/,
+                            1 /*ct_dim*/,
+                            kHeads /*rt_dim*/,
+                            kDimTiles /*kt_dim*/);
+                    }
+                }
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_block(0, CB_QK, kHeads);
+                pack_block(0, CB_QK, pair * kHeads);
                 tile_regs_release();
+                c += pair;
             }
             cb_push_back(CB_QK, n * kHeads);
             cb_pop_front(CB_K, n_tiles);
@@ -204,17 +218,22 @@ void kernel_main() {
             cb_wait_front(CB_QK, n * kHeads);
             cb_reserve_back(CB_ACC, n);
             for (uint32_t h = 0; h < kHeads; ++h) {
-                tile_regs_acquire();
-                for (uint32_t c = 0; c < n; ++c) {
-                    mul_tiles_bcast_cols(CB_QK, CB_W, c * kHeads + h, 0, c);
+                for (uint32_t c0 = 0; c0 < n; c0 += 8U) {
+                    const uint32_t m = (c0 + 8U <= n) ? 8U : (n - c0);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0; j < m; ++j) {
+                        mul_tiles_bcast_cols(CB_QK, CB_W, (c0 + j) * kHeads + h, 0, j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    if (c0 == 0U) {
+                        pack_reconfig_l1_acc(h > 0U ? 1U : 0U);
+                    }
+                    for (uint32_t j = 0; j < m; ++j) {
+                        pack_tile<true>(j, CB_ACC, c0 + j);
+                    }
+                    tile_regs_release();
                 }
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_reconfig_l1_acc(h > 0U ? 1U : 0U);
-                for (uint32_t c = 0; c < n; ++c) {
-                    pack_tile<true>(c, CB_ACC, c);
-                }
-                tile_regs_release();
             }
             pack_reconfig_l1_acc(0);
             cb_push_back(CB_ACC, n);

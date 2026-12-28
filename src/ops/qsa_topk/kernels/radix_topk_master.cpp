@@ -1078,8 +1078,9 @@ void kernel_main() {
     constexpr uint32_t META_OFF = get_compile_time_arg_val(20);
     constexpr uint32_t WIN_STAGE_OFF = get_compile_time_arg_val(21);
     constexpr uint32_t SYNC_OFF = get_compile_time_arg_val(22);
+    constexpr uint32_t MY_HIST_OFF = get_compile_time_arg_val(23);
 
-    constexpr auto scores_args = TensorAccessorArgs<23, 14>();
+    constexpr auto scores_args = TensorAccessorArgs<24, 14>();
     constexpr auto windows_args = TensorAccessorArgs<
         scores_args.next_compile_time_args_offset(),
         scores_args.next_common_runtime_args_offset()>();
@@ -1134,6 +1135,7 @@ void kernel_main() {
     const uint32_t hist_row_l1 = base_l1 + HIST_ROW_OFF;
     const uint32_t hist_col_l1 = base_l1 + HIST_COL_OFF;
     const uint32_t nc_hist_l1 = base_l1 + NC_HIST_OFF;
+    const uint32_t my_hist_l1 = base_l1 + MY_HIST_OFF;
     const uint32_t counts_all_l1 = base_l1 + COUNTS_ALL_OFF;
     const uint32_t bcast_l1 = base_l1 + BCAST_OFF;
     const uint32_t out_ids_l1 = base_l1 + OUT_IDS_OFF;
@@ -1190,28 +1192,42 @@ void kernel_main() {
             const uint32_t live_stage_l1 = win_stage_l1 + kRows * 64U;
             const uint32_t stats_stage_l1 = win_stage_l1 + (kRows + 1U) * 64U;
 
+            const auto windows_acc = TensorAccessor(windows_args, windows_addr, windows_page_bytes);
             if (has_live_rows != 0U) {
                 const auto live_acc = TensorAccessor(live_args, live_addr, live_page_bytes);
                 noc_async_read(live_acc.get_noc_addr(0), live_stage_l1, 4U);
+                // Speculatively prefetch windows[0] (and stats_out) in parallel with live_rows_table so M_live == 1
+                // avoids a second serial DRAM round-trip.
+                noc_async_read(windows_acc.get_noc_addr(0), win_stage_l1, 8U);
+                if (has_stats_out != 0U) {
+                    const auto stats_acc = TensorAccessor(stats_args, stats_addr, stats_page_bytes);
+                    noc_async_read(stats_acc.get_noc_addr(0), stats_stage_l1, 8U);
+                }
                 noc_async_read_barrier();
                 l1_acquire_barrier();
                 m_live = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(live_stage_l1);
                 if (m_live > kRows) {
                     m_live = kRows;
                 }
-            }
-
-            const auto windows_acc = TensorAccessor(windows_args, windows_addr, windows_page_bytes);
-            for (uint32_t r = 0U; r < m_live; ++r) {
-                noc_async_read(windows_acc.get_noc_addr(r), win_stage_l1 + r * 64U, 8U);
-            }
-            if (has_stats_out != 0U) {
-                const auto stats_acc = TensorAccessor(stats_args, stats_addr, stats_page_bytes);
-                noc_async_read(stats_acc.get_noc_addr(0), stats_stage_l1, 8U);
-            }
-            if (m_live > 0U || has_stats_out != 0U) {
-                noc_async_read_barrier();
-                l1_acquire_barrier();
+                if (m_live > 1U) {
+                    for (uint32_t r = 1U; r < m_live; ++r) {
+                        noc_async_read(windows_acc.get_noc_addr(r), win_stage_l1 + r * 64U, 8U);
+                    }
+                    noc_async_read_barrier();
+                    l1_acquire_barrier();
+                }
+            } else {
+                for (uint32_t r = 0U; r < m_live; ++r) {
+                    noc_async_read(windows_acc.get_noc_addr(r), win_stage_l1 + r * 64U, 8U);
+                }
+                if (has_stats_out != 0U) {
+                    const auto stats_acc = TensorAccessor(stats_args, stats_addr, stats_page_bytes);
+                    noc_async_read(stats_acc.get_noc_addr(0), stats_stage_l1, 8U);
+                }
+                if (m_live > 0U || has_stats_out != 0U) {
+                    noc_async_read_barrier();
+                    l1_acquire_barrier();
+                }
             }
 
             meta[0] = m_live;
@@ -1405,9 +1421,27 @@ void kernel_main() {
 
             uint32_t cached_lead_skip = 0U;
             uint32_t cached_half = 0U;
+            bool pass1_h0_zeroed = false;
             if (cached && local_n > 0U) {
                 DeviceZoneScopedN("qsa_topk_read");
-                cached_lead_skip = read_tile_from_dram(r, start_r + local_off_start, local_n);
+                const uint32_t g_lo = start_r + local_off_start;
+                const uint32_t g_lo_aligned = g_lo & ~(ALIGN_ELEMS - 1U);
+                cached_lead_skip = g_lo - g_lo_aligned;
+                const uint32_t read_bytes = (cached_lead_skip + local_n) * ELEM_BYTES;
+                noc_async_read(scores_acc.get_noc_addr(r, g_lo_aligned * ELEM_BYTES), scores_l1, read_bytes);
+                // Overlap Pass-1 histogram zeroing with the DRAM score fetch.
+                if (use_u16) {
+                    for (uint32_t i = 0U; i < kHistU16Words; ++i) {
+                        h0_u16_words[i] = 0U;
+                    }
+                } else {
+                    for (uint32_t b = 0U; b < kHistBins; ++b) {
+                        h0[b] = 0U;
+                    }
+                }
+                pass1_h0_zeroed = true;
+                noc_async_read_barrier();
+                l1_acquire_barrier();
                 cached_half = compute_half(local_n);
             }
 
@@ -1432,6 +1466,12 @@ void kernel_main() {
             uint32_t bf16_c0_eq = 0U;
             uint32_t bf16_c0_nc_eq = 0U;
             uint16_t bf16_gt_hi_peer[GRID_W];
+            uint32_t my_pass1_gt = 0U;
+            uint32_t nc_pass1_gt = 0U;
+            bool did_pass2 = false;
+            const uint32_t my_hist_src_l1 = (local_x == 0U) ? my_hist_l1 : hist_row_l1;
+            const bool count_used_helper = cached && (local_n >= kHelperMinElems) && (cached_half < local_n);
+            const bool use_hist_count = (!kIsFp32) && cached && (local_n >= 4096U);
 
             {
                 DeviceZoneScopedN("qsa_topk_radix");
@@ -1461,13 +1501,15 @@ void kernel_main() {
                         }
                         signal_helper(sync_step);
                     }
-                    if (use_u16) {
-                        for (uint32_t i = 0U; i < kHistU16Words; ++i) {
-                            h0_u16_words[i] = 0U;
-                        }
-                    } else {
-                        for (uint32_t b = 0U; b < kHistBins; ++b) {
-                            h0[b] = 0U;
+                    if (!(pass1_h0_zeroed && shift == static_cast<int>(TOP_SHIFT))) {
+                        if (use_u16) {
+                            for (uint32_t i = 0U; i < kHistU16Words; ++i) {
+                                h0_u16_words[i] = 0U;
+                            }
+                        } else {
+                            for (uint32_t b = 0U; b < kHistBins; ++b) {
+                                h0[b] = 0U;
+                            }
                         }
                     }
 
@@ -1567,6 +1609,23 @@ void kernel_main() {
                         }
                     }
 
+                    // Save core's own histogram before Level-1 reduction overwrites hist_row_l1 on local_x == 0.
+                    if constexpr (!kIsFp32) {
+                        if (use_hist_count && local_x == 0U) {
+                            if (use_u16) {
+                                u32_alias* dst_w = reinterpret_cast<u32_alias*>(my_hist_l1);
+                                for (uint32_t i = 0U; i < kHistU16Words; ++i) {
+                                    dst_w[i] = h0_u16_words[i];
+                                }
+                            } else {
+                                uint32_t* dst_u = reinterpret_cast<uint32_t*>(my_hist_l1);
+                                for (uint32_t b = 0U; b < kHistBins; ++b) {
+                                    dst_u[b] = h0[b];
+                                }
+                            }
+                        }
+                    }
+
                     // 1/2-level tree histogram reduction: Level 1 across active_w, Level 2 across active_h.
                     if (local_x != 0U) {
                         const uint64_t dst =
@@ -1617,9 +1676,11 @@ void kernel_main() {
                             }
                         }
 
+                        const bool use_u16_col = use_u16 && (len_r <= 65535U);
                         if (local_y != 0U) {
                             // Send reduced row histogram to group coordinator Level 2 slot.
-                            const uint64_t dst = get_noc_addr(coord_x, coord_y, hist_col_l1 + local_y * kHistBytes);
+                            const uint32_t col_stride = use_u16_col ? kHistU16Bytes : kHistBytes;
+                            const uint64_t dst = get_noc_addr(coord_x, coord_y, hist_col_l1 + local_y * col_stride);
                             l1_release_fence();
                             noc_async_write(hist_row_l1, dst, hist_send_bytes);
                             noc_async_write_barrier();
@@ -1639,13 +1700,33 @@ void kernel_main() {
                             }
                         } else {
                             // Group coordinator: gather Level 2 row-leaders.
-                            const bool scan_u16 = use_u16 && (active_h == 1U);
+                            const bool scan_u16 = use_u16 && (active_h == 1U || use_u16_col);
                             const uint32_t* h_scan_u32 = h0;
                             if (active_h > 1U) {
                                 col_gather_target += (active_h - 1U);
                                 noc_semaphore_wait_min(sem_col_gather, col_gather_target);
                                 l1_acquire_barrier();
-                                if (use_u16) {
+                                if (use_u16_col) {
+                                    u32_alias* col_u16_w = reinterpret_cast<u32_alias*>(hist_col_l1);
+                                    for (uint32_t i = 0U; i < kHistU16Words; ++i) {
+                                        col_u16_w[i] = h0_u16_words[i];
+                                    }
+                                    if (active_h > 4U) {
+                                        ++sync_step;
+                                        sync[0] = kOpReduceHistHi;
+                                        sync[1] = HIST_COL_OFF;
+                                        sync[2] = active_h;
+                                        sync[3] = kReduceU16Swar;
+                                        signal_helper(sync_step);
+                                        reduce_hist_u16_swar_range(col_u16_w, active_h, 0U, 64U);
+                                        wait_helper(sync_step);
+                                    } else {
+                                        reduce_hist_u16_swar_range(col_u16_w, active_h, 0U, kHistU16Words);
+                                    }
+                                    for (uint32_t i = 0U; i < kHistU16Words; ++i) {
+                                        h0_u16_words[i] = col_u16_w[i];
+                                    }
+                                } else if (use_u16) {
                                     if (active_h > 4U) {
                                         ++sync_step;
                                         sync[0] = kOpReduceHistHi;
@@ -2092,6 +2173,40 @@ void kernel_main() {
                         }
                     }
 
+                    if constexpr (!kIsFp32) {
+                        if (use_hist_count && shift == 8 && pass_status == 0U) {
+                            const uint32_t hi_th = (prefix >> 8U) & 0xFFU;
+                            uint32_t g = 0U;
+                            uint32_t ng = 0U;
+                            if (use_u16) {
+                                const uint16_t* mh = reinterpret_cast<const uint16_t*>(my_hist_src_l1);
+                                const uint16_t* nh = reinterpret_cast<const uint16_t*>(nc_hist_l1);
+                                for (uint32_t b = hi_th + 1U; b < kHistBins; ++b) {
+                                    g += mh[b];
+                                }
+                                if (count_used_helper) {
+                                    for (uint32_t b = hi_th + 1U; b < kHistBins; ++b) {
+                                        ng += nh[b];
+                                    }
+                                }
+                            } else {
+                                const uint32_t* mh = reinterpret_cast<const uint32_t*>(my_hist_src_l1);
+                                for (uint32_t b = hi_th + 1U; b < kHistBins; ++b) {
+                                    g += mh[b];
+                                }
+                                if (count_used_helper) {
+                                    for (uint32_t b = hi_th + 1U; b < kHistBins; ++b) {
+                                        ng += hnc[b];
+                                    }
+                                }
+                            }
+                            my_pass1_gt = g;
+                            nc_pass1_gt = ng;
+                        } else if (shift == 0) {
+                            did_pass2 = true;
+                        }
+                    }
+
                     if (pass_status != 0U) {
                         break;
                     }
@@ -2117,7 +2232,7 @@ void kernel_main() {
             uint32_t brisc_eq = 0U;
             uint32_t nc_gt = 0U;
             uint32_t nc_eq = 0U;
-            const bool count_used_helper = cached && (local_n >= kHelperMinElems) && (cached_half < local_n);
+            bool hist_count_no_split = false;
             if constexpr (!kIsFp32 && kOrderDesc) {
                 if (bf16_skip_count && bf16_all_equal) {
                     const uint32_t lo_th = thresh & 0xFFU;
@@ -2135,7 +2250,53 @@ void kernel_main() {
             }
             if (!bf16_skip_count) {
                 DeviceZoneScopedN("qsa_topk_count");
-                if (local_n > 0U) {
+                bool used_hist_count = false;
+                if constexpr (!kIsFp32) {
+                    if (use_hist_count && did_pass2 && thresh > NEG_INF_ORD) {
+                        used_hist_count = true;
+                        const uint32_t lo_th = thresh & 0xFFU;
+                        uint32_t my_gt = my_pass1_gt;
+                        uint32_t my_eq = 0U;
+                        const bool helper_valid = count_used_helper && !(kOrderDesc && active_wid == 0U);
+                        if (use_u16) {
+                            const uint16_t* mh = reinterpret_cast<const uint16_t*>(my_hist_src_l1);
+                            my_eq = mh[lo_th];
+                            for (uint32_t b = lo_th + 1U; b < kHistBins; ++b) {
+                                my_gt += mh[b];
+                            }
+                            if (helper_valid) {
+                                const uint16_t* nh = reinterpret_cast<const uint16_t*>(nc_hist_l1);
+                                nc_eq = nh[lo_th];
+                                nc_gt = nc_pass1_gt;
+                                for (uint32_t b = lo_th + 1U; b < kHistBins; ++b) {
+                                    nc_gt += nh[b];
+                                }
+                            }
+                        } else {
+                            const uint32_t* mh = reinterpret_cast<const uint32_t*>(my_hist_src_l1);
+                            my_eq = mh[lo_th];
+                            for (uint32_t b = lo_th + 1U; b < kHistBins; ++b) {
+                                my_gt += mh[b];
+                            }
+                            if (helper_valid) {
+                                nc_eq = hnc[lo_th];
+                                nc_gt = nc_pass1_gt;
+                                for (uint32_t b = lo_th + 1U; b < kHistBins; ++b) {
+                                    nc_gt += hnc[b];
+                                }
+                            }
+                        }
+                        if (helper_valid) {
+                            brisc_gt = my_gt - nc_gt;
+                            brisc_eq = my_eq - nc_eq;
+                        } else {
+                            brisc_gt = my_gt;
+                            brisc_eq = my_eq;
+                            hist_count_no_split = true;
+                        }
+                    }
+                }
+                if (!used_hist_count && local_n > 0U) {
                     if (cached) {
                         const uint32_t lead_skip = cached_lead_skip;
                         const uint32_t m_end = count_used_helper ? cached_half : local_n;
@@ -2247,7 +2408,8 @@ void kernel_main() {
                 if (local_n > 0U && my_emit_cnt > 0U) {
                     if (cached) {
                         const uint32_t lead_skip = cached_lead_skip;
-                        const bool split_emit = ((!bf16_skip_count) || bf16_all_equal) && count_used_helper;
+                        const bool split_emit =
+                            ((!bf16_skip_count) || bf16_all_equal) && count_used_helper && !hist_count_no_split;
                         const uint32_t m_end = split_emit ? cached_half : local_n;
                         const uint32_t brisc_ties = split_emit ? ((brisc_eq < my_ties) ? brisc_eq : my_ties) : my_ties;
                         const uint32_t nc_ties = my_ties - brisc_ties;

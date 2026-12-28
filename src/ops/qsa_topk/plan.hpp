@@ -65,6 +65,8 @@ struct QsaTopkL1Layout {
     std::uint32_t hist_col_bytes = 0;
     std::uint32_t nc_hist_off = 0;
     std::uint32_t nc_hist_bytes = 0;
+    std::uint32_t my_hist_off = 0;
+    std::uint32_t my_hist_bytes = 0;
     std::uint32_t counts_all_off = 0;
     std::uint32_t counts_all_bytes = 0;
     std::uint32_t bcast_off = 0;

@@ -222,8 +222,8 @@ TEST_SUITE("host") {
                 REQUIRE(p.core_tile_count.size() == expected_cores);
 
                 if (out_sharded) {
-                    CHECK(p.rect_grid_w == 0U);
-                    CHECK(p.worker_grid == l1_mc.shard_spec()->grid);
+                    CHECK(p.rect_grid_w == 4U);
+                    CHECK(p.worker_grid.ranges().size() == 1U);
                 } else {
                     CHECK(p.rect_grid_w == 8U);
                     CHECK(p.worker_grid.ranges().size() == 1U);
@@ -232,7 +232,7 @@ TEST_SUITE("host") {
                 std::vector<bool> covered(128, false);
                 for (std::uint32_t s = 0; s < expected_cores; ++s) {
                     if (out_sharded) {
-                        CHECK(p.cores[s] == expected_l1_cores[s]);
+                        CHECK(p.cores[s] == CoreCoord{s % 4U, s / 4U});
                     }
                     CHECK(p.core_tile_start[s] == s * expected_tpc);
                     CHECK(p.core_tile_count[s] == expected_tpc);

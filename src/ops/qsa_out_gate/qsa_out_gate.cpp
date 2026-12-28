@@ -104,15 +104,8 @@ struct QsaOutGateDeviceOperation {
             add_cb(cb_gate, plan.cb_tiles * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             if (has_live_rows) {
                 add_cb(cb_live_trisc, 64U, tt::DataFormat::UInt32, 64U);
-                if (out_sharded) {
-                    add_cb(cb_live_brisc, 64U, tt::DataFormat::UInt32, 64U);
-                }
             }
-            if (out_sharded) {
-                desc.cbs.push_back(cb_descriptor_from_sharded_tensor(cb_out, args.gated));
-            } else {
-                add_cb(cb_out, plan.cb_tiles * attn_tile, attn_fmt, attn_tile);
-            }
+            add_cb(cb_out, plan.cb_tiles * attn_tile, attn_fmt, attn_tile);
 
             const std::uint32_t live_page_bytes =
                 has_live_rows ? static_cast<std::uint32_t>(args.live_rows_table->buffer()->aligned_page_size()) : 4U;
@@ -122,17 +115,7 @@ struct QsaOutGateDeviceOperation {
             Buffer* out_buf = args.gated.buffer();
             Buffer* live_buf = has_live_rows ? args.live_rows_table->buffer() : attn_buf;
 
-            auto append_core_xy = [&](std::vector<std::uint32_t>& ct) {
-                if (plan.rect_grid_w == 0U) {
-                    for (const CoreCoord& c : plan.cores) {
-                        ct.push_back(
-                            (static_cast<std::uint32_t>(c.x) << 8U) | (static_cast<std::uint32_t>(c.y) & 0xFFU));
-                    }
-                }
-            };
-
-            // NCRISC (NOC_0): attn reader (+ gate when DRAM output, + live_rows_table).
-            // Buffer addresses are passed as common_runtime_args (zero per-core runtime args).
+            // NCRISC (NOC_0): streams both attn and gate (plus optional live_rows_table) on a single rectangular grid.
             KernelDescriptor reader;
             reader.kernel_source = qsa_out_gate_kernels::reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
@@ -143,7 +126,7 @@ struct QsaOutGateDeviceOperation {
                 cb_live_trisc,
                 cb_live_brisc,
                 attn_is_bf16 ? 1U : 0U,
-                out_sharded ? 1U : 0U,
+                0U,  // reader always streams both attn and gate
                 has_live_rows ? 1U : 0U,
                 live_page_bytes,
                 plan.tiles_per_core,
@@ -153,30 +136,33 @@ struct QsaOutGateDeviceOperation {
             TensorAccessorArgs(*attn_buf).append_to(reader.compile_time_args);
             TensorAccessorArgs(*gate_buf).append_to(reader.compile_time_args);
             TensorAccessorArgs(*live_buf).append_to(reader.compile_time_args);
-            append_core_xy(reader.compile_time_args);
             reader.emplace_common_runtime_args({attn_buf, gate_buf, live_buf});
             reader.config = ReaderConfigDescriptor{};
 
-            // BRISC (NOC_1): parallel gate reader when Direct16c L1 out, else DRAM writer.
+            // BRISC (NOC_1): writes cb_out directly to Direct16c L1 shard cores (out_sharded == 1) or DRAM (0).
             KernelDescriptor writer;
             writer.kernel_source = qsa_out_gate_kernels::writer;
             writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             writer.core_ranges = worker_crs;
             writer.compile_time_args = {
-                cb_gate,
                 cb_out,
-                cb_live_brisc,
                 attn_is_bf16 ? 1U : 0U,
                 out_sharded ? 1U : 0U,
-                has_live_rows ? 1U : 0U,
                 plan.tiles_per_core,
                 plan.rect_grid_w,
-                plan.total_cores,
             };
-            TensorAccessorArgs(*gate_buf).append_to(writer.compile_time_args);
             TensorAccessorArgs(*out_buf).append_to(writer.compile_time_args);
-            append_core_xy(writer.compile_time_args);
-            writer.emplace_common_runtime_args({gate_buf, out_buf});
+            if (out_sharded) {
+                const auto& spec = *args.gated.memory_config().shard_spec();
+                const auto shard_cores =
+                    corerange_to_cores(spec.grid, std::nullopt, spec.orientation == ShardOrientation::ROW_MAJOR);
+                for (const CoreCoord& sc : shard_cores) {
+                    const CoreCoord phys = dev->worker_core_from_logical_core(sc);
+                    writer.compile_time_args.push_back(
+                        (static_cast<std::uint32_t>(phys.x) << 16U) | (static_cast<std::uint32_t>(phys.y) & 0xFFFFU));
+                }
+            }
+            writer.emplace_common_runtime_args({out_buf});
             writer.config = WriterConfigDescriptor{};
 
             // TRISC: fused accurate FP32 sigmoid(gate) * attn in FP32 Dest accumulation (zero runtime args).

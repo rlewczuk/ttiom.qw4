@@ -202,7 +202,7 @@ TEST_SUITE("host") {
                 CHECK(p.grid_x == 11U);
                 CHECK(p.grid_y == 10U);
                 CHECK(p.total_cores == 110U);
-                CHECK(p.batch_tiles == (fp32 ? 4U : 8U));
+                CHECK(p.batch_tiles == (fp32 ? kQsaScanBatchTilesFp32 : kQsaScanBatchTilesBf16));
                 CHECK(p.keys_dtype == kdt);
                 CHECK(p.fp32_scores == fp32);
                 CHECK(p.worker_grid.num_cores() == 110U);
@@ -219,7 +219,7 @@ TEST_SUITE("host") {
                 CHECK(p.cb.meta_brisc_bytes == kQsaScanMetaMailboxBytes);
                 CHECK(p.cb.meta_scratch_bytes == kQsaScanMetaMcastBytes);
                 CHECK(p.cb.meta_mcast_bytes == kQsaScanMetaMcastBytes);
-                CHECK(p.cb.stage_bytes == kQsaScanRows * p.batch_tiles * kQsaScanTile * (fp32 ? 4U : 2U));
+                CHECK(p.cb.stage_bytes == 2U * kQsaScanRows * p.batch_tiles * kQsaScanTile * (fp32 ? 4U : 2U));
                 const std::uint64_t expected_total = std::uint64_t{p.cb.q_bytes} + p.cb.k_bytes + p.cb.acc_bytes +
                                                      p.cb.qk_bytes + p.cb.w_bytes + p.cb.meta_trisc_bytes +
                                                      p.cb.meta_brisc_bytes + p.cb.meta_scratch_bytes +

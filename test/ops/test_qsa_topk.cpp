@@ -377,6 +377,7 @@ TEST_SUITE("host") {
                     {l.hist_row_off, l.hist_row_bytes},
                     {l.hist_col_off, l.hist_col_bytes},
                     {l.nc_hist_off, l.nc_hist_bytes},
+                    {l.my_hist_off, l.my_hist_bytes},
                     {l.counts_all_off, l.counts_all_bytes},
                     {l.bcast_off, l.bcast_bytes},
                     {l.out_ids_off, l.out_ids_bytes},
