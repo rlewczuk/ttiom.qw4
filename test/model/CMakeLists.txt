@@ -98,12 +98,20 @@ target_link_libraries(test_drafter_device
         ttiom_dense_test_support
         ttiom_test_main
 )
-# qwen4_drafter_device default cases (all <= 10 s on quiet ttb1, load 2.63 -> 1.52, io full avg60 0.10 -> 0.73,
-# 2026-12-26): whole entry ~17.2 s, max case ~4.5 s ("fast path sequences..."); prefers local sibling *-mtp.gguf over
-# NFS, checks drafter_fill=false on shared_drafter() (no-Drafter 40-layer open checked on qwen4_trace's shared
-# FullStack), and every case opens at most one 40-layer FullStack (shared_drafter() at verify_rows=16, prefix-head pf
-# after full-head reference, fast_drafter() at verify_rows=4, and a 1-layer Recipe + DrafterProgram for unfused GR).
-ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
+# qwen4_drafter_device default cases (all <= 10 s on quiet ttb1): prefers local sibling *-mtp.gguf over NFS,
+# checks drafter_fill=false on shared_drafter() (no-Drafter 40-layer open checked on qwen4_trace's shared FullStack),
+# and opens two 40-layer FullStacks (shared_drafter() at verify_rows=16 and fast_drafter() at verify_rows=4) plus a
+# 1-layer Recipe + DrafterProgram for unfused GR. Full 40-layer prefix-head FullStack comparison lives in
+# qwen4_drafter_device_long (fast default checks: prefix chunk sizing here + 1-layer prefix-head logits/argmax in
+# qwen4_drafter_stage).
+ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device --test-suite-exclude=long
+               LABEL device NEEDS TTIOM_MODEL)
+# Opt-in 40-layer prefix-head FullStack bitwise parity and zero-allocation check (opens shared_drafter + pf
+# sequentially; writes < 1 MiB besides tt-metal logs).
+# Run:
+#   scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^qwen4_drafter_device_long$'
+ttiom_add_test(NAME qwen4_drafter_device_long COMMAND test_drafter_device --test-suite=long
+               LABEL long LOCKS device NEEDS TTIOM_MODEL)
 
 # DRAFTER-PREFILL default device tests (fixture-sized context_length=2048, chunk_tokens=64, sweep_tokens=128,
 # sessions=2, <= 90 s):
@@ -160,13 +168,14 @@ ttiom_add_test(NAME qwen4_drafter_prefill_model COMMAND test_drafter_prefill_mod
 
 # DRAFTER stage tests: fast (mtp-s1 per-layer + DRAFTER-FAST fast-path stage, device) and full (mtp-s1-ps, mtp-l1,
 # free runs, model).
-# qwen4_drafter_stage stays in the default device set: 4 fast cases, entry ~23 s (20.5 s mtp-s1 per-layer + 0.3 s
-# STREAM-REST smoke + 0.2 s fast-path stage + 1.3 s Bfp8B heterogeneous plan, load 7.81 -> 2.01, io full avg60
-# 0.05 -> 0.41 on ttb1, 2026-12-26). mtp-s1 per-layer uploads layer-40 Drafter dense + lm_head (local sibling
-# *-mtp.gguf when present) + 256 BF16 routed experts; the other cases build layer-39 + Drafter Recipe/Program from
-# the local sibling to check STREAM-REST, fast-path route_topk, and Bfp8B heterogeneous plans. Together they check all
-# 4 mtp-s1 per-layer phases (prefill, decode, chain/2, chain/3) and the sole default-set numerical accuracy gate for
-# the Drafter forward (014-QW4-MTP/DRAFTER); uses the default 180 s device TIMEOUT.
+# qwen4_drafter_stage stays in the default device set: 4 fast cases, entry ~23–35 s (20.5–32.0 s mtp-s1 per-layer
+# depending on NFS latency for the 256 BF16 routed experts + 0.3 s STREAM-REST smoke + 0.2 s fast-path stage + 0.8 s
+# Bfp8B heterogeneous plan, quiet ttb1 load 4.25 -> 1.20, io full avg60 1.21 -> 0.44, 2026-12-29). mtp-s1 per-layer
+# uploads layer-40 Drafter dense + lm_head (local sibling *-mtp.gguf when present) + 256 BF16 routed experts; the other
+# cases build layer-39 + Drafter Recipe/Program from the local sibling to check STREAM-REST, fast-path route_topk, and
+# Bfp8B heterogeneous plans. Together they check all 4 mtp-s1 per-layer phases (prefill, decode, chain/2, chain/3) and
+# the sole default-set numerical accuracy gate for the Drafter forward (014-QW4-MTP/DRAFTER); uses the default 180 s
+# device TIMEOUT.
 # Full run: TTIOM_MODEL=... scripts/device-run --device --timeout 1800 -- ctest --test-dir build -R '^qwen4_drafter_stage_full$'
 add_executable(test_drafter_stage
         test_drafter_stage.cpp
@@ -400,9 +409,9 @@ ttiom_add_test(NAME qwen4_qsa_long COMMAND test_qwen4_qsa --test-suite=full
 
 # QSA-HARNESS (test_qsa_fused.cpp): unfused (qwen4.qsa.fused=false) vs fused (true) FullStack comparison across
 # positions 2,048-2,055, Restore Points at all 4 phases on both sides of 2,052, --spec 3 Verify Windows with partial
-# commit / rollback, 2 & 4 Sessions, and traced replay. Over 10 s (16.2 s case / 22 s entry, 0.2 MiB written; load
-# 3.51, io full avg60 3.55) because LayerStack::open allows one live instance so two 40-layer FullStack opens run
-# back-to-back, and every Quickcheck needs unfused-vs-fused QSA regression coverage.
+# commit / rollback, 2 & 4 Sessions, and traced replay. Over 10 s (14.2 s case / 15.0 s entry, 0.2 MiB written; quiet
+# ttb1 load 4.25 -> 1.20, io full avg60 1.21 -> 0.44, 2026-12-29) because LayerStack::open allows one live instance so
+# two 40-layer FullStack opens run back-to-back, and every Quickcheck needs unfused-vs-fused QSA regression coverage.
 add_executable(test_qwen4_qsa_fused
         test_qsa_fused.cpp
 )

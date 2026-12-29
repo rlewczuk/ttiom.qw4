@@ -86,13 +86,23 @@ q::SessionState& state(Fixture& f) { return f.recipe().session_state(); }
 ttiom::engine::KvPolicy policy(Fixture& f) { return ttiom::engine::KvPolicy::device(state(f).kv_io().format()); }
 
 Bytes random_bytes(std::size_t n, std::uint32_t seed) {
-    std::mt19937_64 gen(seed);
+    std::uint64_t s = static_cast<std::uint64_t>(seed) + 0x9E3779B97F4A7C15ULL;
+    auto next = [&]() -> std::uint64_t {
+        s += 0x9E3779B97F4A7C15ULL;
+        std::uint64_t z = s;
+        z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31U);
+    };
     Bytes v(n);
-    for (std::size_t i = 0; i < n; i += 8) {
-        const std::uint64_t x = gen();
-        for (std::size_t k = 0; k < 8 && i + k < n; ++k) {
-            v[i + k] = static_cast<std::byte>(x >> (8 * k));
-        }
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const std::uint64_t x = next();
+        std::memcpy(v.data() + i, &x, 8);
+    }
+    if (i < n) {
+        const std::uint64_t x = next();
+        std::memcpy(v.data() + i, &x, n - i);
     }
     return v;
 }

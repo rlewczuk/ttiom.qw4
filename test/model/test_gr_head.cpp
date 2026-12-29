@@ -606,7 +606,9 @@ TEST_CASE("final mix and head: a second run allocates nothing (R 32 and 512), no
     ttiom::test::dense::expect_no_allocation(ttiom::test::dense::device(), read);
 }
 
-TEST_CASE("head § 6C shortlist + exact FP32 CPU rescore (bfp8 and bfp4) model smoke test") {
+namespace {
+
+void run_head_shortlist_smoke(const char* mode) {
     // Standalone final_mix (without gr_write_ffn(39)) needs points != nullptr so FusedGrRead runs hc_norm on streams.
     struct NormPointSink final : dense::PointSink {
         void step_begin(const dense::Step&) override {}
@@ -647,103 +649,102 @@ TEST_CASE("head § 6C shortlist + exact FP32 CPU rescore (bfp8 and bfp4) model s
         });
     }
 
-    for (const char* mode : {"bfp8", "bfp4"}) {
-        CAPTURE(mode);
-        dense::Config cfg;
-        cfg.context_length = 4'096;
-        cfg.chunk_tokens = 2048;
-        cfg.sessions = 1;
-        cfg.gr_fused = true;
-        cfg.head_shortlist_rescore = mode;
-        q::Recipe recipe(
-            fast().gguf(),
-            cfg,
-            q::Precision{},
-            q::RecipeOptions{.layers = std::vector<int>{}, .top = true, .allocate_state = false});
-        dense::MemoryReport report;
-        const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &fast().gguf()};
-        recipe.load(ctx, report);
-        REQUIRE(recipe.host_head_bf16().size() == vocab * static_cast<std::size_t>(recipe.args().hidden_size));
-        CHECK(report.weights > 0);
+    CAPTURE(mode);
+    dense::Config cfg;
+    cfg.context_length = 4'096;
+    cfg.chunk_tokens = 2048;
+    cfg.sessions = 1;
+    cfg.gr_fused = true;
+    cfg.head_shortlist_rescore = mode;
+    q::Recipe recipe(
+        fast().gguf(),
+        cfg,
+        q::Precision{},
+        q::RecipeOptions{.layers = std::vector<int>{}, .top = true, .allocate_state = false});
+    dense::MemoryReport report;
+    const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &fast().gguf()};
+    recipe.load(ctx, report);
+    REQUIRE(recipe.host_head_bf16().size() == vocab * static_cast<std::size_t>(recipe.args().hidden_size));
+    CHECK(report.weights > 0);
 
-        // Coexistence regression test (run once on bfp8; L1 layout is independent of bfp8 vs bfp4): R = 32 decode
-        // Program holds FusedGrScratch L1 buffers while R = 2048 chunk Program runs head_only()
-        // (ds::Linear::run_sharded), as in Runtime::capture() under qwen4.gr.fused=true.
-        dense::ShapeEnv env{.device = ttiom::test::dense::device(), .R = t::kDecodeR, .config = cfg};
-        auto prog = recipe.program(env);
-        prog->head().warm();
-        if (std::string_view(mode) == "bfp8") {
-            dense::ShapeEnv chunk_env{.device = ttiom::test::dense::device(), .R = cfg.chunk_tokens, .config = cfg};
-            auto chunk_prog = recipe.program(chunk_env);
-            const dense::Step chunk_step{
-                .mode = dense::Mode::Score,
-                .tokens = ids.subspan(0, 64),
-                .start_pos = 0,
-                .logits = dense::Logits::Last};
-            chunk_prog->tables(std::span(&chunk_step, 1));
-            chunk_prog->write_tables(0);
-            chunk_env.rows = 64;
-            ++chunk_env.step;
-            chunk_prog->head_only();
-            const std::span<const float> chunk_logits = chunk_prog->head().logits(chunk_step);
-            CHECK(chunk_logits.size() == vocab);
+    // Coexistence regression test (run on bfp8; L1 layout is independent of bfp8 vs bfp4): R = 32 decode
+    // Program holds FusedGrScratch L1 buffers while R = 2048 chunk Program runs head_only()
+    // (ds::Linear::run_sharded), as in Runtime::capture() under qwen4.gr.fused=true.
+    dense::ShapeEnv env{.device = ttiom::test::dense::device(), .R = t::kDecodeR, .config = cfg};
+    auto prog = recipe.program(env);
+    prog->head().warm();
+    if (std::string_view(mode) == "bfp8") {
+        dense::ShapeEnv chunk_env{.device = ttiom::test::dense::device(), .R = cfg.chunk_tokens, .config = cfg};
+        auto chunk_prog = recipe.program(chunk_env);
+        const dense::Step chunk_step{
+            .mode = dense::Mode::Score, .tokens = ids.subspan(0, 64), .start_pos = 0, .logits = dense::Logits::Last};
+        chunk_prog->tables(std::span(&chunk_step, 1));
+        chunk_prog->write_tables(0);
+        chunk_env.rows = 64;
+        ++chunk_env.step;
+        chunk_prog->head_only();
+        const std::span<const float> chunk_logits = chunk_prog->head().logits(chunk_step);
+        CHECK(chunk_logits.size() == vocab);
+    }
+
+    for (const int n_rows : {1, 4}) {
+        CAPTURE(n_rows);
+        const dense::Step step{
+            .mode = n_rows == 1 ? dense::Mode::Decode : dense::Mode::Score,
+            .tokens = ids.subspan(64, static_cast<std::size_t>(n_rows)),
+            .start_pos = 64,
+            .logits = dense::Logits::None};
+        prog->tables(std::span(&step, 1));
+        prog->write_tables(0);
+        env.rows = n_rows;
+        env.variant = 0;
+        env.h_logits = false;
+        ++env.step;
+        // Write golden layer-39 output into streams via the driver's helper on the same device.
+        d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+            c.write(prog->buffers().streams, c.golden_at(39, "out"));
+        });
+        ttiom::perf::Breakdown bd;
+        env.breakdown = &bd;
+        env.points = &norm_sink;
+        prog->slots().final_mix->run(q::kTopLayer);
+        env.points = nullptr;
+        prog->head().run(q::kTopLayer);
+
+        // Greedy: shortlist + exact FP32 CPU rescore matches exact BF16 greedy ids.
+        std::vector<dense::RowSample> greedy_entries;
+        for (int r = 0; r < n_rows; ++r) {
+            greedy_entries.push_back({.row = r, .sampling = {.temperature = 0.0f}, .index = 64 + r});
         }
+        const dense::SampleReads g_reads = dense::plan_sample_reads(greedy_entries, n_rows, n_rows - 1, false);
+        std::vector<std::int32_t> got_greedy(static_cast<std::size_t>(n_rows), -1);
+        prog->head().sample(greedy_entries, g_reads, got_greedy);
+        CHECK(got_greedy == ref_greedy.at(n_rows));
 
-        for (const int n_rows : {1, 4}) {
-            CAPTURE(n_rows);
-            const dense::Step step{
-                .mode = n_rows == 1 ? dense::Mode::Decode : dense::Mode::Score,
-                .tokens = ids.subspan(64, static_cast<std::size_t>(n_rows)),
-                .start_pos = 64,
-                .logits = dense::Logits::None};
-            prog->tables(std::span(&step, 1));
-            prog->write_tables(0);
-            env.rows = n_rows;
-            env.variant = 0;
-            env.h_logits = false;
-            ++env.step;
-            // Write golden layer-39 output into streams via the driver's helper on the same device.
-            d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
-                c.write(prog->buffers().streams, c.golden_at(39, "out"));
-            });
-            ttiom::perf::Breakdown bd;
-            env.breakdown = &bd;
-            env.points = &norm_sink;
-            prog->slots().final_mix->run(q::kTopLayer);
-            env.points = nullptr;
-            prog->head().run(q::kTopLayer);
-
-            // Greedy: shortlist + exact FP32 CPU rescore matches exact BF16 greedy ids.
-            std::vector<dense::RowSample> greedy_entries;
-            for (int r = 0; r < n_rows; ++r) {
-                greedy_entries.push_back({.row = r, .sampling = {.temperature = 0.0f}, .index = 64 + r});
-            }
-            const dense::SampleReads g_reads = dense::plan_sample_reads(greedy_entries, n_rows, n_rows - 1, false);
-            std::vector<std::int32_t> got_greedy(static_cast<std::size_t>(n_rows), -1);
-            prog->head().sample(greedy_entries, g_reads, got_greedy);
-            CHECK(got_greedy == ref_greedy.at(n_rows));
-
-            // Sampled (top_k = 20): bounded path succeeds with 0 eager logits passes.
-            std::vector<dense::RowSample> samp_entries;
-            for (int r = 0; r < n_rows; ++r) {
-                samp_entries.push_back(
-                    {.row = r,
-                     .sampling = {.temperature = 0.7f, .top_p = 0.95f, .top_k = 20, .seed = 42},
-                     .index = 64 + r});
-            }
-            const dense::SampleReads s_reads = dense::plan_sample_reads(samp_entries, n_rows, n_rows - 1, false);
-            std::vector<std::int32_t> got_samp(static_cast<std::size_t>(n_rows), -1);
-            prog->head().sample(samp_entries, s_reads, got_samp);
-            for (int r = 0; r < n_rows; ++r) {
-                CHECK(got_samp[static_cast<std::size_t>(r)] >= 0);
-                CHECK(static_cast<std::size_t>(got_samp[static_cast<std::size_t>(r)]) < vocab);
-            }
-            CHECK(bd.totals().head_bounded_rows >= static_cast<std::uint64_t>(n_rows));
-            CHECK(bd.totals().head_logits_passes == 0);
-            env.breakdown = nullptr;
+        // Sampled (top_k = 20): bounded path succeeds with 0 eager logits passes.
+        std::vector<dense::RowSample> samp_entries;
+        for (int r = 0; r < n_rows; ++r) {
+            samp_entries.push_back(
+                {.row = r,
+                 .sampling = {.temperature = 0.7f, .top_p = 0.95f, .top_k = 20, .seed = 42},
+                 .index = 64 + r});
         }
+        const dense::SampleReads s_reads = dense::plan_sample_reads(samp_entries, n_rows, n_rows - 1, false);
+        std::vector<std::int32_t> got_samp(static_cast<std::size_t>(n_rows), -1);
+        prog->head().sample(samp_entries, s_reads, got_samp);
+        for (int r = 0; r < n_rows; ++r) {
+            CHECK(got_samp[static_cast<std::size_t>(r)] >= 0);
+            CHECK(static_cast<std::size_t>(got_samp[static_cast<std::size_t>(r)]) < vocab);
+        }
+        CHECK(bd.totals().head_bounded_rows >= static_cast<std::uint64_t>(n_rows));
+        CHECK(bd.totals().head_logits_passes == 0);
+        env.breakdown = nullptr;
     }
 }
+
+}  // namespace
+
+TEST_CASE("head § 6C shortlist + exact FP32 CPU rescore (bfp8) model smoke test") { run_head_shortlist_smoke("bfp8"); }
 
 TEST_CASE("segments A_1–B_3 chained with stand-ins") {
     for (const int layer : {1, 2, 3}) {
@@ -1665,6 +1666,9 @@ TEST_CASE("head + gr: qwen4.dense_lossy default/explicit-off bitwise logits and 
 TEST_SUITE("full") {
     TEST_CASE("full: final mix and head, hc set") { head_full(true); }
     TEST_CASE("full: final mix and head, hc unset") { head_full(false); }
+    TEST_CASE("full: head § 6C shortlist + exact FP32 CPU rescore (bfp4) model smoke test") {
+        run_head_shortlist_smoke("bfp4");
+    }
 }
 
 TEST_SUITE("model") {

@@ -462,7 +462,8 @@ std::map<std::string, t::Captured> run_chunk(
 }  // namespace
 
 TEST_SUITE("stage") {
-    TEST_CASE("gdn: s1 layer 0 F2 variant A at \"\" and default, qkv layout, points, and states at 64, 96, 104") {
+    TEST_CASE(
+        "gdn: s1 layer 0 F2 variant A at default, qkv layout at \"\" and default, points, and states at 64, 96, 104") {
         {
             t::Fixture& f = fixture(std::string(""));
             CHECK(
@@ -474,7 +475,6 @@ TEST_SUITE("stage") {
             CHECK(
                 f.recipe().weights().plan("layers.0.linear_attn.out_proj.weight").layout.kind ==
                 ttiom::dense::LayoutKind::WidthSharded);
-            golden_f2(q::GdnVariant::A, std::string(""));
         }
         {
             t::Fixture& f = fixture();
@@ -493,8 +493,7 @@ TEST_SUITE("stage") {
         }
     }
 
-    TEST_CASE("gdn: s1 layer 0 F1 variant A at \"\" and default, all emitted points and both states at 96 and 104") {
-        golden_f1(q::GdnVariant::A, std::string(""));
+    TEST_CASE("gdn: s1 layer 0 F1 variant A at default, all emitted points and both states at 96 and 104") {
         golden_f1(q::GdnVariant::A);
     }
 
@@ -2784,6 +2783,11 @@ TEST_SUITE("stage") {
 }  // TEST_SUITE
 
 TEST_SUITE("full") {
+    TEST_CASE("gdn: s1 layer 0 F1 and F2 variant A at \"\" (unfused legacy gdn_fuse)") {
+        golden_f2(q::GdnVariant::A, std::string(""));
+        golden_f1(q::GdnVariant::A, std::string(""));
+    }
+
     TEST_CASE(
         "gdn: breadth s1 layers 0 1 2 38 in F1 F2 F3, variants A (and B when !proj), every point and both states; "
         "fused against phased in each chunk call") {

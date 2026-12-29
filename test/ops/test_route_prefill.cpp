@@ -901,7 +901,9 @@ TEST_SUITE("device") {
             }
         }
     }
+}
 
+TEST_SUITE("long") {
     TEST_CASE("bench: R=2048 warm trace-replay median <= 0.50 ms/call") {
         constexpr std::uint32_t kR = 2048U;
         constexpr std::uint32_t kLayersPerReplay = 40U;

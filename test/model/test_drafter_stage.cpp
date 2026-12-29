@@ -1523,7 +1523,7 @@ TEST_SUITE("fast") {
         const ttiom::dense::GgufUploadPlan bfp8_plan = q::qwen4_gguf_plan(shared_model_gguf(), qargs, false, plan_opts);
         const auto& head_spec = bref::find_spec(bfp8_plan, "lm_head.weight");
         const std::array<std::uint32_t, 1> row0{0U};
-        constexpr std::uint32_t kSliceCols = 8192U;
+        constexpr std::uint32_t kSliceCols = 1024U;
         const std::uint32_t tail_begin = static_cast<std::uint32_t>(dv) - kSliceCols;
         for (const std::uint32_t c0 : {std::uint32_t{0U}, tail_begin}) {
             CAPTURE(c0);

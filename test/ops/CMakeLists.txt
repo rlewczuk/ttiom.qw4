@@ -911,9 +911,14 @@ target_link_libraries(test_ops_route_prefill
 
 # < 1 s, writes nothing.
 ttiom_add_test(NAME op_route_prefill_host COMMAND test_ops_route_prefill --test-suite=host LABEL host)
-# Device tests for route_prefill: exactness vs route_rows + reference binning, gating, cache, trace, and benchmark.
+# Device tests for route_prefill: exactness vs route_rows + reference binning, gating, cache, and trace.
 ttiom_add_test(NAME op_route_prefill_device COMMAND test_ops_route_prefill --test-suite=device LABEL device
                TIMEOUT 180)
+# Opt-in latency benchmark for route_prefill at R=2048 (40-layer warm trace replay; ~0 MiB disk writes besides
+# tt-metal logs).
+# Run: scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^op_route_prefill_bench$'
+ttiom_add_test(NAME op_route_prefill_bench COMMAND test_ops_route_prefill --test-suite=long LABEL long
+               LOCKS device TIMEOUT 450)
 
 # gr_chunk_read (015-QW4-PERF/R4-PREFILL-OPT/OP-GR-CHUNK-READ): fused chunk-shape GR read (BlockNorm+GrDown+GrUpMix).
 add_executable(test_ops_gr_chunk_read

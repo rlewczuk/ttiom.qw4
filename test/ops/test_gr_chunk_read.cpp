@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -280,33 +281,38 @@ HostRefOut run_fp64_reference(
         }
 
         // 2. GrDown: act = SiLU(xn @ w_down[:, :256]), post = 2*sigmoid(xn @ w_down[:, 256:260]).
-        for (std::uint32_t n = 0; n < kGrChunkReadLowrank; ++n) {
-            double acc = 0.0;
-            for (std::uint32_t k = 0; k < kGrChunkReadWide; ++k) {
-                acc += xn[k] * static_cast<double>(w_down[std::size_t{k} * n_down + n]);
+        std::array<double, 260> down_acc{};
+        const std::uint32_t down_cols = (n_down > kGrChunkReadLowrank) ? 260U : kGrChunkReadLowrank;
+        for (std::uint32_t k = 0; k < kGrChunkReadWide; ++k) {
+            const double xk = xn[k];
+            const float* wd_row = w_down.data() + std::size_t{k} * n_down;
+            for (std::uint32_t n = 0; n < down_cols; ++n) {
+                down_acc[n] += xk * static_cast<double>(wd_row[n]);
             }
-            act[n] = acc / (1.0 + std::exp(-acc));
+        }
+        for (std::uint32_t n = 0; n < kGrChunkReadLowrank; ++n) {
+            act[n] = down_acc[n] / (1.0 + std::exp(-down_acc[n]));
         }
         if (n_down > kGrChunkReadLowrank) {
             for (std::uint32_t p = 0; p < 4U; ++p) {
-                double acc = 0.0;
-                for (std::uint32_t k = 0; k < kGrChunkReadWide; ++k) {
-                    acc += xn[k] * static_cast<double>(w_down[std::size_t{k} * n_down + kGrChunkReadLowrank + p]);
-                }
-                out.post[ri * 4U + p] = static_cast<float>(2.0 / (1.0 + std::exp(-acc)));
+                out.post[ri * 4U + p] = static_cast<float>(2.0 / (1.0 + std::exp(-down_acc[kGrChunkReadLowrank + p])));
             }
         }
 
         // 3. GrUpMix: g = sigmoid(act @ w_up), x = 0.25 * sum_{s=0..3} g_s * xn_s.
+        std::array<double, kGrChunkReadWide> up_acc{};
+        for (std::uint32_t k = 0; k < kGrChunkReadLowrank; ++k) {
+            const double ak = act[k];
+            const float* wu_row = w_up.data() + std::size_t{k} * kGrChunkReadWide;
+            for (std::uint32_t col = 0; col < kGrChunkReadWide; ++col) {
+                up_acc[col] += ak * static_cast<double>(wu_row[col]);
+            }
+        }
         for (std::uint32_t c = 0; c < kGrChunkReadHidden; ++c) {
             double sum = 0.0;
             for (std::uint32_t s = 0; s < 4U; ++s) {
                 const std::uint32_t col = s * kGrChunkReadHidden + c;
-                double acc = 0.0;
-                for (std::uint32_t k = 0; k < kGrChunkReadLowrank; ++k) {
-                    acc += act[k] * static_cast<double>(w_up[std::size_t{k} * kGrChunkReadWide + col]);
-                }
-                const double g = 1.0 / (1.0 + std::exp(-acc));
+                const double g = 1.0 / (1.0 + std::exp(-up_acc[col]));
                 sum += g * xn[col];
             }
             out.x[ri * kGrChunkReadHidden + c] = static_cast<float>(0.25 * sum);

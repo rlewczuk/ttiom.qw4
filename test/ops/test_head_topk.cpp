@@ -827,6 +827,33 @@ TEST_SUITE("device") {
             refs.push_back(ttiom::test::q8::reference_matmul(raw, K, width, sample, 1));
         }
         auto logits = make_fp32_logits_tensor(dev, total);
+        // Compute full emitted logits once at live = 32 (row 12 skipped) and precompute top-64 refs for both
+        // valid = vocab and valid = prefix so live in {1, 2, 3, 4} avoid repeated 32 MiB untilize/D2H + CPU sorts.
+        std::vector<std::uint32_t> mask32(32, 0U);
+        mask32[12] = skip_row;
+        const auto rows32 = make_rows_tensor(dev, mask32);
+        const auto rec32_vocab = make_records_tensor(dev, 64);
+        head_topk(x, w.codes, rows32, vocab, 64, rec32_vocab, logits, w.config(32U));
+        const auto out32 = ttnn::untilize(logits).to_vector<float>();
+        const PrecomputedRef ref_vocab = precompute_ref(out32, total, vocab, dev);
+        const PrecomputedRef ref_prefix = precompute_ref(out32, total, prefix, dev);
+
+        for (std::uint32_t r = 0; r < 32U; ++r) {
+            if (mask32[r] == skip_row) {
+                continue;
+            }
+            const auto factor = std::ldexp(1.0, r % 8);
+            for (std::uint32_t n = 0; n < vocab; ++n) {
+                const auto& ref = refs[n / width];
+                const double err = std::abs(out32[r * total + n] / factor - ref.y[n % width]);
+                if (!(err <= ref.abs_bound[n % width])) {
+                    CAPTURE(r);
+                    CAPTURE(n);
+                    REQUIRE(err <= ref.abs_bound[n % width]);
+                }
+            }
+        }
+
         for (auto live : {1U, 2U, 3U, 4U, 32U}) {
             const auto cfg = w.config(live);
             std::vector<std::uint32_t> mask(32, skip_row);
@@ -842,25 +869,9 @@ TEST_SUITE("device") {
                 CAPTURE(k);
                 const auto rec = make_records_tensor(dev, k);
                 head_topk(x, w.codes, rows, valid, k, rec, logits, cfg);
-                const auto out = ttnn::untilize(logits).to_vector<float>();
                 const auto records = rec.to_vector<std::uint32_t>();
-                verify_records_against_ref(records, out, mask, total, valid, k, dev);
+                check_records_against_precomputed(records, valid == prefix ? ref_prefix : ref_vocab, mask, k);
                 CHECK(records.front() == (valid == prefix ? width - 1 : vocab - 1));
-                for (std::uint32_t r = 0; r < live; ++r) {
-                    if (mask[r] == skip_row) {
-                        continue;
-                    }
-                    const auto factor = std::ldexp(1.0, r % 8);
-                    for (std::uint32_t n = 0; n < valid; ++n) {
-                        const auto& ref = refs[n / width];
-                        const double err = std::abs(out[r * total + n] / factor - ref.y[n % width]);
-                        if (!(err <= ref.abs_bound[n % width])) {
-                            CAPTURE(r);
-                            CAPTURE(n);
-                            REQUIRE(err <= ref.abs_bound[n % width]);
-                        }
-                    }
-                }
                 const auto only = make_records_tensor(dev, k);
                 head_topk(x, w.codes, rows, valid, k, only, std::nullopt, cfg);
                 CHECK(only.to_vector<std::uint32_t>() == records);
