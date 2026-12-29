@@ -911,3 +911,29 @@ ttiom_add_test(NAME op_route_prefill_host COMMAND test_ops_route_prefill --test-
 # Device tests for route_prefill: exactness vs route_rows + reference binning, gating, cache, trace, and benchmark.
 ttiom_add_test(NAME op_route_prefill_device COMMAND test_ops_route_prefill --test-suite=device LABEL device
                TIMEOUT 180)
+
+# gr_chunk_read (015-QW4-PERF/R4-PREFILL-OPT/OP-GR-CHUNK-READ): fused chunk-shape GR read (BlockNorm+GrDown+GrUpMix).
+add_executable(test_ops_gr_chunk_read
+        test_gr_chunk_read.cpp
+)
+
+target_include_directories(test_ops_gr_chunk_read
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_gr_chunk_read
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_gr_chunk_read_host COMMAND test_ops_gr_chunk_read --test-suite=host LABEL host)
+# Device tests for gr_chunk_read: accuracy vs FP64/unfused across R/formats/configs, row invariance, cache/alloc/trace,
+# and validation.
+ttiom_add_test(NAME op_gr_chunk_read_device COMMAND test_ops_gr_chunk_read --test-suite=device LABEL device
+               TIMEOUT 180)
+# Opt-in microbenchmark for gr_chunk_read at R=2048 (Bfp8B, HiFi4, emit_inject=true, emit_bf16=true, emit_fp32=true).
+# Run: scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^op_gr_chunk_read_bench$'
+ttiom_add_test(NAME op_gr_chunk_read_bench COMMAND test_ops_gr_chunk_read --test-suite=long LABEL long
+               LOCKS device TIMEOUT 450)
