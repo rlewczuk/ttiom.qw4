@@ -37,9 +37,12 @@ struct EngramAddPlan {
     std::uint32_t H_total = 9;
     std::uint32_t max_hist_writes = 9;
     std::uint32_t num_workers = kEngramAddWorkers;
+    std::uint32_t cb_n_slots = 1;       // 2 when R > 32 (ping-pong replaces n_prev copy)
+    std::uint32_t stream_cb_slots = 1;  // 2 when R > 32 and L1 allows (double-buffers key/streams/val/out)
+    bool dedicated_reducers = false;    // true when R > 32, pipelined, and grid_x >= 9 (4 dedicated reducer cores)
 
     // Byte offsets within cb_ncrisc_scratch (all 64-byte aligned).
-    std::uint32_t n_prev_off = 0;           // 4 FP32 tiles (16 KiB) when R > 32, else 0 bytes
+    std::uint32_t zero_slab_off = 0;        // 16 * 64 B = 1 KiB pre-zeroed face for NoC loopback zeroing
     std::uint32_t hist_tmp_off = 0;         // 96 * 512 B = 48 KiB (3 taps x 32 rows of 1 tile-row)
     std::uint32_t tap_src_off = 0;          // 3 * R * 4 B (inverted per-row tap sources)
     std::uint32_t write_tbl_off = 0;        // R * 4 B (write table)

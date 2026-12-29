@@ -54,11 +54,15 @@ constexpr uint32_t CB_OUT = get_compile_time_arg_val(16);
 constexpr uint32_t CB_LIVE_SCRATCH = get_compile_time_arg_val(17);
 
 constexpr uint32_t NUM_TILE_ROWS = get_compile_time_arg_val(18);
-constexpr bool ZERO_CENTRED = get_compile_time_arg_val(19) != 0;
+// For NUM_TILE_ROWS > 1, reader.cpp pre-adds +1.0f to norm weights once at startup;
+// for NUM_TILE_ROWS == 1 (decode), TRISC adds +1.0f in SFPU to avoid NCRISC soft-float startup latency.
+constexpr bool ZERO_CENTRED = (get_compile_time_arg_val(19) != 0) && (NUM_TILE_ROWS == 1U);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(20);
 constexpr uint32_t INV_W_BITS = get_compile_time_arg_val(21);
 constexpr uint32_t INV_SQRT_W_BITS = get_compile_time_arg_val(22);
 constexpr bool HAS_LIVE_ROWS = get_compile_time_arg_val(23) != 0;
+constexpr bool PIPELINE = get_compile_time_arg_val(24) != 0;
+constexpr uint32_t CB_STREAMS_ALT = get_compile_time_arg_val(25);
 
 constexpr uint32_t TILES_PER_WORKER = 4;
 constexpr uint32_t CHUNKS = 16;
@@ -111,6 +115,45 @@ inline void mac_live4() {
         } else {
             dst_reg[accb + r] = vFloat(dst_reg[accb + r]) + prod;
         }
+    }
+}
+
+template <int ACC, int A, int B, int W, bool ZC, bool FIRST>
+inline void mul_w_and_mac_live4() {
+    constexpr int idxs[4] = {0, 1, 8, 9};
+    constexpr int accb = ACC * 32;
+    constexpr int ab = A * 32;
+    constexpr int bb = B * 32;
+    constexpr int wb = W * 32;
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; ++i) {
+        const int r = idxs[i];
+        vFloat w = dst_reg[wb + r];
+        if constexpr (ZC) {
+            w = w + 1.0f;
+        }
+        vFloat qn = vFloat(dst_reg[bb + r]) * w;
+        vFloat prod = vFloat(dst_reg[ab + r]) * qn;
+        if constexpr (FIRST) {
+            dst_reg[accb + r] = prod;
+        } else {
+            dst_reg[accb + r] = vFloat(dst_reg[accb + r]) + prod;
+        }
+    }
+}
+
+inline void sq_acc3_live4() {
+    constexpr int idxs[4] = {0, 1, 8, 9};
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; ++i) {
+        const int r = idxs[i];
+        vFloat v0 = dst_reg[32 + r];
+        vFloat v1 = dst_reg[64 + r];
+        vFloat v2 = dst_reg[96 + r];
+        vFloat acc = v0 * v0;
+        acc = acc + (v1 * v1);
+        acc = acc + (v2 * v2);
+        dst_reg[32 + r] = acc;
     }
 }
 
@@ -208,8 +251,8 @@ inline void mul_13_to_2_live4() {
     }
 }
 
-// Band-0 accurate FP32 SiLU on DST 0 (uses DST 1 as scratch).
-inline void silu_live4() {
+// Band-0 accurate FP32 SiLU on DST 0 (uses DST 1 as scratch) + add DST 2 (gated) + add DST 3 (streams).
+inline void silu_add3_live4() {
     constexpr int idxs[4] = {0, 1, 8, 9};
     {
         const vFloat neg_ln2_hi = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
@@ -231,18 +274,8 @@ inline void silu_live4() {
         v_endif;
         v_if(c < -40.0f) { s = 0.0f; }
         v_endif;
-        dst_reg[r] = c * s;
-    }
-}
-
-// Band-0: DST 0 = (DST 0 + DST 1) + DST 2.
-inline void add3_live4() {
-    constexpr int idxs[4] = {0, 1, 8, 9};
-#pragma GCC unroll 4
-    for (int i = 0; i < 4; ++i) {
-        const int r = idxs[i];
-        vFloat out = vFloat(dst_reg[r]) + vFloat(dst_reg[32 + r]);
-        dst_reg[r] = out + vFloat(dst_reg[64 + r]);
+        vFloat out = (c * s) + vFloat(dst_reg[64 + r]);
+        dst_reg[r] = out + vFloat(dst_reg[96 + r]);
     }
 }
 
@@ -272,6 +305,39 @@ inline void mac_full() {
         } else {
             dst_reg[accb + r] = vFloat(dst_reg[accb + r]) + prod;
         }
+    }
+}
+
+template <int ACC, int A, int B, int W, bool ZC, bool FIRST>
+inline void mul_w_and_mac_full() {
+    constexpr int accb = ACC * 32;
+    constexpr int ab = A * 32;
+    constexpr int bb = B * 32;
+    constexpr int wb = W * 32;
+    for (int r = 0; r < 32; ++r) {
+        vFloat w = dst_reg[wb + r];
+        if constexpr (ZC) {
+            w = w + 1.0f;
+        }
+        vFloat qn = vFloat(dst_reg[bb + r]) * w;
+        vFloat prod = vFloat(dst_reg[ab + r]) * qn;
+        if constexpr (FIRST) {
+            dst_reg[accb + r] = prod;
+        } else {
+            dst_reg[accb + r] = vFloat(dst_reg[accb + r]) + prod;
+        }
+    }
+}
+
+inline void sq_acc3_full() {
+    for (int r = 0; r < 32; ++r) {
+        vFloat v0 = dst_reg[32 + r];
+        vFloat v1 = dst_reg[64 + r];
+        vFloat v2 = dst_reg[96 + r];
+        vFloat acc = v0 * v0;
+        acc = acc + (v1 * v1);
+        acc = acc + (v2 * v2);
+        dst_reg[32 + r] = acc;
     }
 }
 
@@ -325,13 +391,6 @@ inline void pass2a_gated_n_full() {
 inline void mul_13_to_2_full() {
     for (int r = 0; r < 32; ++r) {
         dst_reg[64 + r] = vFloat(dst_reg[32 + r]) * vFloat(dst_reg[96 + r]);
-    }
-}
-
-inline void add3_full() {
-    for (int r = 0; r < 32; ++r) {
-        vFloat out = vFloat(dst_reg[r]) + vFloat(dst_reg[32 + r]);
-        dst_reg[r] = out + vFloat(dst_reg[64 + r]);
     }
 }
 
@@ -509,8 +568,8 @@ inline void reducer_finish() {
     }
 }
 
-// Accurate FP32 SiLU on all 32 regs of DST 0 (uses DST 1 as scratch for sigmoid): DST 0 = C * sigmoid_accurate(C).
-inline void silu_full() {
+// Accurate FP32 SiLU on all 32 regs of DST 0 (uses DST 1 as scratch) + add DST 2 (gated) + add DST 3 (streams).
+inline void silu_add3_full() {
     {
         const vFloat neg_ln2_hi = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
         const vFloat p0 = ckernel::sfpu::EXP_FP32_P0;
@@ -527,7 +586,8 @@ inline void silu_full() {
         v_endif;
         v_if(c < -40.0f) { s = 0.0f; }
         v_endif;
-        dst_reg[r] = c * s;
+        vFloat out = (c * s) + vFloat(dst_reg[64 + r]);
+        dst_reg[r] = out + vFloat(dst_reg[96 + r]);
     }
 }
 
@@ -536,25 +596,16 @@ inline void silu_full() {
 
 namespace {
 
-uint32_t srca = CB_KEY;
+// All CBs are Float32 with UnpackToDestFp32: copy_init(CB_KEY) configures unpack+math once.
+inline void copy(uint32_t cb, uint32_t tile, uint32_t dst) { copy_tile(cb, tile, dst); }
 
-inline void copy(uint32_t cb, uint32_t tile, uint32_t dst) {
-    if (srca != cb) {
-        reconfig_data_format_srca(srca, cb);
-        srca = cb;
-    }
-    copy_init(cb);
-    copy_tile(cb, tile, dst);
-}
-
-inline void pass1_partials(bool live_fast) {
+inline void pass1_partials(bool live_fast, uint32_t cb_str) {
     DeviceZoneScopedN("ea_c_pass1");
     cb_wait_front(CB_KEY, TILES_PER_WORKER);
-    cb_wait_front(CB_STREAMS, TILES_PER_WORKER);
+    cb_wait_front(cb_str, TILES_PER_WORKER);
     cb_wait_front(CB_VAL, TILES_PER_WORKER);
 
     cb_reserve_back(CB_PART, 1);
-    pack_reconfig_data_format(CB_PART);
     tile_regs_acquire();
 
     if (live_fast) {
@@ -562,67 +613,48 @@ inline void pass1_partials(bool live_fast) {
         for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
             copy(CB_KEY, k, 1);
             copy(CB_WK, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ttiom_engram_add::mul_w_live4<1, 2, ZERO_CENTRED>, 0, VectorMode::None)));
-            copy(CB_STREAMS, k, 2);
+            copy(cb_str, k, 2);
             copy(CB_WQ, k, 3);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((_llk_math_eltwise_unary_sfpu_params_(
-                ttiom_engram_add::mul_w_live4<2, 3, ZERO_CENTRED>, 0, VectorMode::None)));
             if (k == 0) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::mac_live4<0, 1, 2, true>, 0, VectorMode::None)));
+                    ttiom_engram_add::mul_w_and_mac_live4<0, 1, 2, 3, ZERO_CENTRED, true>, 0, VectorMode::None)));
             } else {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::mac_live4<0, 1, 2, false>, 0, VectorMode::None)));
+                    ttiom_engram_add::mul_w_and_mac_live4<0, 1, 2, 3, ZERO_CENTRED, false>, 0, VectorMode::None)));
             }
         }
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ttiom_engram_add::row_sum_live4_into_slot<0, 0, 2>, 0, VectorMode::None)));
 
         // 2. p_kk -> DST 0[0] (slot 0)
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            copy(CB_KEY, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            if (k == 0) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_live4<1, 2, true>, 0, VectorMode::None)));
-            } else {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_live4<1, 2, false>, 0, VectorMode::None)));
-            }
-        }
+        copy(CB_KEY, 0, 1);
+        copy(CB_KEY, 1, 2);
+        copy(CB_KEY, 2, 3);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc3_live4, 0, VectorMode::None)));
+        copy(CB_KEY, 3, 2);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc_live4<1, 2, false>, 0, VectorMode::None)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ttiom_engram_add::row_sum_live4_into_slot<1, 0, 0>, 0, VectorMode::None)));
 
         // 3. p_qq -> DST 0[1] (slot 1)
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            copy(CB_STREAMS, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            if (k == 0) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_live4<1, 2, true>, 0, VectorMode::None)));
-            } else {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_live4<1, 2, false>, 0, VectorMode::None)));
-            }
-        }
+        copy(cb_str, 0, 1);
+        copy(cb_str, 1, 2);
+        copy(cb_str, 2, 3);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc3_live4, 0, VectorMode::None)));
+        copy(cb_str, 3, 2);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc_live4<1, 2, false>, 0, VectorMode::None)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ttiom_engram_add::row_sum_live4_into_slot<1, 0, 1>, 0, VectorMode::None)));
 
         // 4. p_vv -> DST 0[9] (slot 3)
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            copy(CB_VAL, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            if (k == 0) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_live4<1, 2, true>, 0, VectorMode::None)));
-            } else {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_live4<1, 2, false>, 0, VectorMode::None)));
-            }
-        }
+        copy(CB_VAL, 0, 1);
+        copy(CB_VAL, 1, 2);
+        copy(CB_VAL, 2, 3);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc3_live4, 0, VectorMode::None)));
+        copy(CB_VAL, 3, 2);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc_live4<1, 2, false>, 0, VectorMode::None)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ttiom_engram_add::row_sum_live4_into_slot<1, 0, 3>, 0, VectorMode::None)));
     } else {
@@ -630,64 +662,45 @@ inline void pass1_partials(bool live_fast) {
         for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
             copy(CB_KEY, k, 1);
             copy(CB_WK, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ttiom_engram_add::mul_w_full<1, 2, ZERO_CENTRED>, 0, VectorMode::None)));
-            copy(CB_STREAMS, k, 2);
+            copy(cb_str, k, 2);
             copy(CB_WQ, k, 3);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((_llk_math_eltwise_unary_sfpu_params_(
-                ttiom_engram_add::mul_w_full<2, 3, ZERO_CENTRED>, 0, VectorMode::None)));
             if (k == 0) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::mac_full<0, 1, 2, true>, 0, VectorMode::None)));
+                    ttiom_engram_add::mul_w_and_mac_full<0, 1, 2, 3, ZERO_CENTRED, true>, 0, VectorMode::None)));
             } else {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::mac_full<0, 1, 2, false>, 0, VectorMode::None)));
+                    ttiom_engram_add::mul_w_and_mac_full<0, 1, 2, 3, ZERO_CENTRED, false>, 0, VectorMode::None)));
             }
         }
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::row_sum_into_slot<0, 0, 2>, 0, VectorMode::None)));
 
         // 2. p_kk = sum_k key_k^2 -> DST 0[left] (slot 0).
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            copy(CB_KEY, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            if (k == 0) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_full<1, 2, true>, 0, VectorMode::None)));
-            } else {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_full<1, 2, false>, 0, VectorMode::None)));
-            }
-        }
+        copy(CB_KEY, 0, 1);
+        copy(CB_KEY, 1, 2);
+        copy(CB_KEY, 2, 3);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc3_full, 0, VectorMode::None)));
+        copy(CB_KEY, 3, 2);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc_full<1, 2, false>, 0, VectorMode::None)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::row_sum_into_slot<1, 0, 0>, 0, VectorMode::None)));
 
         // 3. p_qq = sum_k streams_k^2 -> DST 0[left+1] (slot 1).
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            copy(CB_STREAMS, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            if (k == 0) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_full<1, 2, true>, 0, VectorMode::None)));
-            } else {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_full<1, 2, false>, 0, VectorMode::None)));
-            }
-        }
+        copy(cb_str, 0, 1);
+        copy(cb_str, 1, 2);
+        copy(cb_str, 2, 3);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc3_full, 0, VectorMode::None)));
+        copy(cb_str, 3, 2);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc_full<1, 2, false>, 0, VectorMode::None)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::row_sum_into_slot<1, 0, 1>, 0, VectorMode::None)));
 
         // 4. p_vv = sum_k value_k^2 -> DST 0[right+1] (slot 3).
-        for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            copy(CB_VAL, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            if (k == 0) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_full<1, 2, true>, 0, VectorMode::None)));
-            } else {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(
-                    ttiom_engram_add::sq_acc_full<1, 2, false>, 0, VectorMode::None)));
-            }
-        }
+        copy(CB_VAL, 0, 1);
+        copy(CB_VAL, 1, 2);
+        copy(CB_VAL, 2, 3);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc3_full, 0, VectorMode::None)));
+        copy(CB_VAL, 3, 2);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::sq_acc_full<1, 2, false>, 0, VectorMode::None)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::row_sum_into_slot<1, 0, 3>, 0, VectorMode::None)));
     }
 
@@ -703,26 +716,16 @@ inline void reduce_stream(bool live_fast) {
     DeviceZoneScopedN("ea_c_reduce");
     cb_wait_front(CB_RECV, CHUNKS);
     cb_reserve_back(CB_S, 1);
-    pack_reconfig_data_format(CB_S);
 
     tile_regs_acquire();
+    copy_tile(CB_RECV, 0, 0);
     if (live_fast) {
-        if (srca != CB_RECV) {
-            reconfig_data_format_srca(srca, CB_RECV);
-            srca = CB_RECV;
-        }
-        copy_init(CB_RECV);
-        copy_tile(CB_RECV, 0, 0);
         uint32_t c = 1;
         while (c < CHUNKS) {
             const uint32_t batch = (CHUNKS - c >= 3U) ? 3U : (CHUNKS - c);
-            if (c > 1) {
-                copy_init(CB_RECV);
-            }
             for (uint32_t j = 0; j < batch; ++j) {
                 copy_tile(CB_RECV, c + j, 1 + j);
             }
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             if (batch == 3U) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
                     ttiom_engram_add::reduce_add_live4_batch<3>, 0, VectorMode::None)));
@@ -736,22 +739,12 @@ inline void reduce_stream(bool live_fast) {
             c += batch;
         }
     } else {
-        if (srca != CB_RECV) {
-            reconfig_data_format_srca(srca, CB_RECV);
-            srca = CB_RECV;
-        }
-        copy_init(CB_RECV);
-        copy_tile(CB_RECV, 0, 0);
         uint32_t c = 1;
         while (c < CHUNKS) {
             const uint32_t batch = (CHUNKS - c >= 3U) ? 3U : (CHUNKS - c);
-            if (c > 1) {
-                copy_init(CB_RECV);
-            }
             for (uint32_t j = 0; j < batch; ++j) {
                 copy_tile(CB_RECV, c + j, 1 + j);
             }
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             if (batch == 3U) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
                     ttiom_engram_add::reduce_add_full_batch<3>, 0, VectorMode::None)));
@@ -826,6 +819,7 @@ inline void reduce_stream(bool live_fast) {
     // Pop cb_recv BEFORE pushing cb_s so reducer BRISC cannot multicast next tile-row before cb_recv is free.
     cb_pop_front(CB_RECV, CHUNKS);
     cb_push_back(CB_S, 1);
+    sigmoid_tile_init<false>();
 }
 
 inline void pass2a_gated_n_cinit(bool live_fast) {
@@ -833,78 +827,61 @@ inline void pass2a_gated_n_cinit(bool live_fast) {
     cb_wait_front(CB_GATE, 1);
     cb_wait_front(CB_SCALE_N, 1);
 
+    cb_reserve_back(CB_GATED, TILES_PER_WORKER);
+    cb_reserve_back(CB_N, TILES_PER_WORKER);
+    cb_reserve_back(CB_C_INIT, TILES_PER_WORKER);
     if (live_fast) {
         for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            cb_reserve_back(CB_GATED, 1);
-            cb_reserve_back(CB_N, 1);
-            cb_reserve_back(CB_C_INIT, 1);
             tile_regs_acquire();
             copy(CB_VAL, k, 0);
             copy(CB_GATE, 0, 1);
             copy(CB_SCALE_N, 0, 2);
             copy(CB_WC, k, 3);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ttiom_engram_add::pass2a_gated_n_live4<ZERO_CENTRED>, 0, VectorMode::None)));
             copy(CB_CONV_W, 3U * TILES_PER_WORKER + k, 3);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::mul_13_to_2_live4, 0, VectorMode::None)));
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(CB_GATED);
             pack_tile(0, CB_GATED);
-            pack_reconfig_data_format(CB_N);
             pack_tile(1, CB_N);
-            pack_reconfig_data_format(CB_C_INIT);
             pack_tile(2, CB_C_INIT);
             tile_regs_release();
-            cb_push_back(CB_GATED, 1);
-            cb_push_back(CB_N, 1);
-            cb_push_back(CB_C_INIT, 1);
         }
     } else {
         for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            cb_reserve_back(CB_GATED, 1);
-            cb_reserve_back(CB_N, 1);
-            cb_reserve_back(CB_C_INIT, 1);
             tile_regs_acquire();
             copy(CB_VAL, k, 0);
             copy(CB_GATE, 0, 1);
             copy(CB_SCALE_N, 0, 2);
             copy(CB_WC, k, 3);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ttiom_engram_add::pass2a_gated_n_full<ZERO_CENTRED>, 0, VectorMode::None)));
             copy(CB_CONV_W, 3U * TILES_PER_WORKER + k, 3);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::mul_13_to_2_full, 0, VectorMode::None)));
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(CB_GATED);
             pack_tile(0, CB_GATED);
-            pack_reconfig_data_format(CB_N);
             pack_tile(1, CB_N);
-            pack_reconfig_data_format(CB_C_INIT);
             pack_tile(2, CB_C_INIT);
             tile_regs_release();
-            cb_push_back(CB_GATED, 1);
-            cb_push_back(CB_N, 1);
-            cb_push_back(CB_C_INIT, 1);
         }
     }
+    cb_push_back(CB_GATED, TILES_PER_WORKER);
+    cb_push_back(CB_N, TILES_PER_WORKER);
+    cb_push_back(CB_C_INIT, TILES_PER_WORKER);
 
     cb_pop_front(CB_VAL, TILES_PER_WORKER);
     cb_pop_front(CB_GATE, 1);
     cb_pop_front(CB_SCALE_N, 1);
 }
 
-inline void pass2b_conv_silu_add(bool live_fast) {
-    DeviceZoneScopedN("ea_c_pass2b");
+inline void pass2b_conv_silu_add(bool live_fast, uint32_t cb_str) {
+    DeviceZoneScopedN("ea_c_p2b");
     cb_wait_front(CB_TAP, 3U * TILES_PER_WORKER);
     cb_wait_front(CB_C_INIT, TILES_PER_WORKER);
     cb_wait_front(CB_GATED, TILES_PER_WORKER);
 
-    pack_reconfig_data_format(CB_OUT);
     if (live_fast) {
         for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
             cb_reserve_back(CB_OUT, 1);
@@ -914,16 +891,12 @@ inline void pass2b_conv_silu_add(bool live_fast) {
                 const uint32_t w_tap = 2U - j;
                 copy(CB_TAP, j * TILES_PER_WORKER + k, 1);
                 copy(CB_CONV_W, w_tap * TILES_PER_WORKER + k, 2);
-                MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
                     ttiom_engram_add::mac_live4<0, 1, 2, false>, 0, VectorMode::None)));
             }
-            sigmoid_tile_init<false>();
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::silu_live4, 0, VectorMode::None)));
-            copy(CB_GATED, k, 1);
-            copy(CB_STREAMS, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::add3_live4, 0, VectorMode::None)));
+            copy(CB_GATED, k, 2);
+            copy(cb_str, k, 3);
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::silu_add3_live4, 0, VectorMode::None)));
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, CB_OUT);
@@ -931,42 +904,49 @@ inline void pass2b_conv_silu_add(bool live_fast) {
             cb_push_back(CB_OUT, 1);
         }
     } else {
+        cb_reserve_back(CB_OUT, TILES_PER_WORKER);
         for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-            cb_reserve_back(CB_OUT, 1);
             tile_regs_acquire();
             copy(CB_C_INIT, k, 0);
             for (uint32_t j = 0; j < 3U; ++j) {
                 const uint32_t w_tap = 2U - j;
                 copy(CB_TAP, j * TILES_PER_WORKER + k, 1);
                 copy(CB_CONV_W, w_tap * TILES_PER_WORKER + k, 2);
-                MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(
                     ttiom_engram_add::mac_full<0, 1, 2, false>, 0, VectorMode::None)));
             }
-            sigmoid_tile_init<false>();
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::silu_full, 0, VectorMode::None)));
-            copy(CB_GATED, k, 1);
-            copy(CB_STREAMS, k, 2);
-            MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::add3_full, 0, VectorMode::None)));
+            copy(CB_GATED, k, 2);
+            copy(cb_str, k, 3);
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_engram_add::silu_add3_full, 0, VectorMode::None)));
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, CB_OUT);
             tile_regs_release();
-            cb_push_back(CB_OUT, 1);
         }
+        cb_push_back(CB_OUT, TILES_PER_WORKER);
     }
 
     cb_pop_front(CB_TAP, 3U * TILES_PER_WORKER);
     cb_pop_front(CB_C_INIT, TILES_PER_WORKER);
     cb_pop_front(CB_GATED, TILES_PER_WORKER);
-    cb_pop_front(CB_STREAMS, TILES_PER_WORKER);
+    cb_pop_front(cb_str, TILES_PER_WORKER);
 }
 
 }  // namespace
 
 void kernel_main() {
-    const uint32_t is_reducer = get_arg_val<uint32_t>(0);
+    const uint32_t reducer_role = get_arg_val<uint32_t>(0);
+
+    if (reducer_role == 2U) {
+        compute_kernel_hw_startup(CB_KEY, CB_PART);
+        copy_init(CB_KEY);
+        for (uint32_t rt = 0; rt < NUM_TILE_ROWS; ++rt) {
+            reduce_stream(false);
+        }
+        return;
+    }
+
+    const uint32_t is_reducer = (reducer_role == 1U) ? 1U : 0U;
 
     bool live_fast = false;
     if constexpr (HAS_LIVE_ROWS) {
@@ -977,6 +957,8 @@ void kernel_main() {
     }
 
     compute_kernel_hw_startup(CB_KEY, CB_PART);
+    copy_init(CB_KEY);
+    sigmoid_tile_init<false>();
 
     // Wait once for weights (kept in CBs across all tile-rows).
     cb_wait_front(CB_WK, TILES_PER_WORKER);
@@ -984,13 +966,34 @@ void kernel_main() {
     cb_wait_front(CB_WC, TILES_PER_WORKER);
     cb_wait_front(CB_CONV_W, 4U * TILES_PER_WORKER);
 
-    for (uint32_t rt = 0; rt < NUM_TILE_ROWS; ++rt) {
-        pass1_partials(live_fast);
+    if constexpr (PIPELINE && NUM_TILE_ROWS > 1U) {
+        pass1_partials(live_fast, CB_STREAMS);
         if (is_reducer != 0) {
             reduce_stream(live_fast);
         }
         pass2a_gated_n_cinit(live_fast);
-        pass2b_conv_silu_add(live_fast);
+
+        for (uint32_t rt = 1U; rt < NUM_TILE_ROWS; ++rt) {
+            const uint32_t cb_str_curr = ((rt & 1U) != 0U) ? CB_STREAMS_ALT : CB_STREAMS;
+            const uint32_t cb_str_prev = ((rt & 1U) != 0U) ? CB_STREAMS : CB_STREAMS_ALT;
+            pass1_partials(live_fast, cb_str_curr);
+            if (is_reducer != 0) {
+                reduce_stream(live_fast);
+            }
+            pass2b_conv_silu_add(live_fast, cb_str_prev);
+            pass2a_gated_n_cinit(live_fast);
+        }
+        const uint32_t cb_str_last = (((NUM_TILE_ROWS - 1U) & 1U) != 0U) ? CB_STREAMS_ALT : CB_STREAMS;
+        pass2b_conv_silu_add(live_fast, cb_str_last);
+    } else {
+        for (uint32_t rt = 0; rt < NUM_TILE_ROWS; ++rt) {
+            pass1_partials(live_fast, CB_STREAMS);
+            if (is_reducer != 0) {
+                reduce_stream(live_fast);
+            }
+            pass2a_gated_n_cinit(live_fast);
+            pass2b_conv_silu_add(live_fast, CB_STREAMS);
+        }
     }
 
     cb_pop_front(CB_WK, TILES_PER_WORKER);

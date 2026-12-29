@@ -500,8 +500,11 @@ target_link_libraries(test_ops_engram_add
 
 # < 1 s, writes nothing.
 ttiom_add_test(NAME op_engram_add_host COMMAND test_ops_engram_add --test-suite=host LABEL host)
-# Device tests for engram_add across multi-row, decode M_live=1..4, edge cases, trace replay, and validation.
+# Device tests for engram_add across multi-row, decode M_live=1..4, R=2048/4096 parity, edge cases, trace replay, and validation.
 ttiom_add_test(NAME op_engram_add_device COMMAND test_ops_engram_add --test-suite=device LABEL device TIMEOUT 180)
+# Opt-in latency benchmark for engram_add (R=2048 prefill and R=32 decode M_live=1,4; ~0 MiB disk writes):
+#   scripts/device-run --device --timeout 300 -- build/test/ops/test_ops_engram_add --test-suite=bench
+ttiom_add_test(NAME op_engram_add_bench COMMAND test_ops_engram_add --test-suite=bench LABEL long TIMEOUT 300)
 
 # gdn_proj (015-QW4-PERF/OP-GDN-PROJ): coordinated GDN input projection (qkv, z, a, b).
 add_executable(test_ops_gdn_proj

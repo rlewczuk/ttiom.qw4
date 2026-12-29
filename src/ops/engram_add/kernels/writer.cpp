@@ -27,8 +27,10 @@ void kernel_main() {
     constexpr uint32_t SEM_PARTIALS = get_compile_time_arg_val(9);
     constexpr uint32_t SEM_SCALES = get_compile_time_arg_val(10);
     constexpr uint32_t SEM_ONE = get_compile_time_arg_val(11);
+    constexpr bool PIPELINE = get_compile_time_arg_val(12) != 0;
+    constexpr bool DEDICATED_REDUCERS = get_compile_time_arg_val(13) != 0;
 
-    constexpr auto streams_args = TensorAccessorArgs<12>();
+    constexpr auto streams_args = TensorAccessorArgs<14>();
     constexpr auto live_args = TensorAccessorArgs<streams_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t TILES_PER_WORKER = 4;
@@ -46,6 +48,30 @@ void kernel_main() {
     const uint32_t reducer_xy = get_arg_val<uint32_t>(4);
     const uint32_t mcast_start_xy = get_arg_val<uint32_t>(5);
     const uint32_t mcast_end_xy = get_arg_val<uint32_t>(6);
+    const uint32_t is_dedicated_reducer = get_arg_val<uint32_t>(7);
+
+    if constexpr (DEDICATED_REDUCERS) {
+        if (is_dedicated_reducer != 0U) {
+            const uint32_t scale_base = get_write_ptr(CB_SCALE);
+            const uint32_t mc_x0 = mcast_start_xy >> 16U;
+            const uint32_t mc_y0 = mcast_start_xy & 0xFFFFU;
+            const uint32_t mc_x1 = mcast_end_xy >> 16U;
+            const uint32_t mc_y1 = mcast_end_xy & 0xFFFFU;
+            const uint64_t mc_scale_dst = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, scale_base);
+            const uint64_t mc_sem_dst = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(SEM_SCALES));
+            const uint32_t one_addr = get_semaphore(SEM_ONE);
+            for (uint32_t rt = 0; rt < NUM_TILE_ROWS; ++rt) {
+                DeviceZoneScopedN("ea_w_mcast_scale");
+                cb_wait_front(CB_S, 1);
+                const uint32_t src = get_read_ptr(CB_S);
+                noc_async_write_multicast(src, mc_scale_dst, FP32_TILE_BYTES, CHUNKS, true);
+                noc_semaphore_set_multicast(one_addr, mc_sem_dst, CHUNKS);
+                noc_async_write_barrier();
+                cb_pop_front(CB_S, 1);
+            }
+            return;
+        }
+    }
 
     const uint32_t stream_tile0 = stream * STREAM_TILES + chunk * TILES_PER_WORKER;
 
@@ -76,9 +102,7 @@ void kernel_main() {
     const uint32_t part_xfer_bytes = live_fast ? (2U * FP32_FACE_BYTES) : FP32_TILE_BYTES;
     const uint32_t scale_xfer_bytes = live_fast ? (m_live * FP32_ROW_BYTES) : FP32_TILE_BYTES;
 
-    for (uint32_t rt = 0; rt < NUM_TILE_ROWS; ++rt) {
-        const uint32_t wide_tile0 = rt * TOTAL_TILES + stream_tile0;
-
+    const auto send_part_and_mcast = [&]() {
         // 1. Send partial tile to stream s reducer slot c + semaphore increment.
         {
             DeviceZoneScopedN("ea_w_send_part");
@@ -91,7 +115,7 @@ void kernel_main() {
         }
 
         // 2. Reducer multicasts (gate, scale_n) tile + semaphore to all 16 workers in stream s.
-        if (chunk == 0) {
+        if (!DEDICATED_REDUCERS && chunk == 0) {
             DeviceZoneScopedN("ea_w_mcast_scale");
             cb_wait_front(CB_S, 1);
             const uint32_t src = get_read_ptr(CB_S);
@@ -103,29 +127,44 @@ void kernel_main() {
             noc_async_write_barrier();
             cb_pop_front(CB_S, 1);
         }
+    };
 
-        // 3. Write 4 updated streams tiles in place to DRAM.
-        {
-            DeviceZoneScopedN("ea_w_out");
-            if (live_fast) {
-                const uint32_t live_bytes = m_live * FP32_ROW_BYTES;
-                for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-                    cb_wait_front(CB_OUT, 1);
-                    const uint32_t src = get_read_ptr(CB_OUT);
-                    const uint64_t tile_noc = streams_acc.get_noc_addr(wide_tile0 + k);
-                    noc_async_write(src, tile_noc, live_bytes);
-                    noc_async_write(src + FP32_FACE_BYTES, tile_noc + FP32_FACE_BYTES, live_bytes);
-                    noc_async_write_barrier();
-                    cb_pop_front(CB_OUT, 1);
-                }
-            } else {
-                for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
-                    cb_wait_front(CB_OUT, 1);
-                    noc_async_write_page(wide_tile0 + k, streams_acc, get_read_ptr(CB_OUT));
-                    noc_async_write_barrier();
-                    cb_pop_front(CB_OUT, 1);
-                }
+    const auto write_out = [&](uint32_t rt) {
+        const uint32_t wide_tile0 = rt * TOTAL_TILES + stream_tile0;
+        DeviceZoneScopedN("ea_w_out");
+        if (live_fast) {
+            const uint32_t live_bytes = m_live * FP32_ROW_BYTES;
+            for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
+                cb_wait_front(CB_OUT, 1);
+                const uint32_t src = get_read_ptr(CB_OUT);
+                const uint64_t tile_noc = streams_acc.get_noc_addr(wide_tile0 + k);
+                noc_async_write(src, tile_noc, live_bytes);
+                noc_async_write(src + FP32_FACE_BYTES, tile_noc + FP32_FACE_BYTES, live_bytes);
+                noc_async_write_barrier();
+                cb_pop_front(CB_OUT, 1);
             }
+        } else {
+            cb_wait_front(CB_OUT, TILES_PER_WORKER);
+            const uint32_t out_base = get_read_ptr(CB_OUT);
+            for (uint32_t k = 0; k < TILES_PER_WORKER; ++k) {
+                noc_async_write_page(wide_tile0 + k, streams_acc, out_base + k * FP32_TILE_BYTES);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(CB_OUT, TILES_PER_WORKER);
+        }
+    };
+
+    if constexpr (PIPELINE && NUM_TILE_ROWS > 1U) {
+        send_part_and_mcast();
+        for (uint32_t rt = 1U; rt < NUM_TILE_ROWS; ++rt) {
+            send_part_and_mcast();
+            write_out(rt - 1U);
+        }
+        write_out(NUM_TILE_ROWS - 1U);
+    } else {
+        for (uint32_t rt = 0U; rt < NUM_TILE_ROWS; ++rt) {
+            send_part_and_mcast();
+            write_out(rt);
         }
     }
 

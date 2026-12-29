@@ -138,6 +138,15 @@ struct EngramAddDeviceOperation {
 
             const CoreRangeSet worker_crs(
                 CoreRange({0, 0}, {detail::kEngramAddGridX - 1, detail::kEngramAddGridY - 1}));
+            CoreRangeSet all_crs = worker_crs;
+            if (p.dedicated_reducers) {
+                std::vector<CoreRange> ranges = {
+                    CoreRange({0, 0}, {detail::kEngramAddGridX - 1, detail::kEngramAddGridY - 1})};
+                for (std::uint32_t s = 0; s < detail::kEngramAddStreams; ++s) {
+                    ranges.emplace_back(p.reducer_cores[s], p.reducer_cores[s]);
+                }
+                all_crs = CoreRangeSet(std::move(ranges));
+            }
 
             constexpr std::uint32_t cb_key = tt::CBIndex::c_0;
             constexpr std::uint32_t cb_streams = tt::CBIndex::c_1;
@@ -161,6 +170,7 @@ struct EngramAddDeviceOperation {
             constexpr std::uint32_t cb_live_scratch = tt::CBIndex::c_19;
             constexpr std::uint32_t cb_live_brisc = tt::CBIndex::c_20;
             constexpr std::uint32_t cb_ncrisc_scratch = tt::CBIndex::c_21;
+            constexpr std::uint32_t cb_streams_alt = tt::CBIndex::c_22;
 
             constexpr std::uint32_t sem_partials = 0;
             constexpr std::uint32_t sem_scales = 1;
@@ -173,7 +183,7 @@ struct EngramAddDeviceOperation {
             auto add_cb = [&](std::uint32_t idx, tt::DataFormat fmt, std::uint32_t total_bytes, std::uint32_t page) {
                 desc.cbs.push_back(CBDescriptor{
                     .total_size = total_bytes,
-                    .core_ranges = worker_crs,
+                    .core_ranges = all_crs,
                     .format_descriptors = {{CBFormatDescriptor{
                         .buffer_index = static_cast<std::uint8_t>(idx),
                         .data_format = fmt,
@@ -184,9 +194,12 @@ struct EngramAddDeviceOperation {
                 });
             };
 
-            add_cb(cb_key, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
+            add_cb(cb_key, tt::DataFormat::Float32, p.stream_cb_slots * tw * fp32_tile, fp32_tile);
             add_cb(cb_streams, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
-            add_cb(cb_val, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
+            if (p.stream_cb_slots == 2U) {
+                add_cb(cb_streams_alt, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
+            }
+            add_cb(cb_val, tt::DataFormat::Float32, p.stream_cb_slots * tw * fp32_tile, fp32_tile);
             add_cb(cb_wk, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
             add_cb(cb_wq, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
             add_cb(cb_wc, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
@@ -199,10 +212,10 @@ struct EngramAddDeviceOperation {
             add_cb(cb_gate, tt::DataFormat::Float32, fp32_tile, fp32_tile);
             add_cb(cb_scale_n, tt::DataFormat::Float32, fp32_tile, fp32_tile);
             add_cb(cb_gated, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
-            add_cb(cb_n, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
+            add_cb(cb_n, tt::DataFormat::Float32, p.cb_n_slots * tw * fp32_tile, fp32_tile);
             add_cb(cb_c_init, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
             add_cb(cb_tap, tt::DataFormat::Float32, 3U * tw * fp32_tile, fp32_tile);
-            add_cb(cb_out, tt::DataFormat::Float32, tw * fp32_tile, fp32_tile);
+            add_cb(cb_out, tt::DataFormat::Float32, p.stream_cb_slots * tw * fp32_tile, fp32_tile);
             if (has_live) {
                 add_cb(cb_live_scratch, tt::DataFormat::RawUInt32, 64U, 64U);
                 add_cb(cb_live_brisc, tt::DataFormat::RawUInt32, 64U, 64U);
@@ -210,11 +223,10 @@ struct EngramAddDeviceOperation {
             add_cb(cb_ncrisc_scratch, tt::DataFormat::RawUInt32, p.ncrisc_scratch_bytes, p.ncrisc_scratch_bytes);
 
             desc.semaphores.push_back(
-                SemaphoreDescriptor{.id = sem_partials, .core_ranges = worker_crs, .initial_value = 0});
+                SemaphoreDescriptor{.id = sem_partials, .core_ranges = all_crs, .initial_value = 0});
             desc.semaphores.push_back(
-                SemaphoreDescriptor{.id = sem_scales, .core_ranges = worker_crs, .initial_value = 0});
-            desc.semaphores.push_back(
-                SemaphoreDescriptor{.id = sem_one, .core_ranges = worker_crs, .initial_value = 1});
+                SemaphoreDescriptor{.id = sem_scales, .core_ranges = all_crs, .initial_value = 0});
+            desc.semaphores.push_back(SemaphoreDescriptor{.id = sem_one, .core_ranges = all_crs, .initial_value = 1});
 
             const Buffer& fallback_buf = *args.key.buffer();
 
@@ -222,7 +234,7 @@ struct EngramAddDeviceOperation {
             KernelDescriptor reader;
             reader.kernel_source = engram_add_kernels::reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            reader.core_ranges = worker_crs;
+            reader.core_ranges = all_crs;
             reader.compile_time_args = {
                 cb_key,
                 cb_streams,
@@ -253,13 +265,17 @@ struct EngramAddDeviceOperation {
                 live_is_dram ? 1U : 0U,
                 sem_partials,
                 sem_scales,
-                p.n_prev_off,
+                p.zero_slab_off,
                 p.hist_tmp_off,
                 p.tap_src_off,
                 p.write_tbl_off,
                 p.raw_tbl_off,
                 p.hist_write_data_off,
                 p.hist_write_slot_off,
+                cb_streams_alt,
+                p.stream_cb_slots == 2U ? 1U : 0U,
+                p.dedicated_reducers ? 1U : 0U,
+                attrs.zero_centred ? 1U : 0U,
             };
             TensorAccessorArgs(*args.key.buffer()).append_to(reader.compile_time_args);
             TensorAccessorArgs(*args.streams.buffer()).append_to(reader.compile_time_args);
@@ -284,7 +300,7 @@ struct EngramAddDeviceOperation {
             KernelDescriptor writer;
             writer.kernel_source = engram_add_kernels::writer;
             writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            writer.core_ranges = worker_crs;
+            writer.core_ranges = all_crs;
             writer.compile_time_args = {
                 cb_part,
                 cb_recv,
@@ -298,6 +314,8 @@ struct EngramAddDeviceOperation {
                 sem_partials,
                 sem_scales,
                 sem_one,
+                p.stream_cb_slots == 2U ? 1U : 0U,
+                p.dedicated_reducers ? 1U : 0U,
             };
             TensorAccessorArgs(*args.streams.buffer()).append_to(writer.compile_time_args);
             TensorAccessorArgs(has_live ? *args.live_rows_table->buffer() : fallback_buf)
@@ -310,7 +328,7 @@ struct EngramAddDeviceOperation {
             KernelDescriptor compute;
             compute.kernel_source = engram_add_kernels::compute;
             compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            compute.core_ranges = worker_crs;
+            compute.core_ranges = all_crs;
             compute.compile_time_args = {
                 cb_key,
                 cb_streams,
@@ -336,6 +354,8 @@ struct EngramAddDeviceOperation {
                 std::bit_cast<std::uint32_t>(inv_w),
                 std::bit_cast<std::uint32_t>(inv_sqrt_w),
                 has_live ? 1U : 0U,
+                p.stream_cb_slots == 2U ? 1U : 0U,
+                cb_streams_alt,
             };
             ComputeConfigDescriptor cc{
                 .math_fidelity = MathFidelity::HiFi4,
@@ -347,6 +367,7 @@ struct EngramAddDeviceOperation {
             for (const std::uint32_t cb :
                  {cb_key,
                   cb_streams,
+                  cb_streams_alt,
                   cb_val,
                   cb_wk,
                   cb_wq,
@@ -403,7 +424,8 @@ struct EngramAddDeviceOperation {
                          args.write.buffer(),
                          opt_buf(args.live_rows_table),
                          s,
-                         c});
+                         c,
+                         0U});
 
                     writer.emplace_runtime_args(
                         core,
@@ -413,9 +435,51 @@ struct EngramAddDeviceOperation {
                          c,
                          reducer_xy[s],
                          mcast_start_xy[s],
-                         mcast_end_xy[s]});
+                         mcast_end_xy[s],
+                         0U});
 
-                    compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{c == 0 ? 1U : 0U});
+                    const std::uint32_t compute_role = (!p.dedicated_reducers && c == 0) ? 1U : 0U;
+                    compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{compute_role});
+                }
+            }
+
+            if (p.dedicated_reducers) {
+                for (std::uint32_t s = 0; s < detail::kEngramAddStreams; ++s) {
+                    const CoreCoord core = p.reducer_cores[s];
+                    reader.emplace_runtime_args(
+                        core,
+                        {args.key.buffer(),
+                         args.streams.buffer(),
+                         args.value.buffer(),
+                         args.norm_key_w.buffer(),
+                         args.norm_query_w.buffer(),
+                         args.norm_conv_w.buffer(),
+                         args.conv_w.buffer(),
+                         args.history.buffer(),
+                         args.tap0.buffer(),
+                         args.tap1.buffer(),
+                         args.tap2.buffer(),
+                         args.hist0.buffer(),
+                         args.hist1.buffer(),
+                         args.hist2.buffer(),
+                         args.write.buffer(),
+                         opt_buf(args.live_rows_table),
+                         s,
+                         0U,
+                         1U});
+
+                    writer.emplace_runtime_args(
+                        core,
+                        {args.streams.buffer(),
+                         opt_buf(args.live_rows_table),
+                         s,
+                         0U,
+                         reducer_xy[s],
+                         mcast_start_xy[s],
+                         mcast_end_xy[s],
+                         1U});
+
+                    compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{2U});
                 }
             }
 

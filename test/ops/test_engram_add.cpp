@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -65,6 +67,18 @@ std::vector<float> make_random_floats(std::size_t n, std::uint32_t seed, float s
     std::vector<float> v(n);
     for (float& x : v) {
         x = dist(rng);
+    }
+    return v;
+}
+
+// Deterministic fast synthetic inputs for large R (avoids slow std::normal_distribution over 33M floats).
+std::vector<float> make_fast_floats(std::size_t n, std::uint32_t seed) {
+    std::vector<float> v(n);
+    std::uint32_t x = seed;
+    for (std::size_t i = 0; i < n; ++i) {
+        x = (x * 1664525U) + 1013904223U;
+        const int s = static_cast<int>((x >> 16U) & 0x7FFU) - 1024;
+        v[i] = static_cast<float>(s) * (1.0f / 2048.0f);
     }
     return v;
 }
@@ -215,7 +229,9 @@ TEST_SUITE("host") {
         CHECK(p32.num_workers == 64);
         CHECK(p32.worker_cores.size() == 64);
         CHECK(p32.cb_bytes <= dev.l1_available_bytes);
-        CHECK(p32.n_prev_off == 0);
+        CHECK(p32.cb_n_slots == 1);
+        CHECK(p32.stream_cb_slots == 1);
+        CHECK(p32.zero_slab_off == 0);
         CHECK((p32.hist_tmp_off % 64) == 0);
         CHECK((p32.tap_src_off % 64) == 0);
         CHECK((p32.write_tbl_off % 64) == 0);
@@ -230,12 +246,23 @@ TEST_SUITE("host") {
 
         const auto p64 = detail::plan_engram_add(dev, 64, 36);
         CHECK(p64.num_tile_rows == 2);
-        CHECK(p64.hist_tmp_off == 4 * 4096);
+        CHECK(p64.cb_n_slots == 2);
+        CHECK(p64.stream_cb_slots == 2);
+        CHECK(p64.dedicated_reducers);
+        CHECK(p64.hist_tmp_off == 1024);
         CHECK(p64.cb_bytes <= dev.l1_available_bytes);
 
         const auto p2048 = detail::plan_engram_add(dev, 2048, 384);
         CHECK(p2048.num_tile_rows == 64);
         CHECK(p2048.cb_bytes <= dev.l1_available_bytes);
+
+        const auto p4096 = detail::plan_engram_add(dev, 4096, 384);
+        CHECK(p4096.num_tile_rows == 128);
+        CHECK(p4096.cb_bytes <= dev.l1_available_bytes);
+
+        const auto p4096_large_h = detail::plan_engram_add(dev, 4096, 1024);
+        CHECK(p4096_large_h.num_tile_rows == 128);
+        CHECK(p4096_large_h.cb_bytes <= dev.l1_available_bytes);
     }
 
     TEST_CASE("plan_engram_add: rejects invalid grid, eps, R, H_total, and L1 overflow") {
@@ -475,6 +502,36 @@ double rel_l2_f32(const std::vector<float>& a, const std::vector<float>& b, std:
     return std::sqrt(err2 / ref2);
 }
 
+void check_bitwise_equal(
+    const std::vector<float>& actual, const std::vector<float>& expected, std::size_t count, std::string_view what) {
+    if (std::memcmp(actual.data(), expected.data(), count * sizeof(float)) == 0) {
+        CHECK(true);
+        return;
+    }
+    std::size_t first_idx = count;
+    std::uint32_t a_bits = 0;
+    std::uint32_t e_bits = 0;
+    std::size_t mismatches = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto ab = std::bit_cast<std::uint32_t>(actual[i]);
+        const auto eb = std::bit_cast<std::uint32_t>(expected[i]);
+        if (ab != eb) {
+            if (first_idx == count) {
+                first_idx = i;
+                a_bits = ab;
+                e_bits = eb;
+            }
+            ++mismatches;
+        }
+    }
+    CAPTURE(what);
+    CAPTURE(first_idx);
+    CAPTURE(mismatches);
+    CAPTURE(a_bits);
+    CAPTURE(e_bits);
+    CHECK(a_bits == e_bits);
+}
+
 // Unfused composite device chain matching src/model/dense/engram_add.cpp:124-177.
 void run_unfused_engram_add(
     ttnn::MeshDevice& dev,
@@ -708,38 +765,6 @@ TEST_SUITE("device") {
         constexpr int kSets = 2;
         constexpr int kSlots = 12;
         constexpr std::uint32_t H = kSets * kSlots;
-
-        auto check_bitwise_equal = [](const std::vector<float>& actual,
-                                      const std::vector<float>& expected,
-                                      std::size_t count,
-                                      std::string_view what) {
-            if (std::memcmp(actual.data(), expected.data(), count * sizeof(float)) == 0) {
-                CHECK(true);
-                return;
-            }
-            std::size_t first_idx = count;
-            std::uint32_t a_bits = 0;
-            std::uint32_t e_bits = 0;
-            std::size_t mismatches = 0;
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto ab = std::bit_cast<std::uint32_t>(actual[i]);
-                const auto eb = std::bit_cast<std::uint32_t>(expected[i]);
-                if (ab != eb) {
-                    if (first_idx == count) {
-                        first_idx = i;
-                        a_bits = ab;
-                        e_bits = eb;
-                    }
-                    ++mismatches;
-                }
-            }
-            CAPTURE(what);
-            CAPTURE(first_idx);
-            CAPTURE(mismatches);
-            CAPTURE(a_bits);
-            CAPTURE(e_bits);
-            CHECK(a_bits == e_bits);
-        };
 
         struct ParityVariant {
             bool zero_centred;
@@ -1346,5 +1371,187 @@ TEST_SUITE("device") {
         const Tensor lr_bad = upload_u32(dev, {1U, 2U});
         check_throws_naming(
             [&] { engram_add(key, val, str, nw, nw, nw, cw, hist, tables, {}, lr_bad); }, "live_rows_table");
+    }
+
+    TEST_CASE("parity: R=2048 and R=4096 prefill bitwise equality vs live_fast and cross-tile-row accuracy") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t R32 = 32;
+        constexpr std::uint32_t R2048 = 2048;
+        constexpr std::uint32_t R4096 = 4096;
+        constexpr int kSets = 2;
+        constexpr int kSlots = 12;
+        constexpr std::uint32_t H = kSets * kSlots;
+
+        const auto wk_h = quantize_bf16(make_random_floats(kWide, 10001, 0.1f));
+        const auto wq_h = quantize_bf16(make_random_floats(kWide, 10002, 0.1f));
+        const auto wc_h = quantize_bf16(make_random_floats(kWide, 10003, 0.1f));
+        const auto cw_h = quantize_bf16(make_random_floats(kTaps * kWide, 10004, 0.2f));
+        const auto hist_h = make_random_floats(H * kWide, 10005, 0.3f);
+
+        const Tensor wk_d = upload_tile(dev, wk_h, 1, kWide, DataType::BFLOAT16);
+        const Tensor wq_d = upload_tile(dev, wq_h, 1, kWide, DataType::BFLOAT16);
+        const Tensor wc_d = upload_tile(dev, wc_h, 1, kWide, DataType::BFLOAT16);
+        const Tensor cw_d = upload_tile(dev, cw_h, kTaps, kWide, DataType::BFLOAT16);
+
+        const auto key_4096 = make_fast_floats(std::size_t{R4096} * kWide, 11001U);
+        const auto val_4096 = make_fast_floats(std::size_t{R4096} * kWidth, 11002U);
+        const auto str_4096 = make_fast_floats(std::size_t{R4096} * kWide, 11003U);
+
+        // 1. Baseline: R=32 live_fast (M_live=4) starting at pos 15.
+        const std::vector<float> key_32(key_4096.begin(), key_4096.begin() + static_cast<std::ptrdiff_t>(R32 * kWide));
+        const std::vector<float> val_32(val_4096.begin(), val_4096.begin() + static_cast<std::ptrdiff_t>(R32 * kWidth));
+        const std::vector<float> str_32(str_4096.begin(), str_4096.begin() + static_cast<std::ptrdiff_t>(R32 * kWide));
+        const std::vector<int> tokens_4(4, 1);
+        ttiom::dense::Step step_4;
+        step_4.tokens = tokens_4;
+        step_4.start_pos = 15;
+        const auto ht_32 =
+            from_engram_tables(ttiom::models::qwen4::engram_tables(step_4, static_cast<int>(R32), kSets, kSlots));
+        Tensor str_fast = upload_tile(dev, str_32, R32, kWide);
+        Tensor hist_fast = upload_rm_f32(dev, hist_h, H, kWide);
+        engram_add(
+            upload_tile(dev, key_32, R32, kWide),
+            upload_tile(dev, val_32, R32, kWidth),
+            str_fast,
+            wk_d,
+            wq_d,
+            wc_d,
+            cw_d,
+            hist_fast,
+            upload_tables(dev, ht_32),
+            {},
+            upload_u32(dev, {4U}));
+        const auto str_fast_h = read_tile_f32(str_fast);
+
+        // 2. R=2048 full chunk (all 2048 tokens active, starting at pos 15).
+        const std::vector<float> key_2048(
+            key_4096.begin(), key_4096.begin() + static_cast<std::ptrdiff_t>(std::size_t{R2048} * kWide));
+        const std::vector<float> val_2048(
+            val_4096.begin(), val_4096.begin() + static_cast<std::ptrdiff_t>(std::size_t{R2048} * kWidth));
+        const std::vector<float> str_2048(
+            str_4096.begin(), str_4096.begin() + static_cast<std::ptrdiff_t>(std::size_t{R2048} * kWide));
+        const std::vector<int> tokens_2048(R2048, 1);
+        ttiom::dense::Step step_2048;
+        step_2048.tokens = tokens_2048;
+        step_2048.start_pos = 15;
+        const auto ht_2048 =
+            from_engram_tables(ttiom::models::qwen4::engram_tables(step_2048, static_cast<int>(R2048), kSets, kSlots));
+        Tensor str_2048_d = upload_tile(dev, str_2048, R2048, kWide);
+        Tensor hist_2048_d = upload_rm_f32(dev, hist_h, H, kWide);
+        engram_add(
+            upload_tile(dev, key_2048, R2048, kWide),
+            upload_tile(dev, val_2048, R2048, kWidth),
+            str_2048_d,
+            wk_d,
+            wq_d,
+            wc_d,
+            cw_d,
+            hist_2048_d,
+            upload_tables(dev, ht_2048),
+            {},
+            std::nullopt);
+        const auto str_2048_h = read_tile_f32(str_2048_d);
+        const auto hist_2048_h = read_rm_f32(hist_2048_d);
+
+        // Rows 0..3 must be bitwise identical to R=32 live_fast (M_live=4).
+        check_bitwise_equal(str_2048_h, str_fast_h, 4U * kWide, "streams R=2048 rows 0..3 vs live_fast");
+
+        // All 2048 rows + final history must match FP64 reference within 1e-5.
+        std::vector<double> str_2048_ref(str_2048.begin(), str_2048.end());
+        std::vector<double> hist_2048_ref(hist_h.begin(), hist_h.end());
+        engram_add_fp64_ref(
+            R2048, H, key_2048, val_2048, str_2048_ref, wk_h, wq_h, wc_h, cw_h, hist_2048_ref, ht_2048, {}, R2048);
+        CHECK(rel_l2_f64(str_2048_h, str_2048_ref, str_2048_ref.size()) <= 1e-5);
+        CHECK(rel_l2_f64(hist_2048_h, hist_2048_ref, hist_2048_ref.size()) <= 1e-5);
+
+        // 3. R=4096 full chunk (all 4096 tokens active, starting at pos 15).
+        const std::vector<int> tokens_4096(R4096, 1);
+        ttiom::dense::Step step_4096;
+        step_4096.tokens = tokens_4096;
+        step_4096.start_pos = 15;
+        const auto ht_4096 =
+            from_engram_tables(ttiom::models::qwen4::engram_tables(step_4096, static_cast<int>(R4096), kSets, kSlots));
+        Tensor str_4096_d = upload_tile(dev, str_4096, R4096, kWide);
+        Tensor hist_4096_d = upload_rm_f32(dev, hist_h, H, kWide);
+        engram_add(
+            upload_tile(dev, key_4096, R4096, kWide),
+            upload_tile(dev, val_4096, R4096, kWidth),
+            str_4096_d,
+            wk_d,
+            wq_d,
+            wc_d,
+            cw_d,
+            hist_4096_d,
+            upload_tables(dev, ht_4096),
+            {},
+            std::nullopt);
+        const auto str_4096_h = read_tile_f32(str_4096_d);
+
+        // First 2048 rows of R=4096 must be bitwise identical to R=2048 (and rows 0..3 to live_fast).
+        check_bitwise_equal(str_4096_h, str_2048_h, std::size_t{R2048} * kWide, "streams R=4096 vs R=2048");
+        check_bitwise_equal(str_4096_h, str_fast_h, 4U * kWide, "streams R=4096 rows 0..3 vs live_fast");
+    }
+}
+
+TEST_SUITE("bench") {
+    TEST_CASE("bench: R=2048 prefill and R=32 decode M_live=1,4 steady-state latency") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr int kSets = 4;
+        constexpr int kSlots = 12;
+        constexpr std::uint32_t H = kSets * kSlots;
+
+        const auto wk_h = quantize_bf16(make_random_floats(kWide, 12001, 0.1f));
+        const auto wq_h = quantize_bf16(make_random_floats(kWide, 12002, 0.1f));
+        const auto wc_h = quantize_bf16(make_random_floats(kWide, 12003, 0.1f));
+        const auto cw_h = quantize_bf16(make_random_floats(kTaps * kWide, 12004, 0.2f));
+        const auto hist_h = make_random_floats(H * kWide, 12005, 0.3f);
+
+        const Tensor wk_d = upload_tile(dev, wk_h, 1, kWide, DataType::BFLOAT16);
+        const Tensor wq_d = upload_tile(dev, wq_h, 1, kWide, DataType::BFLOAT16);
+        const Tensor wc_d = upload_tile(dev, wc_h, 1, kWide, DataType::BFLOAT16);
+        const Tensor cw_d = upload_tile(dev, cw_h, kTaps, kWide, DataType::BFLOAT16);
+        Tensor hist_d = upload_rm_f32(dev, hist_h, H, kWide);
+
+        auto bench_case =
+            [&](const char* label, std::uint32_t R, std::optional<std::uint32_t> m_live, int warmup, int iters) {
+                const std::vector<float> key_h(std::size_t{R} * kWide, 0.125f);
+                const std::vector<float> val_h(std::size_t{R} * kWidth, 0.25f);
+                const std::vector<float> str_h(std::size_t{R} * kWide, 0.5f);
+
+                const std::uint32_t n_tok = m_live.value_or(R);
+                const std::vector<int> tokens(n_tok, 1);
+                ttiom::dense::Step step;
+                step.tokens = tokens;
+                step.start_pos = 15;
+                const auto ht =
+                    from_engram_tables(ttiom::models::qwen4::engram_tables(step, static_cast<int>(R), kSets, kSlots));
+
+                const Tensor key_d = upload_tile(dev, key_h, R, kWide);
+                const Tensor val_d = upload_tile(dev, val_h, R, kWidth);
+                Tensor str_d = upload_tile(dev, str_h, R, kWide);
+                const EngramAddTables tables_d = upload_tables(dev, ht);
+                const std::optional<Tensor> live_d =
+                    m_live.has_value() ? std::optional<Tensor>(upload_u32(dev, {*m_live})) : std::nullopt;
+
+                for (int i = 0; i < warmup; ++i) {
+                    engram_add(key_d, val_d, str_d, wk_d, wq_d, wc_d, cw_d, hist_d, tables_d, {}, live_d);
+                }
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) {
+                    engram_add(key_d, val_d, str_d, wk_d, wq_d, wc_d, cw_d, hist_d, tables_d, {}, live_d);
+                }
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                std::printf("engram_add bench %-20s: %.3f ms/call (%d iters)\n", label, ms, iters);
+                std::fflush(stdout);
+                CHECK(ms > 0.0);
+            };
+
+        bench_case("R=2048 prefill", 2048U, std::nullopt, 3, 20);
+        bench_case("R=32 live_fast M=1", 32U, 1U, 10, 100);
+        bench_case("R=32 live_fast M=4", 32U, 4U, 10, 100);
     }
 }

@@ -15,7 +15,11 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
+#include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
+#include <ttnn/operations/data_movement/transpose/transpose.hpp>
+#include <ttnn/operations/data_movement/untilize_with_unpadding/untilize_with_unpadding.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
@@ -25,6 +29,7 @@
 #include "dense/tensor_helpers.hpp"
 #include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_chunk_read.hpp"
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_read.hpp"
 #include "ttiom/ops/gr_site_deferred.hpp"
@@ -129,15 +134,8 @@ struct GrScratch {
     ttnn::Tensor quarter;           // [R, 128] fp32: the pre-mix, 1 / 4 at columns 32s
 };
 
-const ttnn::Tensor* fused_chunk_gr_xn(const Stage* stage);
-
 std::shared_ptr<GrScratch> make_gr_scratch(
-    StageEnv& env,
-    ttnn::DataType act_dtype,
-    const WeightMatmul& down,
-    bool has_post,
-    bool reuse_in_as_g,
-    const ttnn::Tensor* shared_xn) {
+    StageEnv& env, ttnn::DataType act_dtype, const WeightMatmul& down, bool has_post, bool reuse_in_as_g) {
     const int streams = env.args.hc_count * env.args.hidden_size, lowrank = env.args.hc_lowrank;
     const int logical_di = lowrank + kInjectWidth;
     const int di_width = has_post ? static_cast<int>(down.width(logical_di)) : logical_di;
@@ -146,7 +144,7 @@ std::shared_ptr<GrScratch> make_gr_scratch(
         columns.push_back(s * dense::kColumnPitch);
     }
     return std::make_shared<GrScratch>(GrScratch{
-        .xn = shared_xn != nullptr ? *shared_xn : zeros(env, streams, act_dtype),
+        .xn = zeros(env, streams, act_dtype),
         .di = zeros(env, di_width, ttnn::DataType::FLOAT32),
         .di_unpadded = (has_post && di_width > logical_di)
                            ? std::optional<ttnn::Tensor>(zeros(env, logical_di, ttnn::DataType::FLOAT32))
@@ -184,18 +182,11 @@ public:
                         s_->di = zeros(env, static_cast<int>(need_di), ttnn::DataType::FLOAT32);
                     }
                 }
-            } else if (const ttnn::Tensor* shared_xn = fused_chunk_gr_xn(spec_.share); shared_xn != nullptr) {
-                const auto streams = static_cast<std::uint32_t>(env.args.hc_count * env.args.hidden_size);
-                const ttnn::Shape want({1, 1, static_cast<std::uint32_t>(env.R), streams});
-                if (shared_xn->dtype() != act_dtype_ || shared_xn->logical_shape() != want) {
-                    throw std::invalid_argument("qwen4 gr: shared fused chunk GR xn has incompatible dtype or shape");
-                }
-                s_ = make_gr_scratch(env, act_dtype_, down_, spec_.post != nullptr, spec_.reuse_in_as_g, shared_xn);
             } else {
                 throw std::invalid_argument("qwen4 gr: a read shares the scratch of a stage that is no GR read");
             }
         } else {
-            s_ = make_gr_scratch(env, act_dtype_, down_, spec_.post != nullptr, spec_.reuse_in_as_g, nullptr);
+            s_ = make_gr_scratch(env, act_dtype_, down_, spec_.post != nullptr, spec_.reuse_in_as_g);
         }
         if (!s_->g && spec_.in.dtype() != ttnn::DataType::FLOAT32) {
             throw std::invalid_argument("qwen4 gr: reuse_in_as_g requires fp32 input tensor");
@@ -1196,23 +1187,34 @@ private:
     std::shared_ptr<FusedGrScratch> s_;
 };
 
-// Shared scratch at chunk shape R > 32 under gr_fused (single-call multi-row gr_down + gr_up_mix).
+// Bit-exact FP32 scatter of [1, 1, R, 32] TILE columns 0..3 into [1, 1, R, 128] TILE columns 0, 32, 64, 96
+// (zeros elsewhere), writing in-place into `out`'s buffer.
+// Transpose -> untilize 4 rows -> 0-op page_view [4,1,1,R] -> tilize_with_zero_padding [4,1,32,R] -> 0-op page_view
+// [1,1,128,R] -> transpose [1,1,R,128] -> copy into `out`; all small intermediates (32 KiB .. 1 MiB at R=2048) stay in
+// L1.
+void scatter_chunk_post_fp32(const ttnn::Tensor& post_all, ttnn::Tensor& out) {
+    const std::uint32_t R = post_all.logical_shape()[-2];
+    const auto streams = static_cast<std::uint32_t>(kStreams);
+    const ttnn::Tensor post_t = ttnn::transpose(post_all, -2, -1, ttnn::L1_MEMORY_CONFIG);
+    const ttnn::Tensor compact =
+        ttnn::untilize_with_unpadding(post_t, ttnn::Shape({0, 0, streams - 1U, R - 1U}), ttnn::L1_MEMORY_CONFIG);
+    const ttnn::Tensor batched = dense::page_view(compact, ttnn::Shape({streams, 1, 1, R}), 0, ttnn::Layout::ROW_MAJOR);
+    const ttnn::Tensor tiled = ttnn::tilize_with_zero_padding(batched, ttnn::L1_MEMORY_CONFIG);
+    const ttnn::Tensor wide_t =
+        dense::page_view(tiled, ttnn::Shape({1, 1, static_cast<std::uint32_t>(kInjectWidth), R}));
+    const ttnn::Tensor wide = ttnn::transpose(wide_t, -2, -1, ttnn::L1_MEMORY_CONFIG);
+    ttnn::copy(wide, out);
+}
+
+// Shared scratch at chunk shape R > 32 under gr_fused (single-call ops::gr_chunk_read, no xn/act in DRAM).
 struct FusedChunkGrScratch {
-    ttnn::Tensor xn;            // [1, 1, R, 8192] FP32 TILE, DRAM interleaved
-    ttnn::Tensor act;           // [1, 1, R, 256] FP32 TILE, DRAM interleaved
-    ttnn::Tensor post_all;      // [1, 1, R, 32] FP32 TILE, DRAM interleaved
-    ttnn::Tensor scatter_post;  // [1, 1, 32, 128] BF16 TILE, DRAM interleaved
-    ExactSelectScratch scatter_sc;
+    ttnn::Tensor post_all;  // [1, 1, R, 32] FP32 TILE, DRAM interleaved
 };
 
 class FusedChunkGrRead final : public Stage {
 public:
     FusedChunkGrRead(StageEnv& env, GrReadSpec spec) :
-        env_(env),
-        spec_(std::move(spec)),
-        eps_(static_cast<float>(env.args.rms_norm_eps)),
-        group_(static_cast<std::uint32_t>(env.args.hidden_size)),
-        compute_(dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4)) {
+        env_(env), spec_(std::move(spec)), eps_(static_cast<float>(env.args.rms_norm_eps)) {
         if (env.R <= 0 || env.R % 32 != 0) {
             throw std::invalid_argument("qwen4 gr: fused chunk read requires R > 0 divisible by 32");
         }
@@ -1224,19 +1226,10 @@ public:
             }
             s_ = other->s_;
         } else {
-            const auto streams = static_cast<std::uint32_t>(env.args.hc_count * env.args.hidden_size);
-            const auto lowrank = static_cast<std::uint32_t>(env.args.hc_lowrank);
-            s_ = std::make_shared<FusedChunkGrScratch>(FusedChunkGrScratch{
-                .xn = zeros(env, static_cast<int>(streams), ttnn::DataType::FLOAT32),
-                .act = zeros(env, static_cast<int>(lowrank), ttnn::DataType::FLOAT32),
-                .post_all = zeros(env, 32, ttnn::DataType::FLOAT32),
-                .scatter_post = make_scatter_post(env),
-                .scatter_sc = make_exact_select_scratch(
-                    env, static_cast<std::uint32_t>(env.R), 32U, static_cast<std::uint32_t>(kInjectWidth))});
+            s_ = std::make_shared<FusedChunkGrScratch>(
+                FusedChunkGrScratch{.post_all = zeros(env, 32, ttnn::DataType::FLOAT32)});
         }
     }
-
-    const ttnn::Tensor& xn() const { return s_->xn; }
 
     void run(int layer) override {
         FusedChunkGrScratch& s = *s_;
@@ -1250,39 +1243,31 @@ public:
         const bool has_post = spec_.post != nullptr;
         const bool points_on = env_.gr_points_active();
 
-        const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, down_name()));
-        const dense::MatrixPlan& up_plan =
-            env_.dense_plan(gr_internal_name(layer, spec_.top, spec_.weights + "input_mix_weight_up.weight"));
-
-        ops::block_norm(spec_.in, norm_w, eps_, s.xn, group_, true);
-        ops::gr_down(
-            s.xn,
-            down_w,
-            s.act,
-            has_post ? std::optional<ttnn::Tensor>(s.post_all) : std::nullopt,
-            ops::GrDownConfig{
-                .emit_inject = has_post,
-                .fidelity = gr_plan_fidelity(down_plan),
-                .weight_format = gr_plan_format(down_plan)},
-            std::nullopt,
-            down_q8.scales);
+        const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, dn));
+        const dense::MatrixPlan& up_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, un));
 
         // Emit BF16+FP32 directly when point capture/override is off; keep FP32 -> point -> typecast when active.
         const bool fuse_bf16 = !points_on && spec_.x != nullptr;
-        ops::gr_up_mix(
-            s.act,
-            s.xn,
+        ops::gr_chunk_read(
+            spec_.in,
+            norm_w,
+            down_w,
             up_w,
+            has_post ? std::optional<ttnn::Tensor>(s.post_all) : std::nullopt,
             fuse_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt,
             spec_.x32,
-            std::nullopt,
-            ops::GrUpMixConfig{
+            ops::GrChunkReadConfig{
+                .eps = eps_,
+                .zero_centred = true,
+                .emit_inject = has_post,
                 .emit_bf16 = fuse_bf16,
                 .emit_fp32 = true,
-                .mirror_dram = false,
-                .fidelity = gr_plan_fidelity(up_plan),
-                .weight_format = gr_plan_format(up_plan)},
-            std::nullopt,
+                // Use HiFi4: gr_chunk_read is DRAM-bound (~1 ms/chunk delta vs HiFi2) and HiFi2 exhibits
+                // long-context drift on C3-GPTQ-v1 BFP8_b GR weights.
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                .down_weight_format = gr_plan_format(down_plan),
+                .up_weight_format = gr_plan_format(up_plan)},
+            down_q8.scales,
             up_q8.scales);
 
         if (points_on) {
@@ -1292,7 +1277,7 @@ public:
             }
         }
         if (has_post) {
-            exact_fp32_select(s.post_all, s.scatter_post, *spec_.post, s.scatter_sc, compute_);
+            scatter_chunk_post_fp32(s.post_all, *spec_.post);
             env_.point(spec_.points + ".post", layer, *spec_.post, post_map());
         }
     }
@@ -1311,15 +1296,8 @@ private:
     StageEnv& env_;
     GrReadSpec spec_;
     float eps_;
-    std::uint32_t group_;
-    ttnn::ComputeKernelConfig compute_;
     std::shared_ptr<FusedChunkGrScratch> s_;
 };
-
-const ttnn::Tensor* fused_chunk_gr_xn(const Stage* stage) {
-    const auto* fused = dynamic_cast<const FusedChunkGrRead*>(stage);
-    return fused != nullptr ? &fused->xn() : nullptr;
-}
 
 }  // namespace
 

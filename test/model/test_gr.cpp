@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -53,6 +54,7 @@
 #include "ttiom/dense/memory_report.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_chunk_read.hpp"
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/row_write.hpp"
@@ -696,7 +698,7 @@ TEST_CASE("gr_pack_288: in-place 288-col pack, exact bitwise gr_down/gr_up_mix, 
     }
 }
 
-TEST_CASE("gr_read: unfused GrRead shares FusedChunkGrRead xn and reuses in as g") {
+TEST_CASE("gr_read: FusedChunkGrRead drops xn/act scratch and shares scratch; GrRead reuses in as g") {
     constexpr int kR = 64;
     constexpr std::uint32_t kK = 8192U;
     constexpr std::uint32_t kHidden = 2048U;
@@ -742,12 +744,50 @@ TEST_CASE("gr_read: unfused GrRead shares FusedChunkGrRead xn and reuses in as g
             &dev);
     };
 
+    // 1. FusedChunkGrRead must allocate only post_all (8 KiB at R=64; no xn, act, scatter_post, or scatter_sc),
+    //    and sharing allocates 0 extra DRAM.
+    ttnn::Tensor in_fused = make_in();
+    ttnn::Tensor x_fused = make_zeros(kHidden, ttnn::DataType::BFLOAT16);
+    ttnn::Tensor x32_fused = make_zeros(kHidden, ttnn::DataType::FLOAT32);
+    ttnn::Tensor post_fused = make_zeros(kPostCols, ttnn::DataType::FLOAT32);
+
+    const auto fused_dram_before = ttiom::test::dense::alloc_totals(dev).dram;
+    auto fused_read = qwen4::make_gr_read(
+        fused_prog->env(),
+        qwen4::GrReadSpec{
+            .points = "attn",
+            .weights = "attn_hyper_connection.",
+            .top = false,
+            .in = in_fused,
+            .x = &x_fused,
+            .x32 = x32_fused,
+            .post = &post_fused,
+            .share = nullptr});
+    const auto fused_dram_after = ttiom::test::dense::alloc_totals(dev).dram;
+    CHECK(fused_dram_after >= fused_dram_before);
+    CHECK(fused_dram_after - fused_dram_before <= 16U * 1024U);
+
+    const auto fused_share_before = ttiom::test::dense::alloc_totals(dev).dram;
+    auto fused_read_shared = qwen4::make_gr_read(
+        fused_prog->env(),
+        qwen4::GrReadSpec{
+            .points = "attn",
+            .weights = "attn_hyper_connection.",
+            .top = false,
+            .in = in_fused,
+            .x = &x_fused,
+            .x32 = x32_fused,
+            .post = &post_fused,
+            .share = fused_read.get()});
+    const auto fused_share_after = ttiom::test::dense::alloc_totals(dev).dram;
+    CHECK(fused_share_after == fused_share_before);
+
+    // 2. Unfused GrRead with reuse_in_as_g=true shares scratch without allocating g (2 MiB).
     ttnn::Tensor in_shared = make_in();
     ttnn::Tensor x_shared = make_zeros(kHidden, ttnn::DataType::BFLOAT16);
     ttnn::Tensor x32_shared = make_zeros(kHidden, ttnn::DataType::FLOAT32);
     ttnn::Tensor post_shared = make_zeros(kPostCols, ttnn::DataType::FLOAT32);
 
-    // Build unfused GrRead sharing FusedChunkGrRead's xn and reusing `in` as `g`.
     const auto dram_before = ttiom::test::dense::alloc_totals(dev).dram;
     auto shared_read = qwen4::make_gr_read(
         unfused_prog->env(),
@@ -759,10 +799,9 @@ TEST_CASE("gr_read: unfused GrRead shares FusedChunkGrRead xn and reuses in as g
             .x = &x_shared,
             .x32 = x32_shared,
             .post = &post_shared,
-            .share = fused_prog->slots().gr_read_attn.get(),
+            .share = unfused_prog->slots().gr_read_attn.get(),
             .reuse_in_as_g = true});
     const auto dram_after = ttiom::test::dense::alloc_totals(dev).dram;
-    // Extra DRAM must exclude both xn (2 MiB) and g (2 MiB), leaving only di/down/act/quarter (~288 KiB).
     CHECK(dram_after >= dram_before);
     CHECK(dram_after - dram_before < kXnBytes);
 
@@ -784,6 +823,7 @@ TEST_CASE("gr_read: unfused GrRead shares FusedChunkGrRead xn and reuses in as g
             .share = nullptr,
             .reuse_in_as_g = false});
 
+    fused_read->run(0);
     shared_read->run(0);
     ref_read->run(0);
 
@@ -811,31 +851,104 @@ TEST_CASE("gr_read: unfused GrRead shares FusedChunkGrRead xn and reuses in as g
         }
         CHECK(mismatches == 0U);
     };
+    const auto check_rel_l2_f32 = [](const ttnn::Tensor& a, const ttnn::Tensor& b, double tol) {
+        const auto va = a.to_vector<float>();
+        const auto vb = b.to_vector<float>();
+        REQUIRE(va.size() == vb.size());
+        double num = 0.0;
+        double den = 0.0;
+        for (std::size_t i = 0; i < va.size(); ++i) {
+            REQUIRE(std::isfinite(va[i]));
+            const double d = static_cast<double>(va[i]) - static_cast<double>(vb[i]);
+            num += d * d;
+            den += static_cast<double>(vb[i]) * static_cast<double>(vb[i]);
+        }
+        CHECK(std::sqrt(num / std::max(den, 1e-30)) <= tol);
+    };
 
     check_bitwise_f32(x32_shared, x32_ref);
     check_bitwise_bf16(x_shared, x_ref);
     check_bitwise_f32(post_shared, post_ref);
+    check_rel_l2_f32(x32_fused, x32_ref, 1e-3);
+    {
+        const auto pf = post_fused.to_vector<float>();
+        const auto pr = post_ref.to_vector<float>();
+        REQUIRE(pf.size() == std::size_t{kR} * kPostCols);
+        REQUIRE(pr.size() == pf.size());
+        double num = 0.0;
+        double den = 0.0;
+        for (int r = 0; r < kR; ++r) {
+            for (int s = 0; s < qwen4::kStreams; ++s) {
+                const std::size_t idx = (static_cast<std::size_t>(r) * kPostCols) + (static_cast<std::size_t>(s) * 32U);
+                REQUIRE(std::isfinite(pf[idx]));
+                const double d = static_cast<double>(pf[idx]) - static_cast<double>(pr[idx]);
+                num += d * d;
+                den += static_cast<double>(pr[idx]) * static_cast<double>(pr[idx]);
+            }
+        }
+        CHECK(std::sqrt(num / std::max(den, 1e-30)) <= 1e-3);
 
-    // Sharing a non-GR stage still throws std::invalid_argument.
+        // Bit-exact scatter check: post_fused columns {0, 32, 64, 96} must match gr_chunk_read's post_all
+        // columns {0, 1, 2, 3} bit-for-bit, with exact 0.0f (+0.0f) in all other columns.
+        ttnn::Tensor direct_post_all = make_zeros(32U, ttnn::DataType::FLOAT32);
+        ttnn::Tensor direct_x32 = make_zeros(kHidden, ttnn::DataType::FLOAT32);
+        const qwen4::StageEnv& fenv = fused_prog->env();
+        ttiom::ops::gr_chunk_read(
+            in_fused,
+            fenv.weight(0, "attn_hyper_connection.hc_norm.weight"),
+            fenv.weight(0, "attn_hyper_connection.down_inject.weight"),
+            fenv.weight(0, "attn_hyper_connection.input_mix_weight_up.weight"),
+            direct_post_all,
+            std::nullopt,
+            direct_x32,
+            ttiom::ops::GrChunkReadConfig{
+                .eps = static_cast<float>(fenv.args.rms_norm_eps),
+                .zero_centred = true,
+                .emit_inject = true,
+                .emit_bf16 = false,
+                .emit_fp32 = true,
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4});
+        const auto pa = direct_post_all.to_vector<float>();
+        REQUIRE(pa.size() == std::size_t{kR} * 32U);
+        std::vector<float> expected_post(std::size_t{kR} * kPostCols, 0.0f);
+        for (int r = 0; r < kR; ++r) {
+            for (int s = 0; s < qwen4::kStreams; ++s) {
+                expected_post[(static_cast<std::size_t>(r) * kPostCols) + (static_cast<std::size_t>(s) * 32U)] =
+                    pa[(static_cast<std::size_t>(r) * 32U) + static_cast<std::size_t>(s)];
+            }
+        }
+        CHECK(std::memcmp(pf.data(), expected_post.data(), expected_post.size() * sizeof(float)) == 0);
+    }
+
+    // Repeated FusedChunkGrRead::run must leak zero DRAM/L1 allocations and write in-place into post_fused's buffer.
+    const std::uint64_t post_fused_addr = post_fused.buffer()->address();
+    ttiom::test::dense::expect_no_allocation(dev, [&] { fused_read->run(0); });
+    CHECK(post_fused.buffer()->address() == post_fused_addr);
+
+    // Sharing a non-GrRead stage (including FusedChunkGrRead) still throws std::invalid_argument.
     struct DummyStage final : qwen4::Stage {
         void run(int) override {}
     };
     DummyStage dummy;
-    CHECK_THROWS_WITH_AS(
-        qwen4::make_gr_read(
-            unfused_prog->env(),
-            qwen4::GrReadSpec{
-                .points = "attn",
-                .weights = "attn_hyper_connection.",
-                .top = false,
-                .in = in_ref,
-                .x = &x_ref,
-                .x32 = x32_ref,
-                .post = &post_ref,
-                .share = &dummy,
-                .reuse_in_as_g = true}),
-        "qwen4 gr: a read shares the scratch of a stage that is no GR read",
-        std::invalid_argument);
+    for (const qwen4::Stage* bad_share :
+         {static_cast<const qwen4::Stage*>(&dummy),
+          static_cast<const qwen4::Stage*>(fused_prog->slots().gr_read_attn.get())}) {
+        CHECK_THROWS_WITH_AS(
+            qwen4::make_gr_read(
+                unfused_prog->env(),
+                qwen4::GrReadSpec{
+                    .points = "attn",
+                    .weights = "attn_hyper_connection.",
+                    .top = false,
+                    .in = in_ref,
+                    .x = &x_ref,
+                    .x32 = x32_ref,
+                    .post = &post_ref,
+                    .share = bad_share,
+                    .reuse_in_as_g = true}),
+            "qwen4 gr: a read shares the scratch of a stage that is no GR read",
+            std::invalid_argument);
+    }
 }
 
 TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision.hc=false fallback, and M_live=1..4") {
