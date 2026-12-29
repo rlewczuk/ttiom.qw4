@@ -288,5 +288,7 @@ TEST_CASE("column_pages: a column range of every tile row, zero past the end") {
         std::vector<std::byte>{b(2), b(255), b(0), b(0), b(12), b(255), b(0), b(0)});
     // A chunk wholly past the end.
     CHECK(ds::column_pages(src, 2, 2, 3, 4, 1) == std::vector<std::byte>(4, std::byte{0}));
+    // A zero-column range returns an empty vector.
+    CHECK(ds::column_pages(src, 2, 2, 3, 0, 0).empty());
     CHECK_THROWS_AS(ds::column_pages(src, 2, 3, 3, 0, 1), std::invalid_argument);
 }

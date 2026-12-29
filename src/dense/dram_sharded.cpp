@@ -234,6 +234,9 @@ std::vector<std::byte> column_pages(
     }
     std::vector<std::byte> out(std::size_t{rows} * count * page);  // zeros
     const std::uint32_t copied = first >= cols ? 0 : std::min(count, cols - first);
+    if (copied == 0) {
+        return out;
+    }
     for (std::uint32_t r = 0; r < rows; ++r) {
         std::memcpy(
             out.data() + (std::size_t{r} * count * page),
