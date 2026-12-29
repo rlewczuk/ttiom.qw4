@@ -42,4 +42,11 @@ void history_read_rows(int set, std::span<std::uint32_t> rows);
 // [R + 3], src [history ‖ qkv], dst conv(L), row_offset 3s: rows[n + j] = j, else skip_row (all of it for n = 0).
 void history_handover_rows(int n, std::span<std::uint32_t> rows);
 
+// Variant A handover window: fixed 2-tile (64-row) slice of qkv covering [max(0, n - 3), n) across any tile boundary.
+inline constexpr int kHistoryWindow = 64;
+// Starting tile row of the 64-row window in [0, R/32 - 2] (R >= 64, R % 32 == 0, n in [0, R]).
+int history_window_tile_start(int n, int R);
+// [kHistoryWindow + 3], src [history ‖ qkv_win], dst conv(L), row_offset 3s: rows[n + j - 32 * tile_start] = j.
+void history_handover_window_rows(int n, int R, std::span<std::uint32_t> rows);
+
 }  // namespace ttiom::models::qwen4

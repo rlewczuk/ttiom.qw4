@@ -179,8 +179,9 @@ TEST_SUITE("host") {
             CHECK(res->prefill.config.accum_k_block == 0U);
             CHECK(res->prefill.config.split_k == 1U);
             CHECK(res->prefill.config.layout == DenseStreamLayout::BankLocalNMajor);
-            const std::uint64_t w_tile = k.weight_format == WeightFormat::Bfp8B ? 1088ULL : 2048ULL;
-            CHECK(prefill.scratch_bytes == std::uint64_t{prefill.kt} * prefill.nt * w_tile);
+            CHECK(prefill.scratch_bytes == 0ULL);
+            CHECK(prefill.cb_bytes > 0ULL);
+            CHECK(prefill.cb_bytes <= dev.l1_available_bytes);
 
             DenseStreamKey pkey = k;
             pkey.row_regime = DenseStreamRowRegime::Prefill;

@@ -155,4 +155,30 @@ void history_handover_rows(int n, std::span<std::uint32_t> rows) {
     }
 }
 
+int history_window_tile_start(int n, int R) {
+    if (R < kHistoryWindow || R % 32 != 0) {
+        throw std::invalid_argument(
+            "qwen4 history_window_tile_start: R " + std::to_string(R) + " must be a multiple of 32 and >= 64");
+    }
+    check_n("history_window_tile_start", n, static_cast<std::size_t>(R));
+    const int first_row = std::max(0, n - kHistory);
+    return std::min(first_row / 32, (R / 32) - 2);
+}
+
+void history_handover_window_rows(int n, int R, std::span<std::uint32_t> rows) {
+    if (rows.size() != static_cast<std::size_t>(kHistoryWindow + kHistory)) {
+        throw std::invalid_argument(
+            "qwen4 history_handover_window_rows: " + std::to_string(rows.size()) + " entries, expected " +
+            std::to_string(kHistoryWindow + kHistory));
+    }
+    const int win_base = history_window_tile_start(n, R) * 32;
+    std::fill(rows.begin(), rows.end(), ops::skip_row);
+    if (n == 0) {
+        return;  // nothing to hand over: the history stays
+    }
+    for (int j = 0; j < kHistory; ++j) {
+        rows[static_cast<std::size_t>(n + j - win_base)] = u32(j);
+    }
+}
+
 }  // namespace ttiom::models::qwen4

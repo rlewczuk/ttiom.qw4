@@ -217,112 +217,242 @@ std::shared_ptr<const DenseStreamPlan> cached_plan(
     return plan;
 }
 
-// Internal temporary reader: restores the original [K, N] tile order from packed BankLocalNMajor DRAM shards into a
-// call-local interleaved DRAM transient. Not part of the public API.
-struct DenseStreamUnpackDeviceOperation {
+// Direct 2D-multicast chunk matmul over packed BankLocalNMajor DRAM weights (M > 32, zero DRAM scratch).
+struct DenseStreamChunkDeviceOperation {
     struct operation_attributes_t {
         DenseStreamLayout layout = DenseStreamLayout::BankLocalNMajor;
         DenseStreamPlacement placement = DenseStreamPlacement::Direct16c;
+        WeightFormat weight_format = WeightFormat::Bf16;
+        MathFidelity fidelity = MathFidelity::HiFi4;
         std::uint32_t cores_per_bank = 0;
         std::uint32_t k = 0;
         std::uint32_t n = 0;
         std::uint32_t rows = 0;
-        std::uint32_t reader_noc = 0;
-        std::uint32_t writer_noc = 1;
+
+        DenseStreamConfig config() const {
+            DenseStreamConfig cfg;
+            cfg.layout = layout;
+            cfg.placement = placement;
+            cfg.weight_format = weight_format;
+            cfg.fidelity = fidelity;
+            cfg.cores_per_bank = cores_per_bank;
+            return cfg;
+        }
     };
     struct tensor_args_t {
-        const Tensor& packed;
+        const Tensor& x;
+        const Tensor& w;
         const Tensor& out;
     };
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
 
+    static constexpr std::uint32_t kSemXReady = 0;
+    static constexpr std::uint32_t kSemXValid = 1;
+    static constexpr std::uint32_t kSemWReady = 2;
+    static constexpr std::uint32_t kSemWValid = 3;
+    static constexpr std::uint32_t kSemOne = 4;
+
+    static std::uint32_t pack_xy(const CoreCoord& c) {
+        return (static_cast<std::uint32_t>(c.x) << 16U) | (static_cast<std::uint32_t>(c.y) & 0xFFFFU);
+    }
+
     struct MultiCore {
         static std::shared_ptr<const DenseStreamPlan> plan_for(
             const operation_attributes_t& attrs, const tensor_args_t& args) {
-            auto* dev = args.packed.device();
-            DenseStreamConfig cfg;
-            cfg.layout = attrs.layout;
-            cfg.placement = attrs.placement;
-            cfg.cores_per_bank = attrs.cores_per_bank;
-            cfg.reader_noc = attrs.reader_noc;
-            cfg.writer_noc = attrs.writer_noc;
-            // Chunk rows: only the per-core packed-shard assignment is needed; the decode CB L1 budget is not.
+            auto* dev = args.x.device();
             return cached_plan(
-                *dev,
-                attrs.k,
-                attrs.n,
-                cfg,
-                ttnn::DataType::BFLOAT16,
-                args.packed.dtype(),
-                ttnn::DataType::BFLOAT16,
-                attrs.rows);
+                *dev, attrs.k, attrs.n, attrs.config(), args.x.dtype(), args.w.dtype(), args.out.dtype(), attrs.rows);
         }
 
         static ProgramDescriptor create_descriptor(
-            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*out*/) {
-            auto* dev = args.packed.device();
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+            auto* dev = args.x.device();
             const auto plan_holder = plan_for(attrs, args);
             const DenseStreamPlan& p = *plan_holder;
-            const std::uint32_t w_tile = detail::dense_stream_tile_bytes(args.packed.dtype());
-            const std::uint32_t chunk_tiles = std::min<std::uint32_t>(p.kt, 32U);
-            const CoreRangeSet worker_crs = detail::cores_to_range_set(p.cores).merge_ranges();
+
+            const std::uint32_t gx = p.chunk_grid_x;
+            const std::uint32_t gy = p.chunk_grid_y;
+            const std::uint32_t obh = p.chunk_out_block_h;
+            const std::uint32_t obw = p.chunk_out_block_w;
+            const std::uint32_t sbh = p.chunk_subblock_h;
+            const std::uint32_t sbw = p.chunk_subblock_w;
+            const std::uint32_t ibw = p.chunk_in0_block_w;
+            const std::uint32_t num_blocks_h = p.chunk_per_core_m / obh;
+            const std::uint32_t num_blocks_w = p.chunk_per_core_n / obw;
+            const std::uint32_t num_blocks_k = p.kt / ibw;
+            const std::uint32_t x_tile = detail::dense_stream_tile_bytes(args.x.dtype());
+            const std::uint32_t w_tile = detail::dense_stream_tile_bytes(args.w.dtype());
+            const std::uint32_t out_tile = detail::dense_stream_tile_bytes(out.dtype());
+            const CoreRangeSet grid_crs(CoreRange({0, 0}, {gx - 1U, gy - 1U}));
 
             ProgramDescriptor desc;
-            desc.cbs.push_back(CBDescriptor{
-                .total_size = chunk_tiles * w_tile,
-                .core_ranges = worker_crs,
-                .format_descriptors = {{CBFormatDescriptor{
-                    .buffer_index = static_cast<std::uint8_t>(kCbIn0),
-                    .data_format = to_data_format(args.packed.dtype()),
-                    .page_size = w_tile,
-                    .tile = std::nullopt,
-                    .face_geometry = std::nullopt}}},
-                .remote_format_descriptors = {},
-            });
-
-            KernelDescriptor unpack;
-            unpack.kernel_source = dense_stream_kernels::unpack;
-            unpack.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            unpack.core_ranges = worker_crs;
-            unpack.compile_time_args = {kCbIn0, p.kt, p.nt, w_tile, chunk_tiles, attrs.reader_noc, attrs.writer_noc};
-            TensorAccessorArgs(*args.out.buffer()).append_to(unpack.compile_time_args);
-            // BRISC kernel using both NOCs: configure the write NOC here (firmware syncs it) and sync the read NOC
-            // in the kernel before any transfer.
-            unpack.config = DataMovementConfigDescriptor{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = kernel_noc(attrs.writer_noc),
-                .noc_mode = NOC_MODE::DM_DEDICATED_NOC};
-
-            for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
-                unpack.emplace_runtime_args(
-                    p.cores[cid],
-                    {args.packed.buffer(),
-                     args.out.buffer(),
-                     p.core_bank[cid],
-                     p.core_n_start[cid],
-                     p.core_n_end[cid],
-                     p.core_out_tile_base[cid]});
+            const auto add_cb = [&](std::uint32_t idx, std::uint32_t bytes, tt::DataFormat fmt, std::uint32_t page) {
+                desc.cbs.push_back(CBDescriptor{
+                    .total_size = bytes,
+                    .core_ranges = grid_crs,
+                    .format_descriptors = {{CBFormatDescriptor{
+                        .buffer_index = static_cast<std::uint8_t>(idx),
+                        .data_format = fmt,
+                        .page_size = page,
+                        .tile = std::nullopt,
+                        .face_geometry = std::nullopt}}},
+                    .remote_format_descriptors = {},
+                });
+            };
+            add_cb(kCbIn0, 2U * obh * ibw * x_tile, to_data_format(args.x.dtype()), x_tile);
+            add_cb(kCbW, 2U * ibw * obw * w_tile, to_data_format(args.w.dtype()), w_tile);
+            if (num_blocks_k > 1U) {
+                add_cb(kCbPart, obh * obw * 4096U, tt::DataFormat::Float32, 4096U);
             }
-            desc.kernels = {std::move(unpack)};
+            add_cb(kCbOut, 2U * sbh * sbw * out_tile, to_data_format(out.dtype()), out_tile);
+
+            for (const std::pair<std::uint32_t, std::uint32_t>& sem :
+                 {std::pair{kSemXReady, 0U},
+                  std::pair{kSemXValid, 0U},
+                  std::pair{kSemWReady, 0U},
+                  std::pair{kSemWValid, 0U},
+                  std::pair{kSemOne, 1U}}) {
+                desc.semaphores.push_back(SemaphoreDescriptor{
+                    .id = sem.first,
+                    .core_type = tt::CoreType::WORKER,
+                    .core_ranges = grid_crs,
+                    .initial_value = sem.second});
+            }
+
+            // Physical NOC coordinates for the active gx x gy grid.
+            std::vector<std::vector<CoreCoord>> phys(gy, std::vector<CoreCoord>(gx));
+            for (std::uint32_t y = 0; y < gy; ++y) {
+                for (std::uint32_t x = 0; x < gx; ++x) {
+                    phys[y][x] = dev->worker_core_from_logical_core(CoreCoord{x, y});
+                }
+            }
+
+            // NOC_0 row multicast bounds for receivers x in [1, gx): (min_x, min_y) -> (max_x, max_y).
+            std::vector<std::uint32_t> row_mc_start(gy, 0U), row_mc_end(gy, 0U);
+            if (gx > 1U) {
+                for (std::uint32_t y = 0; y < gy; ++y) {
+                    std::size_t min_x = phys[y][1].x, max_x = phys[y][1].x;
+                    std::size_t min_y = phys[y][1].y, max_y = phys[y][1].y;
+                    for (std::uint32_t x = 2; x < gx; ++x) {
+                        min_x = std::min(min_x, phys[y][x].x);
+                        max_x = std::max(max_x, phys[y][x].x);
+                        min_y = std::min(min_y, phys[y][x].y);
+                        max_y = std::max(max_y, phys[y][x].y);
+                    }
+                    row_mc_start[y] = pack_xy(CoreCoord{min_x, min_y});
+                    row_mc_end[y] = pack_xy(CoreCoord{max_x, max_y});
+                }
+            }
+
+            // NOC_1 column multicast bounds for receivers y in [1, gy): (max_x, max_y) -> (min_x, min_y).
+            std::vector<std::uint32_t> col_mc_start(gx, 0U), col_mc_end(gx, 0U);
+            if (gy > 1U) {
+                for (std::uint32_t x = 0; x < gx; ++x) {
+                    std::size_t min_x = phys[1][x].x, max_x = phys[1][x].x;
+                    std::size_t min_y = phys[1][x].y, max_y = phys[1][x].y;
+                    for (std::uint32_t y = 2; y < gy; ++y) {
+                        min_x = std::min(min_x, phys[y][x].x);
+                        max_x = std::max(max_x, phys[y][x].x);
+                        min_y = std::min(min_y, phys[y][x].y);
+                        max_y = std::max(max_y, phys[y][x].y);
+                    }
+                    col_mc_start[x] = pack_xy(CoreCoord{max_x, max_y});
+                    col_mc_end[x] = pack_xy(CoreCoord{min_x, min_y});
+                }
+            }
+
+            // NCRISC (NOC_0): activation reader + row multicast.
+            KernelDescriptor reader;
+            reader.kernel_source = dense_stream_kernels::chunk_in0_reader;
+            reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            reader.core_ranges = grid_crs;
+            reader.compile_time_args = {
+                kCbIn0,
+                p.tile_rows,
+                p.kt,
+                obh,
+                ibw,
+                num_blocks_h,
+                num_blocks_w,
+                num_blocks_k,
+                gx,
+                x_tile,
+                kSemXReady,
+                kSemXValid,
+                kSemOne};
+            TensorAccessorArgs(*args.x.buffer()).append_to(reader.compile_time_args);
+            reader.common_runtime_args = {args.x.buffer()->address()};
+            reader.config = DataMovementConfigDescriptor{
+                .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DEDICATED_NOC};
+
+            // BRISC (NOC_1): BankLocalNMajor weight reader + col multicast + output writer.
+            KernelDescriptor writer;
+            writer.kernel_source = dense_stream_kernels::chunk_in1_writer;
+            writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            writer.core_ranges = grid_crs;
+            writer.compile_time_args = {kCbW, kCbOut, p.tile_rows, p.kt,       p.nt,         p.banks,      obh,
+                                        obw,  sbh,    sbw,         ibw,        num_blocks_h, num_blocks_w, num_blocks_k,
+                                        gy,   w_tile, out_tile,    kSemWReady, kSemWValid,   kSemOne};
+            TensorAccessorArgs(*out.buffer()).append_to(writer.compile_time_args);
+            writer.common_runtime_args = {args.w.buffer()->address(), out.buffer()->address()};
+            writer.config = DataMovementConfigDescriptor{
+                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1, .noc_mode = NOC_MODE::DM_DEDICATED_NOC};
+
+            // TRISC: matmul_block compute with FP32 DEST + packer_l1_acc.
+            KernelDescriptor compute;
+            compute.kernel_source = dense_stream_kernels::chunk_compute;
+            compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            compute.core_ranges = grid_crs;
+            compute.compile_time_args = {
+                kCbIn0, kCbW, kCbPart, kCbOut, obh, obw, sbh, sbw, ibw, num_blocks_h, num_blocks_w, num_blocks_k};
+            ComputeConfigDescriptor cc{
+                .math_fidelity = p.fidelity,
+                .fp32_dest_acc_en = true,
+                .unpack_to_dest_mode = {},
+                .math_approx_mode = false};
+            if (num_blocks_k > 1U) {
+                cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+                cc.unpack_to_dest_mode[kCbPart] = UnpackToDestMode::UnpackToDestFp32;
+            }
+            compute.config = cc;
+
+            for (std::uint32_t y = 0; y < gy; ++y) {
+                for (std::uint32_t x = 0; x < gx; ++x) {
+                    const CoreCoord c{x, y};
+                    reader.emplace_runtime_args(
+                        c,
+                        {y * p.chunk_per_core_m,
+                         x == 0U ? 1U : 0U,
+                         pack_xy(phys[y][0]),
+                         row_mc_start[y],
+                         row_mc_end[y]});
+                    writer.emplace_runtime_args(
+                        c,
+                        {y * p.chunk_per_core_m,
+                         x * p.chunk_per_core_n,
+                         y == 0U ? 1U : 0U,
+                         pack_xy(phys[0][x]),
+                         col_mc_start[x],
+                         col_mc_end[x]});
+                }
+            }
+
+            desc.kernels = {std::move(reader), std::move(writer), std::move(compute)};
             return desc;
         }
 
         static void override_runtime_arguments(
             Program& program,
-            const operation_attributes_t& attrs,
+            const operation_attributes_t&,
             const tensor_args_t& args,
-            tensor_return_value_t& /*out*/,
+            tensor_return_value_t& out,
             const std::optional<ttnn::MeshCoordinate>&) {
-            const auto plan_holder = plan_for(attrs, args);
-            const DenseStreamPlan& p = *plan_holder;
-            const std::uint32_t packed_addr = args.packed.buffer()->address();
-            const std::uint32_t out_addr = args.out.buffer()->address();
-            for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
-                auto& r = GetRuntimeArgs(program, 0, p.cores[cid]);
-                r[0] = packed_addr;
-                r[1] = out_addr;
-            }
+            auto& r_common = GetCommonRuntimeArgs(program, kReaderKernel);
+            r_common[0] = args.x.buffer()->address();
+            auto& w_common = GetCommonRuntimeArgs(program, kWriterKernel);
+            w_common[0] = args.w.buffer()->address();
+            w_common[1] = out.buffer()->address();
         }
     };
 
@@ -333,47 +463,31 @@ struct DenseStreamUnpackDeviceOperation {
     }
 
     static void validate_on_program_cache_miss(const operation_attributes_t& attrs, const tensor_args_t& args) {
-        if (args.packed.device() == nullptr || args.out.device() == nullptr ||
-            args.packed.device() != args.out.device()) {
-            throw std::invalid_argument("dense_stream: unpack tensors must be on the same device");
+        if (args.x.device() == nullptr || args.w.device() == nullptr || args.out.device() == nullptr ||
+            args.x.device() != args.w.device() || args.x.device() != args.out.device()) {
+            throw std::invalid_argument("dense_stream: chunk tensors must be on the same device");
         }
-        if (args.packed.layout() != Layout::TILE || args.out.layout() != Layout::TILE) {
-            throw std::invalid_argument("dense_stream: unpack tensors must have TILE layout");
+        if (args.x.layout() != Layout::TILE || args.w.layout() != Layout::TILE || args.out.layout() != Layout::TILE) {
+            throw std::invalid_argument("dense_stream: chunk tensors must have TILE layout");
         }
-        if (args.packed.buffer() == args.out.buffer()) {
-            throw std::invalid_argument("dense_stream: unpack output must not alias the packed weight");
+        if (args.out.buffer() == args.x.buffer() || args.out.buffer() == args.w.buffer()) {
+            throw std::invalid_argument("dense_stream: out must not alias x or w");
         }
-        if (args.packed.dtype() != ttnn::DataType::BFLOAT16 && args.packed.dtype() != ttnn::DataType::BFLOAT8_B &&
-            args.packed.dtype() != ttnn::DataType::BFLOAT4_B) {
-            throw std::invalid_argument("dense_stream: unpack weight dtype must be bf16, bfp8_b or bfp4_b");
+        validate_unit_batch_dims(args.x.logical_shape(), "x");
+        validate_unit_batch_dims(args.w.logical_shape(), "w");
+        validate_unit_batch_dims(args.out.logical_shape(), "out");
+        if (args.x.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED ||
+            args.out.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) {
+            throw std::invalid_argument("dense_stream: chunk x and out must be INTERLEAVED");
         }
-        if (args.out.dtype() != args.packed.dtype()) {
-            throw std::invalid_argument("dense_stream: unpack output dtype must match the packed weight");
-        }
-        const auto& w_shape = args.packed.logical_shape();
-        const auto& out_shape = args.out.logical_shape();
-        validate_unit_batch_dims(w_shape, "w");
-        validate_unit_batch_dims(out_shape, "out");
-        if (out_shape[-2] != attrs.k || out_shape[-1] != attrs.n) {
-            throw std::invalid_argument("dense_stream: unpack output shape must be [..., K, N]");
-        }
-        if (out_shape.rank() != w_shape.rank()) {
-            throw std::invalid_argument("dense_stream: unpack output rank must match the packed weight");
-        }
-        for (std::size_t i = 0; i + 2 < w_shape.rank(); ++i) {
-            if (w_shape[i] != out_shape[i]) {
-                throw std::invalid_argument("dense_stream: unpack batch dimensions must match");
-            }
-        }
-        if (args.out.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) {
-            throw std::invalid_argument("dense_stream: unpack output must be INTERLEAVED");
-        }
-        auto* dev = args.packed.device();
+        auto* dev = args.x.device();
         const auto plan_holder = MultiCore::plan_for(attrs, args);
         const DenseStreamPlan& plan = *plan_holder;
-        if (args.packed.memory_config() != weight_memory_config(plan, *dev)) {
-            throw std::invalid_argument("dense_stream: packed weight memory config does not match the plan");
+        if (args.w.memory_config() != weight_memory_config(plan, *dev)) {
+            throw std::invalid_argument(
+                "dense_stream: packed w memory config does not match weight_memory_config(plan, dev)");
         }
+        const auto& w_shape = args.w.logical_shape();
         detail::validate_weight_shape(plan, w_shape[-2], w_shape[-1]);
     }
 
@@ -393,13 +507,14 @@ struct DenseStreamUnpackDeviceOperation {
         return ttsl::hash::hash_objects_with_default_seed(
             attrs.layout,
             attrs.placement,
+            attrs.weight_format,
+            attrs.fidelity,
             attrs.cores_per_bank,
             attrs.k,
             attrs.n,
             attrs.rows,
-            attrs.reader_noc,
-            attrs.writer_noc,
-            args.packed.tensor_spec(),
+            args.x.tensor_spec(),
+            args.w.tensor_spec(),
             args.out.tensor_spec());
     }
 };
@@ -1022,8 +1137,8 @@ void dense_stream(
     }
 
     if (m_rows > detail::kDenseStreamTile) {
-        // Chunk rows: both packed BankLocalNMajor (via an internal call-local interleaved transient) and the
-        // existing unpacked INTERLEAVED prefill fallback route through ttnn::linear.
+        // Chunk rows: packed BankLocalNMajor dispatches directly to DenseStreamChunkDeviceOperation (2D-multicast
+        // chunk matmul); unpacked INTERLEAVED weights fall back to ttnn::linear.
         detail::validate_dense_stream_config(cfg, DenseStreamRowMode::Chunk, std::nullopt);
         if (x.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED ||
             out.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) {
@@ -1041,54 +1156,20 @@ void dense_stream(
 
         const auto w_layout = w.memory_config().memory_layout();
         if (w_layout == TensorMemoryLayout::WIDTH_SHARDED) {
-            auto* dev = x.device();
-            const auto plan_holder = cached_plan(*dev, k, n, cfg, x.dtype(), w.dtype(), out.dtype(), m_rows);
-            const DenseStreamPlan& plan = *plan_holder;
-            if (w.memory_config() != weight_memory_config(plan, *dev)) {
-                throw std::invalid_argument(
-                    "dense_stream: packed w memory config does not match weight_memory_config(plan, dev)");
-            }
-            detail::validate_weight_shape(plan, w_shape[-2], w_shape[-1]);
-
-            ttnn::Shape inter_shape = w_shape;
-            inter_shape[-2] = k;
-            inter_shape[-1] = n;
-            const TensorSpec inter_spec(
-                inter_shape,
-                TensorLayout(
-                    w.dtype(),
-                    PageConfig(Layout::TILE),
-                    MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)));
-            ttnn::Tensor w_inter = ttnn::create_device_tensor(inter_spec, dev);
-
-            DenseStreamUnpackDeviceOperation::operation_attributes_t uattrs{
-                .layout = DenseStreamLayout::BankLocalNMajor,
+            const WeightFormat resolved =
+                cfg.weight_format.has_value() ? *cfg.weight_format : detail::weight_format_from_dtype(w.dtype());
+            DenseStreamChunkDeviceOperation::operation_attributes_t cattrs{
+                .layout = cfg.layout,
                 .placement = cfg.placement,
+                .weight_format = resolved,
+                .fidelity = cfg.fidelity,
                 .cores_per_bank = cfg.cores_per_bank,
                 .k = k,
                 .n = n,
                 .rows = m_rows,
-                .reader_noc = cfg.reader_noc,
-                .writer_noc = cfg.writer_noc,
             };
-            DenseStreamUnpackDeviceOperation::tensor_args_t uargs{.packed = w, .out = w_inter};
-            (void)ttnn::device_operation::launch<DenseStreamUnpackDeviceOperation>(uattrs, uargs);
-
-            const auto compute_cfg = ttiom::dense::matmul_config(cfg.fidelity);
-            ttnn::linear(
-                x,
-                w_inter,
-                std::nullopt,
-                false,
-                false,
-                out.memory_config(),
-                out.dtype(),
-                std::nullopt,
-                std::nullopt,
-                compute_cfg,
-                std::nullopt,
-                std::nullopt,
-                out);
+            DenseStreamChunkDeviceOperation::tensor_args_t cargs{.x = x, .w = w, .out = out};
+            (void)ttnn::device_operation::launch<DenseStreamChunkDeviceOperation>(cattrs, cargs);
             return;
         }
         if (w_layout != TensorMemoryLayout::INTERLEAVED) {

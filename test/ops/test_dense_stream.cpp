@@ -615,26 +615,77 @@ TEST_SUITE("host") {
         cfg.group_k_tiles = 0;
         CHECK_THROWS_AS(plan_dense_stream(1024, 512, dev, cfg), std::invalid_argument);
 
-        // Chunk row mode records the actual row extent and the interleaved W scratch bytes.
+        // Chunk row mode records the actual row extent, 2D-multicast tiling, L1 CB budget, and zero DRAM scratch.
         cfg = {};
         const auto chunk =
             plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 2048);
         CHECK(chunk.row_mode == DenseStreamRowMode::Chunk);
         CHECK(chunk.rows == 2048);
         CHECK(chunk.tile_rows == 64);
-        CHECK(chunk.scratch_bytes == std::uint64_t{16} * 16 * 2048);
-        CHECK(chunk.cb_bytes == 0);  // Chunk rows use unpack + ttnn::linear, not the decode CB budget
+        CHECK(chunk.scratch_bytes == 0);
+        CHECK(chunk.cb_bytes > 0);
+        CHECK(chunk.cb_bytes <= dev.l1_available_bytes);
+        CHECK(chunk.chunk_grid_x > 0);
+        CHECK(chunk.chunk_grid_y > 0);
+        CHECK(chunk.chunk_per_core_m % chunk.chunk_out_block_h == 0);
+        CHECK(chunk.chunk_per_core_n % chunk.chunk_out_block_w == 0);
+        CHECK(chunk.chunk_out_block_h % chunk.chunk_subblock_h == 0);
+        CHECK(chunk.chunk_out_block_w % chunk.chunk_subblock_w == 0);
+        CHECK(chunk.chunk_subblock_h * chunk.chunk_subblock_w <= 4);
 
-        // K = 24,576 (kt = 768) BF16 would need 1.5 MiB for cb_in0 alone, but Chunk plans without decode CBs.
+        // K = 24,576 (kt = 768) BF16 would need 1.5 MiB for decode cb_in0, but Chunk streams K blocks in L1.
         const auto big_chunk =
             plan_dense_stream(24576, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 2048);
         CHECK(big_chunk.row_mode == DenseStreamRowMode::Chunk);
-        CHECK(big_chunk.cb_bytes == 0);
-        CHECK(big_chunk.scratch_bytes == std::uint64_t{768} * 16 * 2048);
+        CHECK(big_chunk.cb_bytes > 0);
+        CHECK(big_chunk.cb_bytes <= dev.l1_available_bytes);
+        CHECK(big_chunk.scratch_bytes == 0);
         const auto fp32_chunk =
             plan_dense_stream(12288, 512, dev, cfg, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32, 64);
         CHECK(fp32_chunk.row_mode == DenseStreamRowMode::Chunk);
-        CHECK(fp32_chunk.cb_bytes == 0);
+        CHECK(fp32_chunk.cb_bytes > 0);
+        CHECK(fp32_chunk.cb_bytes <= dev.l1_available_bytes);
+        CHECK(fp32_chunk.scratch_bytes == 0);
+
+        // GDN & SharedExpert chunk shapes at R = 64, 2048, 4096 (bfp8_b and bf16) plus non-divisible nt = 9.
+        struct ChunkShape {
+            std::uint32_t k, n, rows;
+            DataType x_dt, w_dt, out_dt;
+            std::uint32_t want_ibw;
+        };
+        const ChunkShape shapes[] = {
+            {2048, 8192, 2048, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 1},
+            {2048, 4096, 2048, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 1},
+            {4096, 2048, 2048, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 1},
+            {2048, 512, 2048, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 1},
+            {512, 2048, 2048, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 1},
+            {2048, 8192, 4096, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 1},
+            {2048, 512, 4096, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 1},
+            {2048, 8192, 64, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 2},  // narrow: 8192/64 > 8
+            {8192, 288, 2048, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32, 1},    // nt = 9
+            {12288, 2048, 2048, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32, 1},  // large K
+        };
+        for (const auto& s : shapes) {
+            CAPTURE(s.k);
+            CAPTURE(s.n);
+            CAPTURE(s.rows);
+            const auto p = plan_dense_stream(s.k, s.n, dev, cfg, s.x_dt, s.w_dt, s.out_dt, s.rows);
+            CHECK(p.row_mode == DenseStreamRowMode::Chunk);
+            CHECK(p.scratch_bytes == 0);
+            CHECK(p.cb_bytes > 0);
+            CHECK(p.cb_bytes <= dev.l1_available_bytes);
+            CHECK(p.chunk_grid_x <= dev.grid_x);
+            CHECK(p.chunk_grid_y <= dev.grid_y);
+            CHECK(p.chunk_grid_x * p.chunk_per_core_n >= p.nt);
+            CHECK(p.chunk_grid_y * p.chunk_per_core_m >= p.tile_rows);
+            CHECK(p.chunk_per_core_m % p.chunk_out_block_h == 0);
+            CHECK(p.chunk_per_core_n % p.chunk_out_block_w == 0);
+            CHECK(p.chunk_out_block_h % p.chunk_subblock_h == 0);
+            CHECK(p.chunk_out_block_w % p.chunk_subblock_w == 0);
+            CHECK(p.chunk_subblock_h * p.chunk_subblock_w <= 4);
+            CHECK(p.chunk_in0_block_w == s.want_ibw);
+            CHECK(p.kt % p.chunk_in0_block_w == 0);
+        }
 
         // Chunk rows reject matched K-block accumulation instead of silently ignoring it.
         cfg = {};
@@ -1701,7 +1752,7 @@ TEST_SUITE("device") {
                 plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 2048);
             CHECK(plan.row_mode == DenseStreamRowMode::Chunk);
             CHECK(plan.tile_rows == 64);
-            CHECK(plan.scratch_bytes == std::uint64_t{K} * N * 2U);
+            CHECK(plan.scratch_bytes == 0);
             const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
             const auto raw_before = extract_raw_tile_bytes(w_packed);
 
@@ -1732,7 +1783,7 @@ TEST_SUITE("device") {
             DenseStreamConfig cfg;
             const auto plan64 =
                 plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 64);
-            CHECK(plan64.scratch_bytes == (std::uint64_t{K} / 32U) * (N / 32U) * 1088ULL);
+            CHECK(plan64.scratch_bytes == 0);
             const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan64);
             const auto raw_before = extract_raw_tile_bytes(w_packed);
             for (const std::uint32_t rows : {64U, 2048U}) {
@@ -1745,7 +1796,7 @@ TEST_SUITE("device") {
                 CHECK(rel_l2_rows(read_row_major_fp32(out), ref, rows, N) < 5e-3);
                 const auto plan_rows = plan_dense_stream(
                     K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, rows);
-                CHECK(plan_rows.scratch_bytes == (std::uint64_t{K} / 32U) * (N / 32U) * 1088ULL);
+                CHECK(plan_rows.scratch_bytes == 0);
             }
             CHECK(extract_raw_tile_bytes(w_packed) == raw_before);
         }
@@ -1783,8 +1834,9 @@ TEST_SUITE("device") {
             DenseStreamConfig cfg;
             const auto plan =
                 plan_dense_stream(K, N, info, cfg, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32, 64);
-            CHECK(plan.cb_bytes == 0);
-            CHECK(plan.scratch_bytes == std::uint64_t{K} * N * 2U);
+            CHECK(plan.cb_bytes > 0);
+            CHECK(plan.cb_bytes <= info.l1_available_bytes);
+            CHECK(plan.scratch_bytes == 0);
             const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
             Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
             dense_stream(x64, w_packed, out, cfg);
@@ -1866,6 +1918,21 @@ TEST_SUITE("device") {
             accum_chunk.accum_k_block = 4;
             CHECK_THROWS_AS(dense_stream(x64, w_packed, out64, accum_chunk), std::invalid_argument);
             CHECK_THROWS_AS(dense_stream(x64, w_inter, out64, accum_chunk), std::invalid_argument);
+
+            // Non-unit leading batch dimensions are rejected for packed Chunk weights.
+            const Tensor x64_b2 =
+                ttnn::zeros(ttnn::Shape({2, 1, 64, K}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            const Tensor out64_b2 =
+                ttnn::zeros(ttnn::Shape({2, 1, 64, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            CHECK_THROWS_AS(dense_stream(x64_b2, w_packed, out64_b2, cfg), std::invalid_argument);
+
+            // Buffer aliasing (out aliasing x) is rejected for packed Chunk weights.
+            const auto sq_w_vals = make_random_floats(K * K, 2431, 0.25F);
+            const Tensor sq_w_inter = upload_tile_tensor(dev, sq_w_vals, K, K, DataType::BFLOAT16);
+            const auto sq_plan =
+                plan_dense_stream(K, K, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64);
+            const Tensor sq_w_packed = pack_device_weight_nmajor(dev, sq_w_inter, sq_plan);
+            CHECK_THROWS_AS(dense_stream(x64, sq_w_packed, x64, cfg), std::invalid_argument);
         }
     }
 
@@ -2168,7 +2235,7 @@ TEST_SUITE("device") {
                 CHECK(same_bits(read_row_major_fp32(out), read_row_major_fp32(ref)));
                 const auto chunk_plan = plan_dense_stream(
                     K, N, info, chunk_cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, rows);
-                CHECK(chunk_plan.scratch_bytes == std::uint64_t{K} * N * 2U);
+                CHECK(chunk_plan.scratch_bytes == 0);
             }
             CHECK(extract_raw_tile_bytes(w_packed) == raw_before);
 
@@ -2368,6 +2435,63 @@ TEST_SUITE("device") {
             DenseStreamConfig split_cfg = base_cfg;
             split_cfg.split_k = 2;
             CHECK_THROWS_AS(dense_stream(x_ws, w_packed, out, split_cfg), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("BankOrder chunk matmul is bitwise identical to ttnn::linear on GDN and SharedExpert shapes") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        // Reuse deterministic random pools and per-(K, rows) inputs so host setup stays well under 1 s.
+        const auto w_pool = make_random_floats(std::size_t{2048} * 8192, 4101, 0.25F);
+        const auto x_pool = make_random_floats(std::size_t{4096} * 4096, 4102, 0.25F);
+
+        struct ShapeCase {
+            std::uint32_t k, n;
+        };
+        const ShapeCase shapes[] = {
+            {2048U, 8192U},  // GDN in_proj_qkv
+            {2048U, 4096U},  // GDN in_proj_z
+            {4096U, 2048U},  // GDN out_proj
+            {2048U, 512U},   // SharedExpert gate_proj / up_proj
+            {512U, 2048U},   // SharedExpert down_proj
+        };
+
+        std::map<std::pair<std::uint32_t, std::uint32_t>, Tensor> x_cache;
+        for (const std::uint32_t k : {512U, 2048U, 4096U}) {
+            for (const std::uint32_t rows : {2048U, 4096U}) {
+                const std::vector<float> x_vals(x_pool.begin(), x_pool.begin() + std::size_t{rows} * k);
+                x_cache.emplace(std::pair{k, rows}, upload_tile_tensor(dev, x_vals, rows, k, DataType::BFLOAT16));
+            }
+        }
+
+        DenseStreamConfig cfg;
+        cfg.fidelity = MathFidelity::HiFi4;
+
+        for (const auto& s : shapes) {
+            for (const DataType w_dt : {DataType::BFLOAT8_B, DataType::BFLOAT16}) {
+                CAPTURE(s.k);
+                CAPTURE(s.n);
+                CAPTURE(static_cast<int>(w_dt));
+                const std::vector<float> w_vals(w_pool.begin(), w_pool.begin() + std::size_t{s.k} * s.n);
+                const Tensor w_inter = upload_tile_tensor(dev, w_vals, s.k, s.n, w_dt);
+                const auto plan2k =
+                    plan_dense_stream(s.k, s.n, info, cfg, DataType::BFLOAT16, w_dt, DataType::BFLOAT16, 2048U);
+                CHECK(plan2k.scratch_bytes == 0);
+                const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan2k);
+
+                for (const std::uint32_t rows : {2048U, 4096U}) {
+                    CAPTURE(rows);
+                    const Tensor& x = x_cache.at({s.k, rows});
+                    Tensor out =
+                        ttnn::zeros(ttnn::Shape({1, 1, rows, s.n}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                    Tensor ref =
+                        ttnn::zeros(ttnn::Shape({1, 1, rows, s.n}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                    dense_stream(x, w_packed, out, cfg);
+                    dense_stream(x, w_inter, ref, cfg);
+                    tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                    CHECK(extract_raw_tile_bytes(out) == extract_raw_tile_bytes(ref));
+                }
+            }
         }
     }
 }

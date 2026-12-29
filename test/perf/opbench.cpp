@@ -4922,7 +4922,7 @@ void add_dense_stream(Table& t) {
                 const std::uint32_t base_out_copy = use_ds_baseline ? 1U : 0U;
                 if (spec.prefill) {
                     std::printf(
-                        "  %s boundary: candidate weight_unpacks=1 scratch_bytes=%llu; baseline none\n",
+                        "  %s boundary: candidate weight_unpacks=0 scratch_bytes=%llu; baseline none\n",
                         spec.name.c_str(),
                         static_cast<unsigned long long>(plan.scratch_bytes));
                 } else {

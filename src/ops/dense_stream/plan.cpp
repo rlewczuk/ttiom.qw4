@@ -562,9 +562,117 @@ DenseStreamPlan plan_dense_stream(
 
         if (p.split_k == 1U) {
             if (p.row_mode == DenseStreamRowMode::Chunk) {
-                // Chunk rows restore an interleaved transient via the unpack op and then run ttnn::linear; the
-                // streaming decode CB budget is never used.
-                p.scratch_bytes = std::uint64_t{p.kt} * p.nt * w_tile;
+                // Direct 2D-multicast chunk matmul over BankLocalNMajor weights (zero DRAM scratch).
+                const std::uint32_t mt = p.tile_rows;
+                const std::uint32_t per_core_m = (mt + dev.grid_y - 1U) / dev.grid_y;
+                const std::uint32_t per_core_n = (p.nt + dev.grid_x - 1U) / dev.grid_x;
+                const std::uint32_t active_y = (mt + per_core_m - 1U) / per_core_m;
+                const std::uint32_t active_x = (p.nt + per_core_n - 1U) / per_core_n;
+
+                // Match ttnn::linear's all_dram_interleaved in0_block_w rule so FP32 accumulation is bitwise exact.
+                const std::uint32_t m_padded = mt * detail::kDenseStreamTile;
+                const std::uint32_t ratio = (m_padded > p.n) ? (m_padded / p.n) : (p.n / m_padded);
+                const bool is_narrow =
+                    (ratio > 8U) || (m_padded <= detail::kDenseStreamTile) || (p.n <= detail::kDenseStreamTile);
+                const std::uint32_t init_ibw =
+                    is_narrow ? (p.kt % 2U == 0U ? 2U : 1U) : (p.kt % dev.grid_x == 0U ? p.kt / dev.grid_x : 1U);
+
+                std::vector<std::uint32_t> m_divs;
+                for (std::uint32_t h = per_core_m; h >= 1U; --h) {
+                    if (per_core_m % h == 0U) {
+                        m_divs.push_back(h);
+                    }
+                }
+                std::vector<std::uint32_t> n_divs;
+                for (std::uint32_t w = per_core_n; w >= 1U; --w) {
+                    if (per_core_n % w == 0U) {
+                        n_divs.push_back(w);
+                    }
+                }
+                std::vector<std::uint32_t> k_divs;
+                if (is_narrow) {
+                    k_divs.push_back(init_ibw);
+                } else {
+                    for (std::uint32_t kb = init_ibw; kb >= 1U; --kb) {
+                        if (p.kt % kb == 0U) {
+                            k_divs.push_back(kb);
+                        }
+                    }
+                }
+
+                // Cap chunk CBs so persistent L1 buffers at the top of L1 (e.g. decode handoff/scratch) never collide.
+                const std::uint64_t chunk_l1_limit = std::min<std::uint64_t>(dev.l1_available_bytes, 896ULL << 10);
+                // CB_OUT is double-buffered at subblock granularity (sub_h * sub_w <= 4 tiles).
+                const std::uint64_t max_cb_out = 8ULL * out_tile;
+
+                std::uint32_t best_h = 0, best_w = 0, best_ibw = 0;
+                std::uint64_t best_in0 = 0, best_cbw = 0, best_part = 0;
+                for (const std::uint32_t obh : m_divs) {
+                    for (const std::uint32_t obw : n_divs) {
+                        const std::uint64_t area = std::uint64_t{obh} * obw;
+                        const std::uint64_t best_area = std::uint64_t{best_h} * best_w;
+                        if (area < best_area) {
+                            continue;
+                        }
+                        if (area == best_area && best_area > 0) {
+                            const std::uint64_t lhs = std::uint64_t{std::max(obh, obw)} * std::min(best_h, best_w);
+                            const std::uint64_t rhs = std::uint64_t{std::max(best_h, best_w)} * std::min(obh, obw);
+                            if (lhs >= rhs) {
+                                continue;
+                            }
+                        }
+                        for (const std::uint32_t ibw : k_divs) {
+                            const std::uint64_t c_in0 = 2ULL * obh * ibw * x_tile;
+                            const std::uint64_t c_w = 2ULL * ibw * obw * w_tile;
+                            const std::uint64_t c_part =
+                                (p.kt / ibw > 1U) ? (std::uint64_t{obh} * obw * 4096ULL) : 0ULL;
+                            const std::uint64_t total = c_in0 + c_w + c_part + max_cb_out;
+                            if (total <= chunk_l1_limit) {
+                                best_h = obh;
+                                best_w = obw;
+                                best_ibw = ibw;
+                                best_in0 = c_in0;
+                                best_cbw = c_w;
+                                best_part = c_part;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (best_h == 0U) {
+                    throw std::invalid_argument(
+                        "dense_stream: Chunk circular buffers exceed available L1 on BankLocalNMajor");
+                }
+
+                // FP32 DEST holds 4 tiles: pick the largest (sub_h, sub_w) with sub_h * sub_w <= 4 dividing (obh, obw).
+                constexpr std::pair<std::uint32_t, std::uint32_t> kSubblockChoices[] = {
+                    {2U, 2U}, {4U, 1U}, {1U, 4U}, {3U, 1U}, {1U, 3U}, {2U, 1U}, {1U, 2U}, {1U, 1U}};
+                std::uint32_t sub_h = 1U, sub_w = 1U;
+                for (const auto [sh, sw] : kSubblockChoices) {
+                    if (best_h % sh == 0U && best_w % sw == 0U) {
+                        sub_h = sh;
+                        sub_w = sw;
+                        break;
+                    }
+                }
+
+                const std::uint64_t best_out = 2ULL * sub_h * sub_w * out_tile;
+                p.chunk_grid_x = active_x;
+                p.chunk_grid_y = active_y;
+                p.chunk_per_core_m = per_core_m;
+                p.chunk_per_core_n = per_core_n;
+                p.chunk_out_block_h = best_h;
+                p.chunk_out_block_w = best_w;
+                p.chunk_subblock_h = sub_h;
+                p.chunk_subblock_w = sub_w;
+                p.chunk_in0_block_w = best_ibw;
+                p.cb_in0 = best_in0;
+                p.cb_w = best_cbw;
+                p.cb_part = best_part;
+                p.cb_recv = 0;
+                p.cb_out = best_out;
+                p.cb_bytes = best_in0 + best_cbw + best_part + best_out;
+                p.scratch_bytes = 0;
                 return p;
             }
             std::vector<std::uint32_t> blk_candidates;

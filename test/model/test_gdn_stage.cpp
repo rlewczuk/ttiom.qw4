@@ -707,6 +707,100 @@ TEST_SUITE("stage") {
         CHECK(bitwise(split.conv, whole.conv));
     }
 
+    TEST_CASE("gdn: Variant A 64-row handover window is bit-exact across tile boundaries and R=2048; B non-regressed") {
+        t::Fixture& f = fixture();
+        t::Driver d(f, "s1", kLayer);
+        const t::Golden& g = d.golden();
+
+        // Check exact conv handover for n in {1, 2, 3, 4, 31, 32, 33, 34, 64} from a seeded non-zero history.
+        const std::vector<float> seed_rec(kRecurrent, 0.0f);
+        const std::vector<float> seed_conv = random_values(kConv, 77);
+        for (const int n : {1, 2, 3, 4, 31, 32, 33, 34, 64}) {
+            CAPTURE(n);
+            state(f).write(0, kLayer, seed_rec, seed_conv);
+            const auto cap = run_chunk(d, ChunkRows(g, 0, 0, n), {"gdn.qkv"});
+            const States got = read_states(f, 0);
+            const auto& qkv = cap.at("gdn.qkv").values;
+            REQUIRE(qkv.size() == static_cast<std::size_t>(n) * kChannels);
+            // Expected conv history: last 3 rows of [seed_conv(0..2) || qkv(0..n-1)].
+            std::vector<float> want_conv(kConv);
+            for (int j = 0; j < 3; ++j) {
+                const int logical = n + j;  // in [history(0..2) || qkv(0..n-1)]
+                const float* src = logical < 3 ? seed_conv.data() + static_cast<std::size_t>(logical) * kChannels
+                                               : qkv.data() + static_cast<std::size_t>(logical - 3) * kChannels;
+                std::memcpy(want_conv.data() + static_cast<std::size_t>(j) * kChannels, src, kChannels * sizeof(float));
+            }
+            CHECK(bitwise(got.conv, want_conv));
+        }
+
+        // Multi-chunk handover across tile-boundary straddles: [0,33) + [33,65) + [65,96) matches [0,96) bitwise
+        // for conv outputs (q, k, v) and final conv history.
+        state(f).reset(0);
+        const auto whole_cap = run_chunk(d, ChunkRows(g, 0, 0, 96), {"gdn.q", "gdn.k", "gdn.v"});
+        const States whole = read_states(f, 0);
+        state(f).reset(0);
+        const auto p1 = run_chunk(d, ChunkRows(g, 0, 0, 33), {"gdn.q", "gdn.k", "gdn.v"});
+        const auto p2 = run_chunk(d, ChunkRows(g, 0, 33, 32), {"gdn.q", "gdn.k", "gdn.v"});
+        const auto p3 = run_chunk(d, ChunkRows(g, 0, 65, 31), {"gdn.q", "gdn.k", "gdn.v"});
+        const States split = read_states(f, 0);
+        CHECK(bitwise(split.conv, whole.conv));
+        for (const char* pt : {"gdn.q", "gdn.k", "gdn.v"}) {
+            CAPTURE(pt);
+            const auto& w = whole_cap.at(pt).values;
+            std::vector<float> cat;
+            cat.reserve(w.size());
+            for (const auto* part : {&p1, &p2, &p3}) {
+                const auto& v = part->at(pt).values;
+                cat.insert(cat.end(), v.begin(), v.end());
+            }
+            CHECK(bitwise(cat, w));
+        }
+
+        // Full R = 2048 handover: n = 2048 reads window starting at tile 62 (rows 1984..2047).
+        {
+            state(f).write(0, kLayer, seed_rec, seed_conv);
+            t::HostTensor<float> x2k;
+            x2k.shape = {kLongR, 2048};
+            x2k.data = random_values(std::size_t{kLongR} * 2048, 88);
+            const auto cap = d.run_step(ChunkRows(g, 0, 0, kLongR).step(), kLongR, {"gdn.qkv"}, [&](t::StepContext& c) {
+                c.write(c.program.buffers().attn_x, x2k);
+                c.program.slots().gdn->run(kLayer);
+            });
+            const States got = read_states(f, 0);
+            const auto& qkv = cap.at("gdn.qkv").values;
+            REQUIRE(qkv.size() == static_cast<std::size_t>(kLongR) * kChannels);
+            std::vector<float> want_conv(kConv);
+            std::memcpy(
+                want_conv.data(), qkv.data() + static_cast<std::size_t>(kLongR - 3) * kChannels, kConv * sizeof(float));
+            CHECK(bitwise(got.conv, want_conv));
+        }
+
+        // GdnVariant::B chunk non-regression (uses gdn.history_out, coexists with Variant A's gdn.history_out_win).
+        {
+            t::Fixture& fb = t::Fixture::get(
+                {.layers = {kLayer},
+                 .precision = std::nullopt,
+                 .top = false,
+                 .sessions = 1,
+                 .gdn_fuse = std::string(""),
+                 .dense_stream = false});
+            t::Driver db(fb, "s1", kLayer);
+            q::Program& prog_b = db.program(t::kChunkR);
+            q::testing::set_slot(prog_b, "gdn", q::make_gdn(prog_b.env(), q::GdnVariant::B));
+            state(fb).write(0, kLayer, seed_rec, seed_conv);
+            const auto cap_b =
+                db.run_step(ChunkRows(g, 0, 0, 96).step(), t::kChunkR, {"gdn.qkv"}, [&](t::StepContext& c) {
+                    gdn_call(c, q::GdnVariant::B);
+                });
+            const States got_b = read_states(fb, 0);
+            const auto& qkv_b = cap_b.at("gdn.qkv").values;
+            REQUIRE(qkv_b.size() == std::size_t{96} * kChannels);
+            std::vector<float> want_b(kConv);
+            std::memcpy(want_b.data(), qkv_b.data() + static_cast<std::size_t>(93) * kChannels, kConv * sizeof(float));
+            CHECK(bitwise(got_b.conv, want_b));
+        }
+    }
+
     TEST_CASE("gdn: the same chunk twice is bitwise equal; other n and sets add no program") {
         t::Fixture& f = fixture();
         t::Driver d(f, "s1", kLayer);

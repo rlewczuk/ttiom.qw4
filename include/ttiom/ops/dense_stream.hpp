@@ -109,7 +109,7 @@ struct DenseStreamPlan {
     ttnn::DataType out_dtype = ttnn::DataType::BFLOAT16;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
     bool use_trid_ring = false;
-    // Circular-buffer byte sizes and the peak call-local DRAM scratch (interleaved W for Chunk rows).
+    // Circular-buffer byte sizes and peak call-local DRAM scratch (0 for direct decode and chunk paths).
     std::uint64_t cb_bytes = 0;
     std::uint64_t cb_in0 = 0;
     std::uint64_t cb_w = 0;
@@ -117,6 +117,16 @@ struct DenseStreamPlan {
     std::uint64_t cb_recv = 0;
     std::uint64_t cb_out = 0;
     std::uint64_t scratch_bytes = 0;
+    // Chunk-mode (M > 32, BankLocalNMajor) 2D-multicast tiling parameters.
+    std::uint32_t chunk_grid_x = 0;
+    std::uint32_t chunk_grid_y = 0;
+    std::uint32_t chunk_per_core_m = 0;
+    std::uint32_t chunk_per_core_n = 0;
+    std::uint32_t chunk_out_block_h = 0;
+    std::uint32_t chunk_out_block_w = 0;
+    std::uint32_t chunk_subblock_h = 0;
+    std::uint32_t chunk_subblock_w = 0;
+    std::uint32_t chunk_in0_block_w = 0;
     std::vector<tt::tt_metal::CoreCoord> cores;
     std::vector<std::uint32_t> core_bank;
     std::vector<std::uint32_t> core_n_start;
@@ -215,9 +225,8 @@ void unpack_rotating_bank_inplace(
 // - For M <= 32 (one tile row), runs the streaming kernels on `w` (packed per cfg.layout), including the
 //   split-K (cfg.split_k > 1) and matched K-block (cfg.accum_k_block) decode paths.
 // - For M > 32 (prefill, Chunk rows):
-//   * packed BankLocalNMajor BF16/BFP8_b weights: allocates a call-local interleaved [K, N] DRAM transient
-//     (reported in DenseStreamPlan::scratch_bytes), restores original tile order with an internal device unpack
-//     op, then runs ttnn::linear with dense::matmul_config(cfg.fidelity) into `out`;
+//   * packed BankLocalNMajor BF16/BFP8_b weights: runs direct 2D-multicast chunk matmul over the bank-local
+//     weight shards with matched K-block FP32 accumulation and zero DRAM scratch (`scratch_bytes == 0`);
 //   * unpacked INTERLEAVED weights: routes directly to ttnn::linear with dense::matmul_config(cfg.fidelity);
 //   * rejects RotatingBank, unsupported packed combinations (Bfp4B/Q8Code, other dtypes), non-INTERLEAVED
 //     `x`/`out`, cfg.split_k > 1 and cfg.accum_k_block != 0 with std::invalid_argument.

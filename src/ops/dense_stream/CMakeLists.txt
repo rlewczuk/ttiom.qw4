@@ -13,7 +13,9 @@ ttiom_embed_kernels(dense_stream
         splitk_reader
         splitk_compute
         splitk_writer
-        unpack
+        chunk_in0_reader
+        chunk_in1_writer
+        chunk_compute
 )
 
 target_sources(libttiom

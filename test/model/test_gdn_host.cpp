@@ -228,4 +228,55 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS(q::chunk_mask(1, untiled), std::invalid_argument);  // not whole fp32 tiles
     }
 
+    TEST_CASE("history_window: 64-row tile window covers [max(0, n - 3), n) across all tile boundaries") {
+        CHECK(q::kHistoryWindow == 64);
+        // R = 64 (minimum: 2 tiles) -> tile_start is always 0.
+        for (const int n : {0, 1, 2, 3, 32, 33, 34, 64}) {
+            CAPTURE(n);
+            CHECK(q::history_window_tile_start(n, 64) == 0);
+        }
+        // R = 2048 (64 tiles) -> check boundary values by hand.
+        CHECK(q::history_window_tile_start(0, 2048) == 0);
+        CHECK(q::history_window_tile_start(1, 2048) == 0);
+        CHECK(q::history_window_tile_start(3, 2048) == 0);
+        CHECK(q::history_window_tile_start(32, 2048) == 0);
+        CHECK(q::history_window_tile_start(33, 2048) == 0);  // straddles tile 0 & 1: rows 30, 31, 32
+        CHECK(q::history_window_tile_start(34, 2048) == 0);  // straddles tile 0 & 1: rows 31, 32, 33
+        CHECK(q::history_window_tile_start(35, 2048) == 1);  // rows 32, 33, 34 in tile 1
+        CHECK(q::history_window_tile_start(64, 2048) == 1);  // rows 61, 62, 63 in tile 1
+        CHECK(q::history_window_tile_start(65, 2048) == 1);  // straddles tile 1 & 2: rows 62, 63, 64
+        CHECK(q::history_window_tile_start(2047, 2048) == 62);
+        CHECK(q::history_window_tile_start(2048, 2048) == 62);  // clamped to R/32 - 2
+
+        // Handover window rows: verify against logical [history(0..2) || qkv(0..R-1)] for all edge n.
+        constexpr int R = 2048;
+        for (const int n : {0, 1, 2, 3, 4, 31, 32, 33, 34, 35, 64, 65, 2047, 2048}) {
+            CAPTURE(n);
+            const int win_base = q::history_window_tile_start(n, R) * 32;
+            std::vector<std::uint32_t> rows(q::kHistoryWindow + 3, 9);
+            q::history_handover_window_rows(n, R, rows);
+            for (int r = 0; r < q::kHistoryWindow + 3; ++r) {
+                CAPTURE(r);
+                const std::uint32_t want = n == 0                  ? skip_row
+                                           : r == n - win_base     ? 0U
+                                           : r == n + 1 - win_base ? 1U
+                                           : r == n + 2 - win_base ? 2U
+                                                                   : skip_row;
+                CHECK(rows[static_cast<std::size_t>(r)] == want);
+            }
+        }
+
+        // Refusals: invalid n, R, or span size.
+        std::vector<std::uint32_t> rows(q::kHistoryWindow + 3);
+        std::vector<std::uint32_t> wrong(q::kHistoryWindow + 2);
+        CHECK_THROWS_AS((void)q::history_window_tile_start(-1, 64), std::invalid_argument);
+        CHECK_THROWS_AS((void)q::history_window_tile_start(65, 64), std::invalid_argument);
+        CHECK_THROWS_AS((void)q::history_window_tile_start(0, 32), std::invalid_argument);
+        CHECK_THROWS_AS((void)q::history_window_tile_start(0, 96 - 1), std::invalid_argument);
+        CHECK_THROWS_AS(q::history_handover_window_rows(-1, 64, rows), std::invalid_argument);
+        CHECK_THROWS_AS(q::history_handover_window_rows(65, 64, rows), std::invalid_argument);
+        CHECK_THROWS_AS(q::history_handover_window_rows(1, 32, rows), std::invalid_argument);
+        CHECK_THROWS_AS(q::history_handover_window_rows(1, 64, wrong), std::invalid_argument);
+    }
+
 }  // TEST_SUITE

@@ -53,6 +53,7 @@ constexpr const char* kParts = "gdn.parts";
 constexpr const char* kMask = "gdn.mask";
 constexpr const char* kHistoryIn = "gdn.history_in";
 constexpr const char* kHistoryOut = "gdn.history_out";
+constexpr const char* kHistoryOutWin = "gdn.history_out_win";
 constexpr float kSoftplusBeta = 1.0f, kSoftplusThreshold = 20.0f;  // torch's F.softplus defaults
 
 // A bf16 Pack weight's values (bf16_values), widened exactly.
@@ -556,26 +557,34 @@ public:
         variant_(variant),
         options_(options),
         R_(static_cast<std::uint32_t>(env.R)),
-        // [history ‖ qkv]: rows 0 … 2 the set's history, row 3 + r the chunk's row r, fp32 (STATE's layout).
+        // [history ‖ qkv]: rows 0 … 2 the set's history, followed by the 64-row handover window (A) or full R (B).
         hq_(ttnn::zeros(
-            ttnn::Shape({1, 1, R_ + kHistory, kChannels}),
+            ttnn::Shape(
+                {1,
+                 1,
+                 (variant == GdnVariant::A ? static_cast<std::uint32_t>(kHistoryWindow) : R_) + kHistory,
+                 kChannels}),
             ttnn::DataType::FLOAT32,
             ttnn::Layout::ROW_MAJOR,
             std::ref(env.device),
             tt::tt_metal::MemoryConfig{})),
         g3_(ttnn::experimental::view(common_.g(), ttnn::Shape({1, R_, kHeads}))),
         beta3_(ttnn::experimental::view(common_.beta(), ttnn::Shape({1, R_, kHeads}))) {
-        std::vector<std::uint32_t> iota(R_);
-        for (std::uint32_t r = 0; r < R_; ++r) {
+        const std::uint32_t hq_qkv_rows = variant == GdnVariant::A ? static_cast<std::uint32_t>(kHistoryWindow) : R_;
+        std::vector<std::uint32_t> iota(hq_qkv_rows);
+        for (std::uint32_t r = 0; r < hq_qkv_rows; ++r) {
             iota[r] = r;
         }
         iota_ = ttnn::Tensor::from_vector(
-            std::move(iota), spec(ttnn::Shape({R_}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR), &env.device);
+            std::move(iota),
+            spec(ttnn::Shape({hq_qkv_rows}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR),
+            &env.device);
         const auto sets = static_cast<std::uint32_t>(state.sets());
+        const char* history_out_name = variant == GdnVariant::A ? kHistoryOutWin : kHistoryOut;
         for (const auto& [name, shape] :
              {std::pair<const char*, std::vector<std::uint32_t>>{kMask, {1, 1, R_ / 32, 1024}},
               {kHistoryIn, {kHistory * sets}},
-              {kHistoryOut, {R_ + kHistory}}}) {
+              {history_out_name, {hq_qkv_rows + kHistory}}}) {
             if (!env.tables.contains(name)) {
                 env.tables.add(name, shape);
             }
@@ -627,15 +636,20 @@ public:
         // Rows past n: g = 0 (no decay) and β = 0 (no write), so the Recurrent State sees only the valid rows.
         mul(common_.g(), mask_, common_.g());
         mul(common_.beta(), mask_, common_.beta());
-        // [history ‖ qkv]: the set's history, then the chunk's qkv in fp32 (exact: A's bf16 widens). A's fp32 copy
-        // and the untilized rows are temporaries of this one expression, freed before the conv (CHUNK review R1-1).
+        // [history ‖ qkv]: the set's history, then either A's 64-row handover window (exact bf16->fp32 widen) or B's
+        // full qkv. Temporaries of this expression are freed before the conv (CHUNK review R1-1).
         ops::write_rows(state_.conv(layer), env.tables.tensor(kHistoryIn), hq_, 0);
-        ops::write_rows(
-            ttnn::untilize(
-                variant_ == GdnVariant::A ? ttnn::typecast(common_.qkv(), ttnn::DataType::FLOAT32) : common_.qkv()),
-            iota_,
-            hq_,
-            kHistory);
+        if (variant_ == GdnVariant::A) {
+            const std::uint64_t tile_start =
+                static_cast<std::uint64_t>(tile_starts_.at(static_cast<std::size_t>(env.shape.chunk)));
+            const ttnn::Tensor qkv_win = dense::page_view(
+                common_.qkv(),
+                ttnn::Shape({1, 1, static_cast<std::uint32_t>(kHistoryWindow), kChannels}),
+                tile_start * (kChannels / 32));
+            ops::write_rows(ttnn::untilize(ttnn::typecast(qkv_win, ttnn::DataType::FLOAT32)), iota_, hq_, kHistory);
+        } else {
+            ops::write_rows(ttnn::untilize(common_.qkv()), iota_, hq_, kHistory);
+        }
 
         auto [q, kk, v] = conv(layer);
         point("gdn.q", layer, q, kQK);
@@ -673,9 +687,12 @@ public:
             env.point("gdn.core", layer, core);
         }
         common_.output(layer, k, o);
-        // The history handover: rows n … n + 2 of [history ‖ qkv] to the set's rows.
+        // The history handover: rows n … n + 2 of [history ‖ qkv] (shifted by win_base in A) to the set's rows.
         ops::write_rows(
-            hq_, env.tables.tensor(kHistoryOut), state_.conv(layer), kHistory * static_cast<std::uint32_t>(set));
+            hq_,
+            env.tables.tensor(variant_ == GdnVariant::A ? kHistoryOutWin : kHistoryOut),
+            state_.conv(layer),
+            kHistory * static_cast<std::uint32_t>(set));
     }
 
     void tables(const dense::Step& step, int chunk, StepTables& t) override {
@@ -687,7 +704,15 @@ public:
         const int set = state_.live_set(session);
         history_read_rows(set, t.host(kHistoryIn, chunk));
         chunk_mask(n, t.host(kMask, chunk));
-        history_handover_rows(n, t.host(kHistoryOut, chunk));
+        if (variant_ == GdnVariant::A) {
+            history_handover_window_rows(n, static_cast<int>(R_), t.host(kHistoryOutWin, chunk));
+            if (tile_starts_.size() <= static_cast<std::size_t>(chunk)) {
+                tile_starts_.resize(static_cast<std::size_t>(chunk) + 1, 0);
+            }
+            tile_starts_[static_cast<std::size_t>(chunk)] = history_window_tile_start(n, static_cast<int>(R_));
+        } else {
+            history_handover_rows(n, t.host(kHistoryOut, chunk));
+        }
         if (sets_.size() <= static_cast<std::size_t>(chunk)) {
             sets_.resize(static_cast<std::size_t>(chunk) + 1, 0);
         }
@@ -789,16 +814,17 @@ private:
     GdnVariant variant_;
     GdnChunkOptions options_;
     std::uint32_t R_;
-    ttnn::Tensor hq_;          // [1,1,R+3,8192] fp32 ROW_MAJOR: [history ‖ qkv]
-    ttnn::Tensor iota_;        // [R] u32: 0 … R − 1, qkv's rows into hq_ at row_offset 3
+    ttnn::Tensor hq_;          // [1,1,(A: 64 | B: R)+3,8192] fp32 ROW_MAJOR: [history ‖ qkv]
+    ttnn::Tensor iota_;        // [A: 64 | B: R] u32: 0 … len − 1, qkv's rows into hq_ at row_offset 3
     ttnn::Tensor mask_;        // gdn.mask as [1,1,R,32] fp32 TILE
     ttnn::Tensor g3_, beta3_;  // g and β as [1, R, 32]
     ttnn::Tensor eye_, tril_, ones_, masks_;
     std::map<int, std::array<ttnn::Tensor, kTaps>> taps_;  // by loaded GDN layer
-    ttnn::Tensor hist16_;          // A: [1,1,3,8192] bf16 ROW_MAJOR, the history as the kda conv reads it
-    ttnn::Tensor actual_start_;    // A: [1] u32 = 0
-    ttnn::Tensor conv_, prod_;     // B: [1,1,R,8192] fp32 TILE
-    std::vector<int> sets_ = {0};  // by chunk: the step's Session
+    ttnn::Tensor hist16_;                 // A: [1,1,3,8192] bf16 ROW_MAJOR, the history as the kda conv reads it
+    ttnn::Tensor actual_start_;           // A: [1] u32 = 0
+    ttnn::Tensor conv_, prod_;            // B: [1,1,R,8192] fp32 TILE
+    std::vector<int> sets_ = {0};         // by chunk: the step's Session
+    std::vector<int> tile_starts_ = {0};  // A, by chunk: 64-row qkv window's starting tile row
 };
 
 }  // namespace
