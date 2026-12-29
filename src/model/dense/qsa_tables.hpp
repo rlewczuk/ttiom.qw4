@@ -47,6 +47,10 @@ struct QsaTables {
     std::uint32_t kv_start = 0;                 //         lowest valid set's u·S/4 (none: 0)
     bool all_visible = true;                    //         true iff every valid row has ⌊(p + 1)/4⌋ ≤ 512
     bool has_valid_rows = false;                //         true iff the step has at least one active row
+    bool single_session_contiguous = false;     //         true iff 1 session run at device rows 0 .. n-1
+    std::uint32_t single_session = 0;           //         session id when single_session_contiguous
+    std::uint32_t single_start_pos = 0;         //         first position P when single_session_contiguous
+    std::uint32_t single_valid_rows = 0;        //         valid row count n when single_session_contiguous
     std::vector<std::uint32_t> windows;         // [R, 2]  (u·S/4, ⌊(p + 1)/4⌋)
     std::vector<std::uint32_t> list_tails;      // [R, 2]  (u·S/4 + ⌊(p + 1)/4⌋, (p + 1) mod 4)
 };

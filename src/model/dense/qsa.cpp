@@ -25,6 +25,7 @@
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/permute/permute.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
@@ -54,6 +55,7 @@
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
 #include "ttnn_compat/indexer_ops.hpp"
+#include "ttnn_compat/sdpa.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -89,6 +91,7 @@ constexpr const char* kKvLen = "qsa.kv_len";              // [1, 1]: max row_kv_
 constexpr const char* kKvStart = "qsa.kv_start";          // [1, 1]: lowest valid set's u·S/4
 constexpr const char* kWindows = "qsa.windows";           // [R, 2]: (u·S/4, ⌊(p + 1)/4⌋)
 constexpr const char* kListTails = "qsa.list_tails";      // [1, 1, R, 2]: (u·S/4 + ⌊(p + 1)/4⌋, (p + 1) mod 4)
+constexpr const char* kFlashCuSeqlens = "qsa.flash_cu_seqlens";  // [2]: {0, ceil32(P + n)} for windowed causal SDPA
 
 std::string str(double v) {
     std::ostringstream s;
@@ -459,6 +462,9 @@ public:
         if (qsa32_ && !qsa_fused_decode_) {
             k16_ = heads(d, kKvHeads, R_, kDim, bf16);
         }
+        if (R_ > 32U && !drafter_layer_.has_value() && !kv_only_ && qsa32_) {
+            q16_ = heads(d, kHeads, R_, kDim, bf16);
+        }
         // index_qk_proj's output padded when its weight is (WeightMatmul::width): qk_ is its first 640 columns, a page
         // view at R 32 (one tile row), else a slice after the matmul. Packed QSA writes 640 cols directly.
         if (qsa_packed_) {
@@ -554,6 +560,9 @@ public:
                  {kKvStart, {1, 1}},
                  {kWindows, {R_, 2}},
                  {kListTails, {1, 1, R_, 2}}});
+            if (R_ > 32U && !drafter_layer_.has_value()) {
+                table_specs.push_back({kFlashCuSeqlens, {2}});
+            }
         }
         for (const auto& [name, shape] : table_specs) {
             if (!env.tables.contains(name)) {
@@ -713,26 +722,11 @@ public:
         }
 
         // Scores and top blocks, per block of rows; the own points; gather/attention and output gate.
-        score(layer, i);
-        env_.point(kQsaOwnPicks, layer, picks_);
-        if (fused_4d_) {
-            const ttnn::Tensor& live_rows = t.tensor("live_rows");
-            ops::qsa_attention_groups(
-                qh_, state_.k(i), state_.v(i), picks_, t.tensor(kListTails), kScale, attn_, live_rows);
-            env_.point("qsa.attn", layer, attn_);
-            ops::qsa_out_gate(attn_, gate_, gated_, {}, live_rows);
-            if (env_.shape.points != nullptr) {
-                ttnn::Tensor gated_probe =
-                    gated_sharded_ ? ttnn::to_memory_config(gated_, tt::tt_metal::MemoryConfig{}) : gated_;
-                env_.point("qsa.gated", layer, gated_probe);
-            }
-        } else {
-            if (!list_) {
-                list_ =
-                    zeros(env_.device, ttnn::Shape({1, 1, R_, kList}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
-            }
-            ops::qsa_index_list(picks_, t.tensor(kListTails), *list_);
-            ops::qsa_attention(qh_, state_.k(i), state_.v(i), *list_, kScale, attn_);
+        const std::size_t chunk_idx = static_cast<std::size_t>(env_.shape.chunk);
+        const bool late_probe = score_or_pick_probing();
+        const bool use_flash = chunk_idx < flash_chunks_.size() && flash_chunks_[chunk_idx].eligible && !late_probe;
+        if (use_flash) {
+            run_flash_attention(i, flash_chunks_[chunk_idx]);
             env_.point("qsa.attn", layer, attn_);
             ttnn::sigmoid(
                 gate_,
@@ -742,6 +736,49 @@ public:
                 gate_);
             mul(attn_, gate_, gated_);
             env_.point("qsa.gated", layer, gated_);
+        } else {
+            if (chunk_idx < flash_chunks_.size() && flash_chunks_[chunk_idx].counted_flash && late_probe) {
+                flash_chunks_[chunk_idx].counted_flash = false;
+                if (dispatch_stats_.scorer_skipped_steps > 0U) {
+                    --dispatch_stats_.scorer_skipped_steps;
+                }
+                if (dispatch_stats_.flash_prefill_steps > 0U) {
+                    --dispatch_stats_.flash_prefill_steps;
+                }
+                dispatch_stats_.topk_path = QsaTopkPath::LegacyTopkLarge;
+                dispatch_stats_.last_scorer = QsaScorerPath::IndexerScoreDsa;
+                ++dispatch_stats_.legacy_scorer_steps;
+            }
+            score(layer, i);
+            env_.point(kQsaOwnPicks, layer, picks_);
+            if (fused_4d_) {
+                const ttnn::Tensor& live_rows = t.tensor("live_rows");
+                ops::qsa_attention_groups(
+                    qh_, state_.k(i), state_.v(i), picks_, t.tensor(kListTails), kScale, attn_, live_rows);
+                env_.point("qsa.attn", layer, attn_);
+                ops::qsa_out_gate(attn_, gate_, gated_, {}, live_rows);
+                if (env_.shape.points != nullptr) {
+                    ttnn::Tensor gated_probe =
+                        gated_sharded_ ? ttnn::to_memory_config(gated_, tt::tt_metal::MemoryConfig{}) : gated_;
+                    env_.point("qsa.gated", layer, gated_probe);
+                }
+            } else {
+                if (!list_) {
+                    list_ = zeros(
+                        env_.device, ttnn::Shape({1, 1, R_, kList}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+                }
+                ops::qsa_index_list(picks_, t.tensor(kListTails), *list_);
+                ops::qsa_attention(qh_, state_.k(i), state_.v(i), *list_, kScale, attn_);
+                env_.point("qsa.attn", layer, attn_);
+                ttnn::sigmoid(
+                    gate_,
+                    static_cast<int>(ttnn::operations::unary::VecMode::RC),
+                    ttnn::operations::unary::SigmoidMode::ACCURATE,
+                    std::nullopt,
+                    gate_);
+                mul(attn_, gate_, gated_);
+                env_.point("qsa.gated", layer, gated_);
+            }
         }
         if (gated_sharded_) {
             o_mm_->run_sharded(layer, gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
@@ -827,21 +864,47 @@ public:
             const std::uint32_t eff_kv_len = qsa_effective_kv_len(q, fused_4c_, env_.shape.points != nullptr);
             t.host(kKvLen, chunk)[0] = eff_kv_len;
             t.host(kKvStart, chunk)[0] = q.kv_start;
+            const bool flash_eligible = qsa_prefill_flash_enabled(R_, drafter_layer_.has_value(), kv_only_, q, false);
+            const bool use_flash = flash_eligible && !score_or_pick_probing();
+            if (R_ > 32U && !drafter_layer_.has_value()) {
+                if (flash_chunks_.size() <= static_cast<std::size_t>(chunk)) {
+                    flash_chunks_.resize(static_cast<std::size_t>(chunk) + 1);
+                }
+                flash_chunks_[static_cast<std::size_t>(chunk)] = FlashChunkInfo{
+                    .eligible = flash_eligible,
+                    .counted_flash = use_flash && q.has_valid_rows,
+                    .session = q.single_session,
+                    .start_pos = q.single_start_pos,
+                    .valid_rows = q.single_valid_rows};
+                std::vector<std::uint32_t>& cu = t.host(kFlashCuSeqlens, chunk);
+                cu[0] = 0U;
+                cu[1] = (flash_eligible && q.single_start_pos > 0U)
+                            ? (((q.single_start_pos + q.single_valid_rows + 31U) / 32U) * 32U)
+                            : 32U;
+            }
             if (q.has_valid_rows) {
-                dispatch_stats_.last_kv_len = eff_kv_len;
-                if (fused_4c_) {
-                    dispatch_stats_.topk_path = QsaTopkPath::FusedRadix;
-                    if (eff_kv_len == 0U) {
-                        dispatch_stats_.last_scorer = QsaScorerPath::Skipped;
-                        ++dispatch_stats_.scorer_skipped_steps;
-                    } else {
-                        dispatch_stats_.last_scorer = QsaScorerPath::QsaScan;
-                        ++dispatch_stats_.qsa_scan_steps;
-                    }
+                if (use_flash) {
+                    dispatch_stats_.last_kv_len = 0U;
+                    dispatch_stats_.topk_path = QsaTopkPath::None;
+                    dispatch_stats_.last_scorer = QsaScorerPath::Skipped;
+                    ++dispatch_stats_.scorer_skipped_steps;
+                    ++dispatch_stats_.flash_prefill_steps;
                 } else {
-                    dispatch_stats_.topk_path = QsaTopkPath::LegacyTopkLarge;
-                    dispatch_stats_.last_scorer = QsaScorerPath::IndexerScoreDsa;
-                    ++dispatch_stats_.legacy_scorer_steps;
+                    dispatch_stats_.last_kv_len = eff_kv_len;
+                    if (fused_4c_) {
+                        dispatch_stats_.topk_path = QsaTopkPath::FusedRadix;
+                        if (eff_kv_len == 0U) {
+                            dispatch_stats_.last_scorer = QsaScorerPath::Skipped;
+                            ++dispatch_stats_.scorer_skipped_steps;
+                        } else {
+                            dispatch_stats_.last_scorer = QsaScorerPath::QsaScan;
+                            ++dispatch_stats_.qsa_scan_steps;
+                        }
+                    } else {
+                        dispatch_stats_.topk_path = QsaTopkPath::LegacyTopkLarge;
+                        dispatch_stats_.last_scorer = QsaScorerPath::IndexerScoreDsa;
+                        ++dispatch_stats_.legacy_scorer_steps;
+                    }
                 }
             }
         }
@@ -907,6 +970,109 @@ public:
     }
 
 private:
+    struct FlashChunkInfo {
+        bool eligible = false;
+        bool counted_flash = false;
+        std::uint32_t session = 0;
+        std::uint32_t start_pos = 0;
+        std::uint32_t valid_rows = 0;
+    };
+
+    bool score_or_pick_probing() const {
+        return env_.shape.points != nullptr &&
+               (env_.shape.points->wants(kQsaOwnScores) || env_.shape.points->wants(kQsaOwnPicks));
+    }
+
+    // Tiled causal FlashAttention for all-visible single-session Chunk Steps (P + n <= 2048, P % 32 == 0).
+    void run_flash_attention(int i, const FlashChunkInfo& fc) {
+        const std::uint32_t s_q = ((fc.valid_rows + 31U) / 32U) * 32U;
+        const std::uint32_t s_k = ((fc.start_pos + fc.valid_rows + 31U) / 32U) * 32U;
+
+        if (qsa32_) {
+            ttnn::typecast(qh_, ttnn::DataType::BFLOAT16, std::nullopt, q16_);
+        }
+        const ttnn::Tensor& q_full = qsa32_ ? q16_ : qh_;
+        std::optional<ttnn::Tensor> q_slice;
+        if (s_q < R_) {
+            q_slice = ttnn::slice(q_full, Index{0, 0, 0, 0}, Index{1, kHeads, s_q, kDim}, kStep);
+        }
+        const ttnn::Tensor& q_sdpa = q_slice ? *q_slice : q_full;
+
+        std::optional<ttnn::Tensor> k_slice, v_slice;
+        const ttnn::Tensor* k_sdpa = nullptr;
+        const ttnn::Tensor* v_sdpa = nullptr;
+        if (fc.start_pos == 0U) {
+            const ttnn::Tensor& k_full = qsa32_ ? k16_ : kh_;
+            if (s_q < R_) {
+                k_slice = ttnn::slice(k_full, Index{0, 0, 0, 0}, Index{1, kKvHeads, s_q, kDim}, kStep);
+                v_slice = ttnn::slice(vh_, Index{0, 0, 0, 0}, Index{1, kKvHeads, s_q, kDim}, kStep);
+                k_sdpa = &*k_slice;
+                v_sdpa = &*v_slice;
+            } else {
+                k_sdpa = &k_full;
+                v_sdpa = &vh_;
+            }
+        } else {
+            const std::uint32_t u = fc.session;
+            k_slice = ttnn::slice(state_.k(i), Index{u, 0, 0, 0}, Index{u + 1U, kKvHeads, s_k, kDim}, kStep);
+            v_slice = ttnn::slice(state_.v(i), Index{u, 0, 0, 0}, Index{u + 1U, kKvHeads, s_k, kDim}, kStep);
+            k_sdpa = &*k_slice;
+            v_sdpa = &*v_slice;
+        }
+
+        const ttnn::operations::transformer::SDPAProgramConfig cfg{
+            .compute_with_storage_grid_size = env_.device.compute_with_storage_grid_size(),
+            .sub_core_grids = std::nullopt,
+            .q_chunk_size = std::min<std::size_t>(128U, s_q),
+            .k_chunk_size = std::min<std::size_t>(256U, s_k),
+            .exp_approx_mode = false};
+
+        const std::optional<ttnn::Tensor> cu_window =
+            fc.start_pos > 0U ? std::optional<ttnn::Tensor>(env_.tables.tensor(kFlashCuSeqlens)) : std::nullopt;
+        ttnn::Tensor out_bf16 = ttnn::transformer::scaled_dot_product_attention(
+            q_sdpa,
+            *k_sdpa,
+            *v_sdpa,
+            std::nullopt,
+            true,
+            kScale,
+            std::nullopt,
+            std::nullopt,
+            cfg,
+            hifi4_,
+            std::nullopt,
+            cu_window,
+            fc.start_pos,
+            std::nullopt,
+            true);
+
+        if (s_q == R_) {
+            if (qsa32_) {
+                ttnn::typecast(out_bf16, ttnn::DataType::FLOAT32, std::nullopt, attn_);
+            } else {
+                ttnn::copy(out_bf16, attn_);
+            }
+        } else {
+            if (qsa32_) {
+                ttnn::Tensor out_f32 = ttnn::typecast(out_bf16, ttnn::DataType::FLOAT32);
+                ttnn::experimental::slice_write(out_f32, attn_, Index{0, 0, 0, 0}, Index{1, 1, s_q, kQ}, kStep);
+                out_f32.deallocate();
+            } else {
+                ttnn::experimental::slice_write(out_bf16, attn_, Index{0, 0, 0, 0}, Index{1, 1, s_q, kQ}, kStep);
+            }
+        }
+        out_bf16.deallocate();
+        if (q_slice) {
+            q_slice->deallocate();
+        }
+        if (k_slice) {
+            k_slice->deallocate();
+        }
+        if (v_slice) {
+            v_slice->deallocate();
+        }
+    }
+
     void ensure_unfused_prep_scratch() {
         if (rope32_.has_value()) {
             return;
@@ -1183,6 +1349,7 @@ private:
     ttnn::Tensor qp_, q_, gate_, q_normed_, k_, k_normed_, v_, attn_, gated_;
     ttnn::Tensor qh_, kh_, vh_;  // head-major [1,16|2|2,R,256]: page views of the token-major ones at R 32
     ttnn::Tensor k16_;           // fp32 attention: kh_ in bf16, the K write's source
+    ttnn::Tensor q16_;           // fp32 chunk attention: qh_ in bf16, FlashAttention's Q input
     // The indexer: index_qk_proj's out [R, 640] (its dtype; qk32_ its fp32 copy otherwise), q [R, 512] fp32, normed
     // q, head-major [1,4,R,128] (a page view at R 32; ix_q16_ its bf16 copy, the scorer's), the raw key [R, 128] fp32.
     ttnn::Tensor qk_, qk32_, ix_q_, ix_q_normed_, ix_qh_, ix_q16_, raw_;
@@ -1201,6 +1368,7 @@ private:
     std::optional<Rope32Scratch> rope32_;
     std::map<int, LayerConsts> consts_;                           // by loaded QSA layer
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans_;  // by chunk: (kv_start, kv_len), the probe's
+    std::vector<FlashChunkInfo> flash_chunks_;                    // by chunk: causal FlashAttention dispatch state
     std::optional<WeightMatmul> q_mm_, k_mm_, v_mm_;
     std::optional<WeightMatmul> o_mm_;
     std::optional<WeightMatmul> qk_mm_;
@@ -1255,6 +1423,12 @@ bool qsa_fused_gather_enabled(
 bool qsa_fused_select_enabled(
     std::uint32_t R, bool is_drafter, bool kv_only, bool qsa_fused, bool qsa32, bool ix32, ttnn::DataType kv_dtype) {
     return !is_drafter && !kv_only && R == 32 && qsa_fused && qsa32 && ix32 && kv_dtype == ttnn::DataType::BFLOAT8_B;
+}
+
+bool qsa_prefill_flash_enabled(std::uint32_t R, bool is_drafter, bool kv_only, const QsaTables& q, bool probing) {
+    return R > 32U && !is_drafter && !kv_only && !probing && q.single_session_contiguous && q.all_visible &&
+           (q.single_start_pos % 32U) == 0U &&
+           (std::uint64_t{q.single_start_pos} + q.single_valid_rows) <= std::uint64_t{kBudget};
 }
 
 std::uint32_t qsa_effective_kv_len(const QsaTables& q, bool fused_select, bool probing) {

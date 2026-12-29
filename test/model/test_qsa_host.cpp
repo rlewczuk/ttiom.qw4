@@ -689,6 +689,117 @@ TEST_SUITE("host") {
         }
     }
 
+    TEST_CASE("qsa_prefill_flash_enabled: single-session contiguous P+n <= 2048 with P % 32 == 0 and R > 32") {
+        constexpr std::int64_t kLongS = 4096;
+        constexpr std::uint32_t kChunkR = 2048;
+
+        const auto make_chunk = [&](int set, std::int64_t start_pos, int n) {
+            StepOf s;
+            s.add(set, start_pos, n);
+            return q::qsa_tables(s.step(), static_cast<int>(kChunkR), kSets, kLongS);
+        };
+
+        // Full P = 0, n = 2048 chunk: enabled, and each single guard flipped off disables it.
+        {
+            const q::QsaTables t = make_chunk(0, 0, 2048);
+            CHECK(t.single_session_contiguous);
+            CHECK(t.single_session == 0U);
+            CHECK(t.single_start_pos == 0U);
+            CHECK(t.single_valid_rows == 2048U);
+            CHECK(t.all_visible);
+            CHECK(q::qsa_prefill_flash_enabled(kChunkR, false, false, t, false));
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(32, false, false, t, false));
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(0, false, false, t, false));
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, true, false, t, false));
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, true, t, false));
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, false, t, true));
+        }
+
+        // Partial P = 0, n = 700 (n < R) on non-zero session: enabled.
+        {
+            const q::QsaTables t = make_chunk(2, 0, 700);
+            CHECK(t.single_session_contiguous);
+            CHECK(t.single_session == 2U);
+            CHECK(t.single_start_pos == 0U);
+            CHECK(t.single_valid_rows == 700U);
+            CHECK(q::qsa_prefill_flash_enabled(kChunkR, false, false, t, false));
+        }
+
+        // Non-zero tile-aligned P: P = 512, n = 512 (P + n = 1024) and P = 1024, n = 1024 (P + n = 2048).
+        {
+            const q::QsaTables t1 = make_chunk(1, 512, 512);
+            CHECK(t1.single_session_contiguous);
+            CHECK(t1.single_session == 1U);
+            CHECK(t1.single_start_pos == 512U);
+            CHECK(t1.single_valid_rows == 512U);
+            CHECK(q::qsa_prefill_flash_enabled(kChunkR, false, false, t1, false));
+
+            const q::QsaTables t2 = make_chunk(0, 1024, 1024);
+            CHECK(q::qsa_prefill_flash_enabled(kChunkR, false, false, t2, false));
+        }
+
+        // Boundary P + n == 2049 (even when all_visible is still true at p = 2048): disabled.
+        {
+            const q::QsaTables t = make_chunk(0, 1024, 1025);
+            CHECK(t.single_session_contiguous);
+            CHECK(t.all_visible);
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, false, t, false));
+        }
+
+        // Boundary P = 2048, n = 64: disabled.
+        {
+            const q::QsaTables t = make_chunk(0, 2048, 64);
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, false, t, false));
+        }
+
+        // Non-tile-aligned P (P % 32 != 0): disabled.
+        {
+            const q::QsaTables t = make_chunk(0, 16, 64);
+            CHECK(t.single_session_contiguous);
+            CHECK(t.single_start_pos == 16U);
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, false, t, false));
+        }
+
+        // Empty step: disabled.
+        {
+            StepOf empty;
+            const q::QsaTables t = q::qsa_tables(empty.step(), static_cast<int>(kChunkR), kSets, kLongS);
+            CHECK_FALSE(t.single_session_contiguous);
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, false, t, false));
+        }
+
+        // Multi-session step: disabled.
+        {
+            StepOf multi;
+            multi.add(0, 0, 32);
+            multi.add(1, 0, 32);
+            const q::QsaTables t = q::qsa_tables(multi.step(), static_cast<int>(kChunkR), kSets, kLongS);
+            CHECK_FALSE(t.single_session_contiguous);
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, false, t, false));
+        }
+
+        // Sparse non-contiguous device rows (single session, but row != 0..n-1): disabled.
+        {
+            const std::vector<q::QsaRow> shifted{
+                {.row = 1, .session = 0, .pos = 0}, {.row = 2, .session = 0, .pos = 1}};
+            const q::QsaTables t_shifted = q::qsa_tables_rows(shifted, static_cast<int>(kChunkR), kSets, kLongS, 4);
+            CHECK_FALSE(t_shifted.single_session_contiguous);
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, false, t_shifted, false));
+
+            const std::vector<q::QsaRow> swapped{
+                {.row = 1, .session = 0, .pos = 0}, {.row = 0, .session = 0, .pos = 1}};
+            const q::QsaTables t_swapped = q::qsa_tables_rows(swapped, static_cast<int>(kChunkR), kSets, kLongS, 4);
+            CHECK_FALSE(t_swapped.single_session_contiguous);
+            CHECK_FALSE(q::qsa_prefill_flash_enabled(kChunkR, false, false, t_swapped, false));
+        }
+
+        // QsaSelectDispatchStats carries flash_prefill_steps initialized to 0.
+        {
+            const q::QsaSelectDispatchStats stats{};
+            CHECK(stats.flash_prefill_steps == 0U);
+        }
+    }
+
     TEST_CASE("golden_block_picks: blocks in golden's order + base, then -1; refusals") {
         namespace t = ttiom::test::qwen4;
         const auto row_of = [](const std::vector<std::int64_t>& blocks, std::vector<std::int64_t> tail) {

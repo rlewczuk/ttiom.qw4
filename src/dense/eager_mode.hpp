@@ -58,6 +58,7 @@ public:
     void chunk_begin(int first_row) override;
     // Drops the overrides; then std::logic_error naming the required ones no point reached.
     void step_end() override;
+    bool wants(std::string_view name) const override;
 
 private:
     using Key = std::pair<std::string, int>;

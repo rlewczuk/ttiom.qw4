@@ -77,8 +77,13 @@ QsaTables qsa_tables_rows(std::span<const QsaRow> rows, int R, int sets, std::in
     std::vector<bool> seen(static_cast<std::size_t>(std::max(sets, 0)), false);
     std::vector<bool> used_row(n, false);
     int lowest = -1;
+    int run_count = 0;
+    bool contiguous_rows = !rows.empty();
+    int first_session = 0;
+    std::int64_t first_start_pos = 0;
     for (std::size_t first = 0; first < rows.size();) {
         // One set's run [first, end) at positions P_u … P_end − 1.
+        ++run_count;
         const int u = rows[first].session;
         if (u < 0 || u >= sets) {
             refuse(
@@ -91,6 +96,10 @@ QsaTables qsa_tables_rows(std::span<const QsaRow> rows, int R, int sets, std::in
         seen[static_cast<std::size_t>(u)] = true;
         lowest = lowest < 0 ? u : std::min(lowest, u);
         const std::int64_t P = rows[first].pos;
+        if (run_count == 1) {
+            first_session = u;
+            first_start_pos = P;
+        }
         std::size_t end = first + 1;
         while (end < rows.size() && rows[end].session == u) {
             if (rows[end].pos != P + static_cast<std::int64_t>(end - first)) {
@@ -112,6 +121,9 @@ QsaTables qsa_tables_rows(std::span<const QsaRow> rows, int R, int sets, std::in
             const int dr_i = rows[k].row;
             if (dr_i < 0 || dr_i >= R) {
                 refuse("device row " + std::to_string(dr_i) + " outside [0, " + std::to_string(R) + ")");
+            }
+            if (dr_i != static_cast<int>(k)) {
+                contiguous_rows = false;
             }
             const auto dr = static_cast<std::size_t>(dr_i);
             if (used_row[dr]) {
@@ -148,6 +160,12 @@ QsaTables qsa_tables_rows(std::span<const QsaRow> rows, int R, int sets, std::in
             t.kv_len = std::max(t.kv_len, t.row_kv_len[dr]);
         }
         first = end;
+    }
+    if (run_count == 1 && contiguous_rows) {
+        t.single_session_contiguous = true;
+        t.single_session = u32(first_session);
+        t.single_start_pos = u32(first_start_pos);
+        t.single_valid_rows = u32(static_cast<std::int64_t>(rows.size()));
     }
     t.kv_start = lowest < 0 ? 0 : u32(lowest * quarter);
     return t;

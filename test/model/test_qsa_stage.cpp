@@ -988,7 +988,7 @@ TEST_SUITE("stage") {
             bool runs_layer(int layer) const override { return inner_.runs_layer(layer); }
             void step_end() override { inner_.step_end(); }
             bool preserves_fused_path() const override { return inner_.preserves_fused_path(); }
-            bool wants(std::string_view name) const override { return inner_.wants(name); }
+            bool wants(std::string_view name) const override { return name == q::kQsaOwnScores || inner_.wants(name); }
             void at_point(
                 std::string_view name,
                 int layer,
@@ -2932,6 +2932,230 @@ TEST_SUITE("stage") {
             std::sort(asc_sorted.begin(), asc_sorted.end());
             std::sort(desc_sorted.begin(), desc_sorted.end());
             CHECK(asc_sorted == desc_sorted);
+        }
+    }
+
+    TEST_CASE(
+        "qsa: prefill causal FlashAttention matches ops::qsa_attention, keeps state bitwise identical, and leaks no "
+        "DRAM") {
+        constexpr int kFlashR = 2048;
+        constexpr int kWidth = 4096;
+        constexpr double kMinCosine = 0.99999;
+        constexpr double kMaxAbsAttn = 4e-2;  // BF16 SDPA output/out_im: ~2.5 BF16 ULPs at max|ref| ≈ 3.37
+        constexpr double kMaxAbsGated = 2e-2;
+        constexpr double kMaxRelL2 = 5e-3;
+
+        t::Fixture& f = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .sessions = 1, .context_length = kSmallC, .kv_format = "bf16"});
+        q::QsaState& st = state(f);
+        const int qi = q::qsa_index(f.recipe().args(), kLayer);
+        t::Driver d(f, "s1", kLayer);
+        const t::Golden& g = d.golden();
+        const t::HostTensor<float> base_x = g.rows(kLayer, "attn.x", 0, 96);
+        const std::size_t x_w = static_cast<std::size_t>(base_x.shape[1]);
+
+        const auto make_x = [&](int R, int valid_rows, std::int64_t start_pos) {
+            t::HostTensor<float> out{.shape = {R, static_cast<std::int64_t>(x_w)}, .data = {}};
+            out.data.resize(static_cast<std::size_t>(R) * x_w, 0.0F);
+            for (int r = 0; r < valid_rows; ++r) {
+                const std::int64_t pos = start_pos + r;
+                const std::size_t src_row = pos == 0 ? 0U : 1U + static_cast<std::size_t>((pos - 1) % 95);
+                std::copy_n(
+                    base_x.data.data() + (src_row * x_w), x_w, out.data.data() + (static_cast<std::size_t>(r) * x_w));
+            }
+            return out;
+        };
+
+        const auto make_step = [&](std::int64_t start_pos, int n) {
+            std::vector<std::int32_t> tokens(static_cast<std::size_t>(n), 7);
+            return ttiom::dense::Step{
+                .mode = ttiom::dense::Mode::Prefill,
+                .tokens = std::move(tokens),
+                .start_pos = start_pos,
+                .logits = ttiom::dense::Logits::None};
+        };
+
+        const auto zero_state = [&]() {
+            const auto zero_tensor = [&](const ttnn::Tensor& t) {
+                const ttnn::Tensor z = ttnn::zeros(
+                    t.logical_shape(), t.dtype(), t.layout(), std::ref(device()), tt::tt_metal::MemoryConfig{});
+                ttnn::copy(z, t);
+            };
+            zero_tensor(st.k(qi));
+            zero_tensor(st.v(qi));
+            zero_tensor(st.pooled(qi));
+            zero_tensor(st.tail(qi));
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        };
+
+        struct RunOut {
+            std::vector<float> attn;
+            std::vector<float> gated;
+            q::QsaSelectDispatchStats stats;
+            t::QsaBytes state_bytes;
+        };
+
+        const auto run_chunk = [&](int R, std::int64_t start_pos, int n, bool force_sparse) -> RunOut {
+            q::Program& prog = d.program(R);
+            q::Stage& stg = *prog.slots().qsa;
+            const ttiom::dense::Step step = make_step(start_pos, n);
+
+            d.eager().clear();
+            d.eager().probe("qsa.attn", kLayer);
+            d.eager().probe("qsa.gated", kLayer);
+            if (force_sparse) {
+                d.eager().probe(q::kQsaOwnPicks, kLayer);
+            }
+            d.eager().step_begin(step);
+
+            q::reset_qsa_select_dispatch_stats(stg);
+            prog.tables(std::span<const ttiom::dense::Step>(&step, 1));
+            prog.write_tables(0);
+            d.env(R).rows = n;
+            ++d.env(R).step;
+
+            const t::HostTensor<float> x = make_x(R, n, start_pos);
+            q::Buffers& b = prog.buffers();
+            const auto write_x = [&](ttnn::Tensor& dst) {
+                const tt::tt_metal::TensorSpec sp(
+                    dst.logical_shape(),
+                    tt::tt_metal::TensorLayout(
+                        dst.dtype(), tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+                if (dst.dtype() == ttnn::DataType::BFLOAT16) {
+                    std::vector<bfloat16> bf(x.data.size());
+                    for (std::size_t i = 0; i < x.data.size(); ++i) {
+                        bf[i] = bfloat16(x.data[i]);
+                    }
+                    ttnn::copy_to_device(ttnn::Tensor::from_vector(std::move(bf), sp), dst);
+                } else {
+                    ttnn::copy_to_device(ttnn::Tensor::from_vector(x.data, sp), dst);
+                }
+            };
+            write_x(b.attn_x);
+            write_x(b.attn_x32);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+            stg.run(kLayer);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            d.eager().step_end();
+
+            const std::span<const float> attn_s = d.eager().probed("qsa.attn", kLayer);
+            const std::span<const float> gated_s = d.eager().probed("qsa.gated", kLayer);
+            REQUIRE(attn_s.size() == static_cast<std::size_t>(n) * kWidth);
+            REQUIRE(gated_s.size() == static_cast<std::size_t>(n) * kWidth);
+
+            return {
+                .attn = {attn_s.begin(), attn_s.end()},
+                .gated = {gated_s.begin(), gated_s.end()},
+                .stats = q::qsa_select_dispatch_stats(stg),
+                .state_bytes = t::read_qsa_bytes(st, qi, 0, start_pos + n)};
+        };
+
+        const auto check_close = [&](std::string_view label,
+                                     const std::vector<float>& got,
+                                     const std::vector<float>& ref,
+                                     double max_abs_bound) {
+            const td::Metrics m = td::compare(got, ref);
+            double dot = 0.0, na = 0.0, nb = 0.0, max_ref = 0.0;
+            for (std::size_t idx = 0; idx < got.size(); ++idx) {
+                const double a = got[idx];
+                const double b = ref[idx];
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+                max_ref = std::max(max_ref, std::abs(b));
+            }
+            const double cosine = dot / (std::sqrt(na) * std::sqrt(nb));
+            MESSAGE(
+                label << ": cosine=" << cosine << " pcc=" << m.pcc << " max_abs=" << m.max_abs << " max_ref=" << max_ref
+                      << " rel_l2=" << m.rel_l2);
+            CHECK(m.nonfinite_equal);
+            CHECK(cosine >= kMinCosine);
+            CHECK(m.max_abs <= max_abs_bound);
+            CHECK(m.rel_l2 <= kMaxRelL2);
+        };
+
+        // 1. Full chunk: R = 2048, P = 0, n = 2048.
+        {
+            zero_state();
+            const RunOut flash = run_chunk(kFlashR, 0, 2048, false);
+            CHECK(flash.stats.flash_prefill_steps == 1U);
+            CHECK(flash.stats.last_scorer == q::QsaScorerPath::Skipped);
+            CHECK(flash.stats.topk_path == q::QsaTopkPath::None);
+
+            zero_state();
+            const RunOut ref = run_chunk(kFlashR, 0, 2048, true);
+            CHECK(ref.stats.flash_prefill_steps == 0U);
+            CHECK(ref.stats.legacy_scorer_steps == 1U);
+
+            check_close("flash P=0 n=2048 qsa.attn", flash.attn, ref.attn, kMaxAbsAttn);
+            check_close("flash P=0 n=2048 qsa.gated", flash.gated, ref.gated, kMaxAbsGated);
+            CHECK(flash.state_bytes == ref.state_bytes);
+        }
+
+        // 2. Partial chunk: R = 2048, P = 0, n = 700 (n < R).
+        {
+            zero_state();
+            const RunOut flash = run_chunk(kFlashR, 0, 700, false);
+            CHECK(flash.stats.flash_prefill_steps == 1U);
+
+            zero_state();
+            const RunOut ref = run_chunk(kFlashR, 0, 700, true);
+            CHECK(ref.stats.flash_prefill_steps == 0U);
+
+            check_close("flash P=0 n=700 qsa.attn", flash.attn, ref.attn, kMaxAbsAttn);
+            check_close("flash P=0 n=700 qsa.gated", flash.gated, ref.gated, kMaxAbsGated);
+            CHECK(flash.state_bytes == ref.state_bytes);
+        }
+
+        // 3. Non-zero P: prime [0, 512), then run R = 2048, P = 512, n = 512 (P + n = 1024 <= 2048).
+        {
+            zero_state();
+            (void)run_chunk(kFlashR, 0, 512, false);
+            const RunOut flash = run_chunk(kFlashR, 512, 512, false);
+            CHECK(flash.stats.flash_prefill_steps == 1U);
+
+            zero_state();
+            (void)run_chunk(kFlashR, 0, 512, true);
+            const RunOut ref = run_chunk(kFlashR, 512, 512, true);
+            CHECK(ref.stats.flash_prefill_steps == 0U);
+
+            check_close("flash P=512 n=512 qsa.attn", flash.attn, ref.attn, kMaxAbsAttn);
+            check_close("flash P=512 n=512 qsa.gated", flash.gated, ref.gated, kMaxAbsGated);
+            CHECK(flash.state_bytes == ref.state_bytes);
+        }
+
+        // 4. Fallback verification: P = 2048, n = 64 (P + n > 2048) and R = 32 do not increment flash_prefill_steps.
+        {
+            const RunOut past = run_chunk(kFlashR, 2048, 64, false);
+            CHECK(past.stats.flash_prefill_steps == 0U);
+            CHECK(past.stats.legacy_scorer_steps == 1U);
+
+            const RunOut dec = run_chunk(t::kDecodeR, 0, 1, false);
+            CHECK(dec.stats.flash_prefill_steps == 0U);
+        }
+
+        // 5. DRAM allocation hygiene across repeated FlashAttention runs (P = 0 and P = 512).
+        {
+            q::Program& prog = d.program(kFlashR);
+            q::Stage& stg = *prog.slots().qsa;
+            ttiom::dense::PointSink* const saved = d.env(kFlashR).points;
+            d.env(kFlashR).points = nullptr;
+            const auto run_silent_flash = [&](std::int64_t start_pos, int n) {
+                const ttiom::dense::Step step = make_step(start_pos, n);
+                prog.tables(std::span<const ttiom::dense::Step>(&step, 1));
+                prog.write_tables(0);
+                d.env(kFlashR).rows = n;
+                ++d.env(kFlashR).step;
+                stg.run(kLayer);
+                tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            };
+            // Warm up both P = 0 and P = 512 program cache entries, then verify zero net DRAM/L1 leak.
+            run_silent_flash(0, 2048);
+            run_silent_flash(512, 512);
+            td::expect_no_allocation(device(), [&] { run_silent_flash(0, 2048); });
+            td::expect_no_allocation(device(), [&] { run_silent_flash(512, 512); });
+            d.env(kFlashR).points = saved;
         }
     }
 }  // TEST_SUITE

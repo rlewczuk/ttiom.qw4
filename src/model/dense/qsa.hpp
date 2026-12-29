@@ -49,6 +49,11 @@ bool qsa_fused_gather_enabled(
 bool qsa_fused_select_enabled(
     std::uint32_t R, bool is_drafter, bool kv_only, bool qsa_fused, bool qsa32, bool ix32, ttnn::DataType kv_dtype);
 
+// True when tiled causal FlashAttention activates in Qsa::run for a Chunk Step: R > 32, Backbone non-kv_only,
+// single-session contiguous rows [0, n), all_visible, tile-aligned start position P % 32 == 0, P + n <= 2048,
+// and no score/pick probe requested. Host.
+bool qsa_prefill_flash_enabled(std::uint32_t R, bool is_drafter, bool kv_only, const QsaTables& q, bool probing);
+
 // Device-visible kv_len written to `qsa.kv_len`: 0 when fused 4C decode runs with all valid rows ≤ 512 visible groups
 // (`all_visible`) and no probe sink is attached (so `ops::qsa_scan` early-exits without reading pooled keys);
 // otherwise the real `q.kv_len`. Host.
@@ -64,6 +69,7 @@ struct QsaSelectDispatchStats {
     std::uint64_t scorer_skipped_steps = 0;
     std::uint64_t qsa_scan_steps = 0;
     std::uint64_t legacy_scorer_steps = 0;
+    std::uint64_t flash_prefill_steps = 0;
     std::uint32_t last_kv_len = 0;
     bool topk_telemetry_enabled = false;
     std::uint64_t topk_shortcut_rows = 0;

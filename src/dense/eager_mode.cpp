@@ -152,6 +152,17 @@ void EagerMode::step_begin(const Step& step) {
 
 bool EagerMode::runs_layer(int layer) const { return !only_layer_ || layer == *only_layer_; }
 
+bool EagerMode::wants(std::string_view name) const {
+    const auto has_probe = std::any_of(probes_.begin(), probes_.end(), [&](const Key& k) { return k.first == name; });
+    if (has_probe) {
+        return true;
+    }
+    const auto has_override = [&](const std::map<Key, Override>& m) {
+        return std::any_of(m.begin(), m.end(), [&](const auto& kv) { return kv.first.first == name; });
+    };
+    return has_override(pending_) || has_override(active_);
+}
+
 void EagerMode::chunk_begin(int first_row) {
     sweep_ = true;
     first_row_ = first_row;
