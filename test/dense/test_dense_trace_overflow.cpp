@@ -109,11 +109,18 @@ std::string overflow(Adds& adds, int layers, int ops) {
         traces.capture([&](SegmentId id) { adds.add(id.kind == SegmentId::Kind::H ? ops : 1); });
     } catch (const std::runtime_error& e) {
         CHECK(traces.ids().empty());  // every capture released
+        CHECK(traces.stats().bytes.empty());
+        CHECK(traces.stats().total_bytes == 0);
+        CHECK(traces.stats().region_bytes == kRegion);
         return e.what();
     }
     FAIL("capture() did not throw");
     return {};
 }
+
+struct CallbackError final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 }  // namespace
 
@@ -147,6 +154,63 @@ TEST_CASE("one capture past the region by its count: Traces' error naming H, the
 
     check_overflow(overflow(adds, 0, ops), 0, "H");
     check_captures_again(adds);
+}
+
+TEST_CASE("callback throw after prior captured segments clears stats and restores overflowed count") {
+    REQUIRE(mesh().get_trace_buffers_size() == 0);
+    Adds adds;
+    const Capture one = measure(adds, 1);
+    REQUIRE(ttiom::dense::trace_region_bytes(mesh()) == kRegion);
+    REQUIRE(one.counted > 0);
+    // A_0 and B_0 must fit so the failure happens on segment H (k = 2 > 0).
+    REQUIRE(2 * one.allocated <= kRegion);
+    const SegmentId a0{.kind = SegmentId::Kind::A, .layer = 0};
+
+    SUBCASE("non-overflow throw") {
+        Traces traces(mesh(), 1);
+        int h_calls = 0;
+        CHECK_THROWS_AS(
+            traces.capture([&](SegmentId id) {
+                adds.add(1);
+                if (id.kind == SegmentId::Kind::H && ++h_calls == 2) {
+                    throw CallbackError("callback failed on H");
+                }
+            }),
+            CallbackError);
+        CHECK(h_calls == 2);
+        CHECK(traces.ids().empty());
+        CHECK(traces.stats().bytes.empty());
+        CHECK(traces.stats().total_bytes == 0);
+        CHECK(traces.stats().region_bytes == kRegion);
+        CHECK_FALSE(traces.has(a0));
+        check_captures_again(adds);
+    }
+
+    SUBCASE("overflow during callback throw") {
+        const int ops = static_cast<int>((2 * kRegion / one.counted) + 1);
+        Traces traces(mesh(), 1);
+        int h_calls = 0;
+        CHECK_THROWS_AS(
+            traces.capture([&](SegmentId id) {
+                if (id.kind == SegmentId::Kind::H) {
+                    const bool capturing = ++h_calls == 2;
+                    adds.add(capturing ? ops : 1);
+                    if (capturing) {
+                        throw CallbackError("callback failed after overflowing H");
+                    }
+                    return;
+                }
+                adds.add(1);
+            }),
+            CallbackError);
+        CHECK(h_calls == 2);
+        CHECK(traces.ids().empty());
+        CHECK(traces.stats().bytes.empty());
+        CHECK(traces.stats().total_bytes == 0);
+        CHECK(traces.stats().region_bytes == kRegion);
+        CHECK_FALSE(traces.has(a0));
+        check_captures_again(adds);
+    }
 }
 
 TEST_CASE("sparse capture: skips v0, exposes has/id/replay, throws on uncaptured variants") {

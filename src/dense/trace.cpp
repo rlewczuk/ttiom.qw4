@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -31,6 +32,20 @@ std::size_t index(SegmentId id) {
         case SegmentId::Kind::U: return 0;
     }
     return 0;
+}
+
+// tt-metal ends the recording and counts the capture in get_trace_buffers_size() before it checks the count against
+// the region and then allocates the trace buffer. The count undercounts the region's use (each bank holds whole
+// pages), so the allocation can fail with the count within the region; either failure leaves no buffer (the region's
+// allocated bytes unchanged), and tt-metal never takes the failed capture off the count, so it is restored here.
+std::optional<std::size_t> restore_if_overflow(
+    ttnn::MeshDevice& device, std::size_t before, std::size_t allocated_before) {
+    const std::size_t total = device.get_trace_buffers_size();
+    if (total > before && trace_allocated_bytes(device) == allocated_before) {
+        device.set_trace_buffers_size(static_cast<std::uint32_t>(before));
+        return total;
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -212,6 +227,8 @@ void Traces::release_all() noexcept {
     drafter_b_.clear();
     drafter_h_.reset();
     drafter_f_.reset();
+    stats_.bytes.clear();
+    stats_.total_bytes = 0;
     if (all.empty()) {
         return;
     }
@@ -261,6 +278,10 @@ void Traces::capture(
             try {
                 trace::end_trace_capture(&device_, trace_id, kCq0);
             } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch): rethrown below
+                try {
+                    (void)restore_if_overflow(device_, before, allocated_before);
+                } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch): rethrown below
+                }
             }
             keep(id, trace_id);
             release_all();
@@ -269,26 +290,17 @@ void Traces::capture(
         try {
             trace::end_trace_capture(&device_, trace_id, kCq0);
         } catch (const std::exception& e) {
-            // tt-metal ends the recording and counts the capture in get_trace_buffers_size() before it checks the
-            // count against the region and then allocates the trace buffer. The count undercounts the region's use
-            // (each bank holds whole pages), so the allocation can fail with the count within the region; either
-            // failure leaves no buffer (the region's allocated bytes unchanged), and tt-metal never takes the failed
-            // capture off the count, so it is restored here.
-            const std::size_t total = device_.get_trace_buffers_size();
-            const bool overflow = total > before && trace_allocated_bytes(device_) == allocated_before;
-            if (overflow) {
-                device_.set_trace_buffers_size(static_cast<std::uint32_t>(before));
-            }
+            const std::optional<std::size_t> total = restore_if_overflow(device_, before, allocated_before);
             keep(id, trace_id);
             release_all();
-            if (!overflow) {
+            if (!total) {
                 throw;  // not the region: tt-metal's own error
             }
             throw std::runtime_error(std::format(
                 "LayerStack: the trace of segment {} ({} B) does not fit the trace region of {} B ({} B in use by the "
                 "captures before it); raise device.trace_region_mib ({})",
                 name(id),
-                total - before,
+                *total - before,
                 stats_.region_bytes,
                 allocated_before,
                 e.what()));
