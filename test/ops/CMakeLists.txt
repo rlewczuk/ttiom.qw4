@@ -889,3 +889,25 @@ ttiom_add_test(NAME op_bfp4_prefill_ffn_device COMMAND test_ops_bfp4_prefill_ffn
 # Run: scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^op_bfp4_prefill_ffn_bench$'
 ttiom_add_test(NAME op_bfp4_prefill_ffn_bench COMMAND test_ops_bfp4_prefill_ffn --test-suite=long LABEL long
                LOCKS device TIMEOUT 450)
+
+# route_prefill (015-QW4-PERF/R4-PREFILL-OPT/OP-ROUTE-PREFILL): chunk-shape (R > 32) exact device top-8 routing and
+# expert binning.
+add_executable(test_ops_route_prefill
+        test_route_prefill.cpp
+)
+
+target_include_directories(test_ops_route_prefill
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_route_prefill
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_route_prefill_host COMMAND test_ops_route_prefill --test-suite=host LABEL host)
+# Device tests for route_prefill: exactness vs route_rows + reference binning, gating, cache, trace, and benchmark.
+ttiom_add_test(NAME op_route_prefill_device COMMAND test_ops_route_prefill --test-suite=device LABEL device
+               TIMEOUT 180)
