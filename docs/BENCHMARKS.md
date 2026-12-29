@@ -2,6 +2,8 @@
 
 Measured results of the Qwen4-35B-A3B engine and how to reproduce them. How to read the tools' output in detail, and the studies behind the defaults: `docs/PERF.md`. Why the numbers are what they are: `docs/EXPERT-PLACEMENT.md`.
 
+> **Recording new experiments:** Write new Tenstorrent benchmark and performance experiments to `src.kb/tenstorrent.kb/experiments/{good,bad}/YYYYMMDD-<slug>/` (or `src.kb/{cpu,inference}.kb/experiments/{good,bad}/YYYYMMDD-<slug>/` for host CPU / hardware-agnostic work) via skill `csw-kb-import` and `.csk/bin/cskctl reindex` + `.csk/bin/cskctl validate` (full OKF and mixed-arm rules in workspace root `AGENTS.md` § Experiments (Knowledge Base)). Existing `docs/perf/exp` links below are historical archives only — never write new experiments there or in `ttic/perf/experiments`.
+
 ## Setup
 
 - Host: AMD Ryzen 9 9950X (16 cores), no swap, one Blackhole p150a on PCIe 4.0 x4, model files on NVMe SSD (`ttb1`: 60.4 GiB RAM, `ulimit -l` 56 GiB; `beha`: 186 GiB RAM, used in parallel for Long Gate, 512K soak, and non-regression runs).

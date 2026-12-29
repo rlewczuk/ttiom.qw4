@@ -2,6 +2,8 @@
 
 The committed tools for measuring and profiling ttiom's speed: how to prepare and run each one and how to read its results. Speed runs and benchmarks use a build configured from the `default` preset (RelWithDebInfo; check `grep CMAKE_BUILD_TYPE build/CMakeCache.txt`), on a quiet machine (1-minute load under 16, `/proc/pressure/io` `full avg60` under 5), and take both locks.
 
+> **Recording new experiments:** Write new Tenstorrent experiments to `src.kb/tenstorrent.kb/experiments/{good,bad}/YYYYMMDD-<slug>/` (or `src.kb/{cpu,inference}.kb/experiments/{good,bad}/YYYYMMDD-<slug>/` for host CPU / hardware-agnostic work) via skill `csw-kb-import` and validate with `.csk/bin/cskctl reindex` + `.csk/bin/cskctl validate` (full OKF and mixed-arm rules in workspace root `AGENTS.md` § Experiments (Knowledge Base)). Existing `docs/perf/exp` links below are historical archives only — never write new experiments there or in `ttic/perf/experiments`.
+
 ## Breakdown
 
 The engine splits each request's prefill, decode and score time into components measured by host-side timers on the Step Thread (`perf::Breakdown`, `include/ttiom/perf/breakdown.hpp`). They come in every `final` as `timings.breakdown` (fields: `docs/ENGINE-JSONL.md` § stdout) and in `ttiom-eval speed`'s report as `results.breakdown` and `per_run[i].breakdown` (`docs/BENCHMARKS.md` § Running benchmarks).

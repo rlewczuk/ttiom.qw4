@@ -71,6 +71,7 @@
 - Never add changelog-style text, per-symbol documentation, or sections that only describe what a change did. Update the docs a change makes wrong.
 - Comment only what the code cannot say (why, invariants, units); most code should explain itself.
 - Terms are in `GLOSSARY.md` and decisions in `docs/adr/`.
+- **Experiments**: record new Tenstorrent experiments in `src.kb/tenstorrent.kb/experiments/{good,bad}/YYYYMMDD-<slug>/` (or `src.kb/{cpu,inference}.kb/experiments/{good,bad}/YYYYMMDD-<slug>/` for host CPU / hardware-agnostic runs) using skill `csw-kb-import` and `.csk/bin/cskctl reindex` + `.csk/bin/cskctl validate`; never write new experiments into legacy `docs/perf/exp` or `ttic/perf/experiments`. See workspace root `AGENTS.md` § Experiments (Knowledge Base) for required OKF frontmatter and mixed-experiment rejected-arm rules.
 
 ## Docs
 

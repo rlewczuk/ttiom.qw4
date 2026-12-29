@@ -111,3 +111,7 @@ Every tt-metal change (a fix, a missing op or header, an upstream update) is an 
 - `candidate/<slug>`, short-lived: `ttiom/main` plus one change merged with `--no-ff` (an upstream update: `origin/main` merged in, as `candidate/update-<date>`). Conflicts are resolved here. The user builds and installs the packages from it, and `scripts/fullcheck full` runs. On a pass, fast-forward `ttiom/main` to it (`merge --ff-only`); on a failure `ttiom/main` stays and the packages are reinstalled from it. Delete the candidate either way.
 
 Upstream submission is the user's, one fix at a time: the fix branch is rebased onto upstream of that time.
+
+## Recording experiments
+
+Record new Tenstorrent experiments in `src.kb/tenstorrent.kb/experiments/{good,bad}/YYYYMMDD-<slug>/` (and host CPU or hardware-agnostic experiments in `src.kb/cpu.kb/experiments/{good,bad}/YYYYMMDD-<slug>/` or `src.kb/inference.kb/experiments/{good,bad}/YYYYMMDD-<slug>/`) using skill `csw-kb-import` and validating with `.csk/bin/cskctl reindex` + `.csk/bin/cskctl validate`. Do not write new experiments into legacy `docs/perf/exp` or `ttic/perf/experiments` (historical archives only). See workspace root `AGENTS.md` § Experiments (Knowledge Base) for OKF v0.3 frontmatter (`type: Experiment`, `x-kb-outcome`, `x-kb-evidence`, `x-kb-conditions`) and mixed-experiment rejected-arm rules.
