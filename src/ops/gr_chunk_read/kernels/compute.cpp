@@ -461,11 +461,13 @@ void kernel_main() {
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                cb_reserve_back(CB_DOWN_PART, 1);
+                // Keep CB_DOWN_PART 4-tile aligned across m when NT_DOWN == 9 (2 x 4-tile ring).
+                const uint32_t push_tiles = (n == 8U) ? 4U : 1U;
+                cb_reserve_back(CB_DOWN_PART, push_tiles);
                 pack_reconfig_data_format(CB_DOWN_PART);
                 pack_tile(2, CB_DOWN_PART);
                 tile_regs_release();
-                cb_push_back(CB_DOWN_PART, 1);
+                cb_push_back(CB_DOWN_PART, push_tiles);
                 cb_pop_front(CB_Q8_SCALE, TILES_PER_CORE);
             }
         }
@@ -500,10 +502,11 @@ void kernel_main() {
             }
             tile_regs_commit();
             tile_regs_wait();
-            cb_reserve_back(CB_DOWN_PART, 1);
+            // Reserve/push a full 4-tile slot (packing tile 0) so CB_DOWN_PART stays 4-tile aligned on every m.
+            cb_reserve_back(CB_DOWN_PART, 4);
             pack_tile(0, CB_DOWN_PART);
             tile_regs_release();
-            cb_push_back(CB_DOWN_PART, 1);
+            cb_push_back(CB_DOWN_PART, 4);
         }
 #endif
         // Keep aliased CB_XN / CB_XN_MIX live until Stage 3 finishes.

@@ -92,6 +92,7 @@ void kernel_main() {
 
     const uint32_t norm_recv_base = get_write_ptr(CB_NORM_RECV);
     const uint32_t norm_scale_base = get_write_ptr(CB_NORM_SCALE);
+    const uint32_t down_part_base = get_read_ptr(CB_DOWN_PART);
     const uint32_t down_recv_base = get_write_ptr(CB_DOWN_RECV);
     const uint32_t act_base = get_write_ptr(CB_ACT);
     const uint32_t up_part_base = get_read_ptr(CB_UP_PART);
@@ -110,11 +111,13 @@ void kernel_main() {
     DeviceZoneScopedN("gr_chunk_wr");
 
     uint32_t pending_out = 0;
+    uint32_t down_slot = 0;
     for (uint32_t m_local = 0; m_local < m_count; ++m_local) {
         const uint32_t m = m_start + m_local;
 
         // ---- Stage 1: BlockNorm 4-core stream reduction + scale broadcast ----
-        // Defer CB_NORM_PART and CB_NORM_S flush/pop until after CB_NORM_SCALE push (not reused until m_local + 1).
+        // Flush/pop CB_NORM_PART (aliased with CB_DOWN_OUT) and CB_NORM_S (aliased with CB_DOWN_PART/CB_UP_PART)
+        // before pushing CB_NORM_SCALE so TRISC cannot overwrite them in Stage 2.
         cb_wait_front(CB_NORM_PART, 1);
         noc_async_write_one_packet(
             get_read_ptr(CB_NORM_PART),
@@ -148,31 +151,38 @@ void kernel_main() {
         cb_reserve_back(CB_NORM_SCALE, 1);
         noc_semaphore_wait(sem_norm_scale, 1);
         noc_semaphore_set(sem_norm_scale, 0);
-        cb_push_back(CB_NORM_SCALE, 1);
         noc_async_writes_flushed();
         cb_pop_front(CB_NORM_PART, 1);
         if (stream_lane == 0U) {
             cb_pop_front(CB_NORM_S, 1);
         }
+        cb_push_back(CB_NORM_SCALE, 1);
 
         // ---- Stage 2: GrDown 16-core reduction + act[0..7] all-gather + optional post_out ----
-        // CB_DOWN_PART holds all NT_DOWN tiles without wrapping; defer flush/pop until after CB_ACT push.
-        const uint32_t down_part_base = get_read_ptr(CB_DOWN_PART);
-        uint32_t down_seen = 0U;
+        // CB_DOWN_PART is double-buffered (8 tiles = 2 x 4-tile slots): defer flush/pop by 1 slot, and
+        // flush/pop the final slot and CB_DOWN_OUT before pushing CB_ACT (aliased with CB_UP_PART / CB_NORM_PART).
+        uint32_t pending_down = 0U;
         for (uint32_t n0 = 0; n0 < NT_DOWN; n0 += 4U) {
             const uint32_t batch = (NT_DOWN - n0 >= 4U) ? 4U : (NT_DOWN - n0);
-            down_seen += batch;
-            cb_wait_front(CB_DOWN_PART, down_seen);
+            cb_wait_front(CB_DOWN_PART, pending_down + 4U);
+            const uint32_t slot_ptr = down_part_base + down_slot * 4U * kFp32TileBytes;
+            down_slot ^= 1U;
             for (uint32_t bi = 0; bi < batch; ++bi) {
                 const uint32_t b = (bi + cid) % batch;
                 const uint32_t n = n0 + b;
                 const uint32_t rx = grp_x[n];
                 const uint32_t ry = grp_y[n];
                 noc_async_write_one_packet(
-                    down_part_base + n * kFp32TileBytes,
+                    slot_ptr + b * kFp32TileBytes,
                     get_noc_addr(rx, ry, down_recv_base + cid * kFp32TileBytes),
                     kFp32TileBytes);
                 noc_semaphore_inc(get_noc_addr(rx, ry, sem_down_recv_addr), 1);
+            }
+            if (pending_down != 0U) {
+                noc_async_writes_flushed();
+                cb_pop_front(CB_DOWN_PART, 4U);
+            } else {
+                pending_down = 4U;
             }
         }
 
@@ -206,12 +216,14 @@ void kernel_main() {
         cb_reserve_back(CB_ACT, 8);
         noc_semaphore_wait(sem_act_recv, NT_DOWN);
         noc_semaphore_set(sem_act_recv, 0);
-        cb_push_back(CB_ACT, 8);
         noc_async_writes_flushed();
-        cb_pop_front(CB_DOWN_PART, NT_DOWN);
+        if (pending_down != 0U) {
+            cb_pop_front(CB_DOWN_PART, 4U);
+        }
         if (cid < NT_DOWN) {
             cb_pop_front(CB_DOWN_OUT, 1);
         }
+        cb_push_back(CB_ACT, 8);
 
         // ---- Stage 3: GrUpMix scatter of local (g * xn) + 4-stream combine + DRAM outputs ----
         // CB_UP_PART is double-buffered (8 tiles = 2 x 4-tile scatter groups): defer flush/pop by 1 group.

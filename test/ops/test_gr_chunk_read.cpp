@@ -526,6 +526,42 @@ TEST_SUITE("host") {
             std::invalid_argument);
     }
 
+    TEST_CASE("plan_gr_chunk_read BF16+BF16 fits persistent L1 ceiling and adapts streams_bufs") {
+        auto dev = p150a_device();
+        GrChunkReadConfig cfg;
+        cfg.emit_inject = true;
+        cfg.emit_bf16 = true;
+        cfg.emit_fp32 = true;
+
+        // Blackhole headroom when persistent L1 buffers occupy down to 1,232,896 B (base 112,000 B).
+        dev.l1_available_bytes = 1120896ULL;
+        const GrChunkReadPlan p2 =
+            plan_gr_chunk_read(2048, 288, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+        CHECK(p2.streams_bufs == 2U);
+        CHECK(p2.cb_bytes == 1089536ULL);
+        CHECK(p2.cb_bytes <= dev.l1_available_bytes);
+
+        // Tighter L1 below double-buffered streams_bufs=2 falls back to streams_bufs=1 (-64 KiB).
+        dev.l1_available_bytes = 1089535ULL;
+        const GrChunkReadPlan p1 =
+            plan_gr_chunk_read(2048, 288, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+        CHECK(p1.streams_bufs == 1U);
+        CHECK(p1.cb_bytes == 1024000ULL);
+        CHECK(p1.cb_bytes <= dev.l1_available_bytes);
+
+        // Exact boundary for streams_bufs=1 succeeds; 1 byte less throws with byte totals.
+        dev.l1_available_bytes = 1024000ULL;
+        const GrChunkReadPlan p1_exact =
+            plan_gr_chunk_read(2048, 288, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+        CHECK(p1_exact.streams_bufs == 1U);
+
+        dev.l1_available_bytes = 1023999ULL;
+        CHECK_THROWS_WITH_AS(
+            plan_gr_chunk_read(2048, 288, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16),
+            doctest::Contains("1024000"),
+            std::invalid_argument);
+    }
+
     TEST_CASE("plan_gr_chunk_read rejects invalid R, config, formats, and Q8 scales") {
         const auto dev = p150a_device();
         GrChunkReadConfig cfg;
@@ -1235,6 +1271,110 @@ TEST_SUITE("device") {
         }
         CHECK(non_finite_post == 0U);
         CHECK(max_abs_post <= 1e-6F);
+    }
+
+    TEST_CASE("gr_chunk_read BF16 succeeds under persistent L1 ceiling <= 1232896 B and streams_bufs=1 fallback") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t R = 64;
+        constexpr std::uint32_t n_down = 288;
+
+        const auto streams_vals = make_random_floats(std::size_t{R} * kGrChunkReadWide, 901, 0.5F);
+        const auto norm_w_vals = make_random_floats(kGrChunkReadWide, 902, 0.1F);
+        const Tensor streams = upload_tile_tensor(dev, streams_vals, R, kGrChunkReadWide, DataType::FLOAT32);
+        const Tensor norm_w = upload_tile_tensor(dev, norm_w_vals, 1, kGrChunkReadWide, DataType::BFLOAT16);
+        const auto norm_w_ref =
+            ttnn::to_layout(ttnn::typecast(norm_w, DataType::FLOAT32), Layout::ROW_MAJOR).to_vector<float>();
+        const auto w = make_non_q8_weights(dev, n_down, DataType::BFLOAT16, DataType::BFLOAT16, 903);
+
+        std::vector<std::uint32_t> all_rows(R);
+        for (std::uint32_t r = 0; r < R; ++r) {
+            all_rows[r] = r;
+        }
+        const auto fp64_ref =
+            run_fp64_reference(streams_vals, norm_w_ref, w.w_down_ref, w.w_up_ref, all_rows, n_down, 1e-6f, true);
+
+        const std::uint64_t l1_base = dev.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+        const std::uint64_t l1_top_default = l1_base + dev.allocator()->get_bank_size(tt::tt_metal::BufferType::L1);
+        const auto alloc_l1_pin_core0 = [&](std::uint64_t target_top) -> Tensor {
+            const std::uint64_t cur_top = dev.lowest_occupied_compute_l1_address().value_or(l1_top_default);
+            REQUIRE(cur_top > target_top);
+            const std::uint64_t bytes = cur_top - target_top;
+            const std::uint32_t n_tiles = static_cast<std::uint32_t>((bytes + 4095ULL) / 4096ULL);
+            const tt::tt_metal::CoreRangeSet core0(tt::tt_metal::CoreRange({0, 0}, {0, 0}));
+            const tt::tt_metal::ShardSpec shard(core0, {n_tiles * 32U, 32U}, tt::tt_metal::ShardOrientation::ROW_MAJOR);
+            const MemoryConfig mc(
+                tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED, tt::tt_metal::BufferType::L1, shard);
+            return alloc_tile_tensor(dev, n_tiles * 32U, 32U, DataType::FLOAT32, mc);
+        };
+
+        GrChunkReadConfig cfg;
+        cfg.eps = 1e-6f;
+        cfg.zero_centred = true;
+        cfg.emit_inject = true;
+        cfg.emit_bf16 = true;
+        cfg.emit_fp32 = true;
+
+        auto check_outputs = [&](const Tensor& post_out, const Tensor& x_bf16, const Tensor& x_fp32) {
+            const auto got_fp32 = read_fp32(x_fp32);
+            const auto got_bf16_bits = read_bf16_bits(x_bf16);
+            const auto cast_bits = read_bf16_bits(ttnn::typecast(x_fp32, DataType::BFLOAT16));
+            CHECK(rel_l2(got_fp32, fp64_ref.x) <= 1e-4);
+            CHECK(rel_l2(bf16_bits_to_float(got_bf16_bits), fp64_ref.x) <= 2e-3);
+            CHECK(bf16_within_1ulp_fraction(got_bf16_bits, cast_bits) >= 0.999);
+            const auto got_post_full = read_fp32(post_out);
+            std::vector<float> got_post(R * 4U);
+            for (std::uint32_t r = 0; r < R; ++r) {
+                for (std::uint32_t c = 0; c < 4U; ++c) {
+                    got_post[r * 4U + c] = got_post_full[r * 32U + c];
+                }
+            }
+            CHECK(rel_l2(got_post, fp64_ref.post) <= 1e-4);
+        };
+
+        // 1. Push persistent L1 down to <= 1,232,896 B (reproducing C3-GPTQ-v1 + external BF16 drafter).
+        //    BF16 gr_chunk_read must succeed at full double-buffered speed (streams_bufs = 2).
+        const Tensor pin_ceiling = alloc_l1_pin_core0(1228800ULL);
+        const auto occ_1 = dev.lowest_occupied_compute_l1_address();
+        REQUIRE(occ_1.has_value());
+        REQUIRE(*occ_1 <= 1232896ULL);
+        REQUIRE(*occ_1 >= l1_base + 1089536ULL);
+
+        const Tensor post_1 = alloc_tile_tensor(dev, R, 32, DataType::FLOAT32);
+        const Tensor bf16_1 = alloc_tile_tensor(dev, R, kGrChunkReadHidden, DataType::BFLOAT16);
+        const Tensor fp32_1 = alloc_tile_tensor(dev, R, kGrChunkReadHidden, DataType::FLOAT32);
+        gr_chunk_read(streams, norm_w, w.w_down, w.w_up, post_1, bf16_1, fp32_1, cfg);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        check_outputs(post_1, bf16_1, fp32_1);
+        const auto cache_after_buf2 = dev.get_program_cache().num_entries();
+
+        // 2. Push persistent L1 below the streams_bufs=2 ceiling to exercise streams_bufs=1 fallback
+        //    and program cache re-keying without hitting the stale streams_bufs=2 program.
+        const Tensor pin_fallback = alloc_l1_pin_core0(l1_base + 1056768ULL);
+        const auto occ_2 = dev.lowest_occupied_compute_l1_address();
+        REQUIRE(occ_2.has_value());
+        REQUIRE(*occ_2 < l1_base + 1089536ULL);
+        REQUIRE(*occ_2 >= l1_base + 1024000ULL);
+
+        const Tensor post_2 = alloc_tile_tensor(dev, R, 32, DataType::FLOAT32);
+        const Tensor bf16_2 = alloc_tile_tensor(dev, R, kGrChunkReadHidden, DataType::BFLOAT16);
+        const Tensor fp32_2 = alloc_tile_tensor(dev, R, kGrChunkReadHidden, DataType::FLOAT32);
+        gr_chunk_read(streams, norm_w, w.w_down, w.w_up, post_2, bf16_2, fp32_2, cfg);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        CHECK(dev.get_program_cache().num_entries() == cache_after_buf2 + 1U);
+        check_outputs(post_2, bf16_2, fp32_2);
+
+        // 3. Pushing below the streams_bufs=1 floor throws std::invalid_argument cleanly.
+        const Tensor pin_overflow = alloc_l1_pin_core0(l1_base + 983040ULL);
+        const auto occ_3 = dev.lowest_occupied_compute_l1_address();
+        REQUIRE(occ_3.has_value());
+        REQUIRE(*occ_3 < l1_base + 1024000ULL);
+        CHECK_THROWS_WITH_AS(
+            gr_chunk_read(streams, norm_w, w.w_down, w.w_up, post_2, bf16_2, fp32_2, cfg),
+            doctest::Contains("1024000"),
+            std::invalid_argument);
+        (void)pin_ceiling;
+        (void)pin_fallback;
+        (void)pin_overflow;
     }
 
 }  // TEST_SUITE("device")

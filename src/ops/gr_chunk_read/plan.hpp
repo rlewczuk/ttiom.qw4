@@ -51,6 +51,7 @@ struct GrChunkReadPlan {
     WeightFormat down_weight_format = WeightFormat::Bf16;
     WeightFormat up_weight_format = WeightFormat::Bf16;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
+    std::uint32_t streams_bufs = 2;
     std::uint64_t cb_bytes = 0;
 
     // Disjoint 16-core groups: groups[g][cid] for g in [0, num_groups), cid in [0, 16).

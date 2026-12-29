@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "ops/dense_stream/plan.hpp"
@@ -115,29 +116,26 @@ GrChunkReadPlan plan_gr_chunk_read(
     p.up_weight_format = up_fmt;
     p.fidelity = cfg.fidelity;
 
-    // Exact per-core L1 circular buffer budget.
+    // Exact per-core L1 circular buffer budget (accounting for core-local non-overlapping CB aliases:
+    // cb_norm_w_raw -> cb_xn/cb_xn_mix, cb_down_part & cb_norm_s -> cb_up_part, cb_norm_part -> cb_down_out).
     constexpr std::uint64_t kFp32Tile = 4096ULL;
     constexpr std::uint64_t kBf16Tile = 2048ULL;
     const std::uint64_t w_down_tile = dense_stream_weight_tile_bytes(down_fmt);
     const std::uint64_t w_up_tile = dense_stream_weight_tile_bytes(up_fmt);
 
-    const std::uint64_t cb_streams = 2ULL * kGrChunkReadTilesPerCore * kFp32Tile;         // 32 tiles double-buffered
-    const std::uint64_t cb_norm_w = std::uint64_t{kGrChunkReadTilesPerCore} * kFp32Tile;  // 16 tiles pinned
-    const std::uint64_t cb_norm_w_raw =
-        std::uint64_t{kGrChunkReadTilesPerCore} * kFp32Tile;  // 16 FP32 tiles (NCRISC->TRISC)
-    const std::uint64_t cb_norm_part = kFp32Tile;             // 1 tile
-    const std::uint64_t cb_norm_recv = 4ULL * kFp32Tile;      // 4 tiles (stream reduce)
-    const std::uint64_t cb_norm_s = kFp32Tile;                // 1 tile
-    const std::uint64_t cb_norm_scale = kFp32Tile;            // 1 tile
+    const std::uint64_t cb_streams_buf = std::uint64_t{kGrChunkReadTilesPerCore} * kFp32Tile;  // 16 tiles / buf
+    const std::uint64_t cb_norm_w = std::uint64_t{kGrChunkReadTilesPerCore} * kFp32Tile;       // 16 tiles pinned
+    const std::uint64_t cb_norm_recv = 4ULL * kFp32Tile;                                       // 4 tiles
+    const std::uint64_t cb_norm_scale = kFp32Tile;                                             // 1 tile
     const std::uint64_t cb_xn =
-        std::uint64_t{kGrChunkReadTilesPerCore} * kFp32Tile;  // 16 tiles (aliased CB_XN / CB_XN_MIX)
+        std::uint64_t{kGrChunkReadTilesPerCore} * kFp32Tile;  // 16 tiles (aliased CB_XN / CB_XN_MIX / CB_NORM_W_RAW)
     const std::uint64_t cb_w_down = std::uint64_t{nt_down} * kGrChunkReadTilesPerCore * w_down_tile;
-    const std::uint64_t cb_down_part = std::uint64_t{nt_down} * kFp32Tile;
     const std::uint64_t cb_down_recv = std::uint64_t{kGrChunkReadGroupCores} * kFp32Tile;  // 16 tiles
-    const std::uint64_t cb_down_out = kFp32Tile;                                           // 1 tile
+    const std::uint64_t cb_down_out = kFp32Tile;                                           // 1 tile (+ CB_NORM_PART)
     const std::uint64_t cb_act = std::uint64_t{kGrChunkReadLowrankTiles} * kFp32Tile;      // 8 tiles
     const std::uint64_t cb_w_up = std::uint64_t{kGrChunkReadTilesPerCore} * kGrChunkReadLowrankTiles * w_up_tile;
-    const std::uint64_t cb_up_part = 8ULL * kFp32Tile;  // 8 tiles (2 x 4-tile scatter groups)
+    const std::uint64_t cb_up_part =
+        8ULL * kFp32Tile;  // 8 tiles (2 x 4-tile ring; aliased CB_DOWN_PART / CB_UP_PART / CB_NORM_S)
     const std::uint64_t cb_up_recv = std::uint64_t{kGrChunkReadStreams} * kGrChunkReadOutTilesPerCore * kFp32Tile;
     const std::uint64_t cb_out_fp32 = p.emit_fp32 ? (2ULL * kGrChunkReadOutTilesPerCore * kFp32Tile) : 0ULL;
     const std::uint64_t cb_out_bf16 = p.emit_bf16 ? (2ULL * kGrChunkReadOutTilesPerCore * kBf16Tile) : 0ULL;
@@ -147,13 +145,21 @@ GrChunkReadPlan plan_gr_chunk_read(
     const std::uint64_t cb_q8_up_raw =
         up_q8 ? (std::uint64_t{kGrChunkReadTilesPerCore} * kGrChunkReadLowrankTiles * 64ULL) : 0ULL;
 
-    p.cb_bytes = cb_streams + cb_norm_w + cb_norm_w_raw + cb_norm_part + cb_norm_recv + cb_norm_s + cb_norm_scale +
-                 cb_xn + cb_w_down + cb_down_part + cb_down_recv + cb_down_out + cb_act + cb_w_up + cb_up_part +
-                 cb_up_recv + cb_out_fp32 + cb_out_bf16 + cb_q8_scale + cb_q8_down_raw + cb_q8_up_raw;
+    const std::uint64_t fixed_cb_bytes = cb_norm_w + cb_norm_recv + cb_norm_scale + cb_xn + cb_w_down + cb_down_recv +
+                                         cb_down_out + cb_act + cb_w_up + cb_up_part + cb_up_recv + cb_out_fp32 +
+                                         cb_out_bf16 + cb_q8_scale + cb_q8_down_raw + cb_q8_up_raw;
 
-    if (p.cb_bytes > dev.l1_available_bytes) {
-        throw std::invalid_argument("gr_chunk_read: circular buffers exceed available L1");
+    if (fixed_cb_bytes + 2ULL * cb_streams_buf <= dev.l1_available_bytes) {
+        p.streams_bufs = 2U;
+    } else if (fixed_cb_bytes + cb_streams_buf <= dev.l1_available_bytes) {
+        p.streams_bufs = 1U;
+    } else {
+        const std::uint64_t min_bytes = fixed_cb_bytes + cb_streams_buf;
+        throw std::invalid_argument(
+            "gr_chunk_read: circular buffers (" + std::to_string(min_bytes) + " B minimum) exceed available L1 (" +
+            std::to_string(dev.l1_available_bytes) + " B)");
     }
+    p.cb_bytes = fixed_cb_bytes + std::uint64_t{p.streams_bufs} * cb_streams_buf;
 
     // Partition available compute grid cores into num_groups compact rectangular 16-core groups
     // to minimize inter-core NoC hop distance within every group.

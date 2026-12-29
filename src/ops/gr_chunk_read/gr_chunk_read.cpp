@@ -64,6 +64,16 @@ bool is_dram_interleaved(const Tensor& t) {
 
 bool is_interleaved(const Tensor& t) { return t.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED; }
 
+DenseStreamDeviceInfo gr_chunk_read_device_info(ttnn::MeshDevice& dev) {
+    DenseStreamDeviceInfo info = dense_stream_device_info(dev);
+    const std::uint64_t base = dev.allocator()->get_base_allocator_addr(HalMemType::L1);
+    const std::uint64_t top =
+        dev.lowest_occupied_compute_l1_address().value_or(base + dev.allocator()->get_bank_size(BufferType::L1));
+    const std::uint64_t live_l1 = top > base ? top - base : 0ULL;
+    info.l1_available_bytes = std::min(info.l1_available_bytes, live_l1);
+    return info;
+}
+
 std::uint32_t pack_xy(const CoreCoord& phys) {
     return (static_cast<std::uint32_t>(phys.x) << 16U) | static_cast<std::uint32_t>(phys.y);
 }
@@ -80,6 +90,7 @@ struct GrChunkReadDeviceOperation {
         std::optional<WeightFormat> up_weight_format = std::nullopt;
         std::uint32_t rows = 0;
         std::uint32_t n_down = 0;
+        std::uint32_t streams_bufs = 2U;
     };
 
     struct tensor_args_t {
@@ -108,7 +119,7 @@ struct GrChunkReadDeviceOperation {
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*out*/) {
             auto* dev = args.streams.device();
-            const DenseStreamDeviceInfo info = dense_stream_device_info(*dev);
+            const DenseStreamDeviceInfo info = gr_chunk_read_device_info(*dev);
             const GrChunkReadConfig cfg{
                 .eps = attrs.eps,
                 .zero_centred = attrs.zero_centred,
@@ -194,14 +205,33 @@ struct GrChunkReadDeviceOperation {
                 });
             };
 
-            add_cb(cb_streams, 2U * p.tiles_per_core * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_streams, attrs.streams_bufs * p.tiles_per_core * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_norm_w, p.tiles_per_core * fp32_tile, tt::DataFormat::Float32, fp32_tile);
-            add_cb(cb_norm_part, fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            // Alias cb_norm_part (Stage 1a) and cb_down_out (Stage 2b) on one 4 KiB core-local buffer.
+            desc.cbs.push_back(CBDescriptor{
+                .total_size = fp32_tile,
+                .core_ranges = worker_crs,
+                .format_descriptors =
+                    {
+                        CBFormatDescriptor{
+                            .buffer_index = static_cast<std::uint8_t>(cb_norm_part),
+                            .data_format = tt::DataFormat::Float32,
+                            .page_size = fp32_tile,
+                            .tile = std::nullopt,
+                            .face_geometry = std::nullopt},
+                        CBFormatDescriptor{
+                            .buffer_index = static_cast<std::uint8_t>(cb_down_out),
+                            .data_format = tt::DataFormat::Float32,
+                            .page_size = fp32_tile,
+                            .tile = std::nullopt,
+                            .face_geometry = std::nullopt},
+                    },
+                .remote_format_descriptors = {},
+            });
             add_cb(cb_norm_recv, 4U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
-            add_cb(cb_norm_s, fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_norm_scale, fp32_tile, tt::DataFormat::Float32, fp32_tile);
-            // Alias cb_xn (Default, Stage 2 matmul) and cb_xn_mix (UnpackToDestFp32, Stage 3 SFPU) on one 64 KiB
-            // buffer.
+            // Alias cb_xn (Stage 2 matmul), cb_xn_mix (Stage 3 SFPU), and cb_norm_w_raw (init-only before m loop)
+            // on one 64 KiB core-local buffer.
             desc.cbs.push_back(CBDescriptor{
                 .total_size = p.tiles_per_core * fp32_tile,
                 .core_ranges = worker_crs,
@@ -219,16 +249,47 @@ struct GrChunkReadDeviceOperation {
                             .page_size = fp32_tile,
                             .tile = std::nullopt,
                             .face_geometry = std::nullopt},
+                        CBFormatDescriptor{
+                            .buffer_index = static_cast<std::uint8_t>(cb_norm_w_raw),
+                            .data_format = tt::DataFormat::Float32,
+                            .page_size = fp32_tile,
+                            .tile = std::nullopt,
+                            .face_geometry = std::nullopt},
                     },
                 .remote_format_descriptors = {},
             });
             add_cb(cb_w_down, p.nt_down * p.tiles_per_core * w_down_tile, w_down_fmt, w_down_tile);
-            add_cb(cb_down_part, p.nt_down * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_down_recv, p.group_cores * fp32_tile, tt::DataFormat::Float32, fp32_tile);
-            add_cb(cb_down_out, fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_act, detail::kGrChunkReadLowrankTiles * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             add_cb(cb_w_up, p.tiles_per_core * detail::kGrChunkReadLowrankTiles * w_up_tile, w_up_fmt, w_up_tile);
-            add_cb(cb_up_part, 8U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            // Alias cb_norm_s (Stage 1b), cb_down_part (Stage 2a, 2x4-tile ring), and cb_up_part (Stage 3a, 2x4-tile
+            // ring) on one 32 KiB core-local buffer.
+            desc.cbs.push_back(CBDescriptor{
+                .total_size = 8U * fp32_tile,
+                .core_ranges = worker_crs,
+                .format_descriptors =
+                    {
+                        CBFormatDescriptor{
+                            .buffer_index = static_cast<std::uint8_t>(cb_up_part),
+                            .data_format = tt::DataFormat::Float32,
+                            .page_size = fp32_tile,
+                            .tile = std::nullopt,
+                            .face_geometry = std::nullopt},
+                        CBFormatDescriptor{
+                            .buffer_index = static_cast<std::uint8_t>(cb_down_part),
+                            .data_format = tt::DataFormat::Float32,
+                            .page_size = fp32_tile,
+                            .tile = std::nullopt,
+                            .face_geometry = std::nullopt},
+                        CBFormatDescriptor{
+                            .buffer_index = static_cast<std::uint8_t>(cb_norm_s),
+                            .data_format = tt::DataFormat::Float32,
+                            .page_size = fp32_tile,
+                            .tile = std::nullopt,
+                            .face_geometry = std::nullopt},
+                    },
+                .remote_format_descriptors = {},
+            });
             add_cb(cb_up_recv, 16U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             if (p.emit_fp32) {
                 add_cb(cb_out_fp32, 2U * p.out_tiles_per_core * fp32_tile, tt::DataFormat::Float32, fp32_tile);
@@ -236,7 +297,6 @@ struct GrChunkReadDeviceOperation {
             if (p.emit_bf16) {
                 add_cb(cb_out_bf16, 2U * p.out_tiles_per_core * bf16_tile, tt::DataFormat::Float16_b, bf16_tile);
             }
-            add_cb(cb_norm_w_raw, p.tiles_per_core * fp32_tile, tt::DataFormat::Float32, fp32_tile);
             if (down_q8 || up_q8) {
                 add_cb(
                     cb_q8_scale, detail::kGrChunkReadQ8ScaleRingTiles * fp32_tile, tt::DataFormat::Float32, fp32_tile);
@@ -524,7 +584,8 @@ struct GrChunkReadDeviceOperation {
             throw std::invalid_argument("gr_chunk_read: norm_weight shape must be [..., 1|32, 8192]");
         }
 
-        const DenseStreamDeviceInfo info = dense_stream_device_info(*dev);
+        const DenseStreamDeviceInfo static_info = dense_stream_device_info(*dev);
+        const DenseStreamDeviceInfo live_info = gr_chunk_read_device_info(*dev);
         const GrChunkReadConfig cfg{
             .eps = attrs.eps,
             .zero_centred = attrs.zero_centred,
@@ -538,13 +599,16 @@ struct GrChunkReadDeviceOperation {
         const detail::GrChunkReadPlan plan = detail::plan_gr_chunk_read(
             attrs.rows,
             attrs.n_down,
-            info,
+            live_info,
             cfg,
             args.norm_weight.dtype(),
             args.w_down.dtype(),
             args.w_up.dtype(),
             args.down_scale_shape(),
             args.up_scale_shape());
+        if (attrs.streams_bufs > plan.streams_bufs) {
+            throw std::invalid_argument("gr_chunk_read: requested streams_bufs exceeds live L1 headroom");
+        }
 
         // Validate w_down layout, memory config, and optional Q8 down_scales.
         const auto& wd_shape = args.w_down.logical_shape();
@@ -592,7 +656,7 @@ struct GrChunkReadDeviceOperation {
         const DenseStreamPlan ds_plan = plan_dense_stream(
             detail::kGrChunkReadLowrank,
             detail::kGrChunkReadWide,
-            info,
+            static_info,
             ds_cfg,
             ttnn::DataType::FLOAT32,
             args.w_up.dtype(),
@@ -614,7 +678,7 @@ struct GrChunkReadDeviceOperation {
                 throw std::invalid_argument("gr_chunk_read: Q8 w_up code tiles must be untransposed");
             }
             Q8CodeMatmulPlan pair;
-            pair.geometry = q8_code_geometry(detail::kGrChunkReadLowrank, detail::kGrChunkReadWide, info.banks);
+            pair.geometry = q8_code_geometry(detail::kGrChunkReadLowrank, detail::kGrChunkReadWide, static_info.banks);
             auto aliases = [&](const std::optional<Tensor>& t) { return t && t->buffer() == sc.buffer(); };
             if (!sc.is_allocated() || sc.device() != dev || sc.layout() != Layout::ROW_MAJOR ||
                 sc.dtype() != ttnn::DataType::UINT16 || sc.padded_shape() != sc.logical_shape() ||
@@ -718,6 +782,7 @@ struct GrChunkReadDeviceOperation {
             attrs.up_weight_format,
             attrs.rows,
             attrs.n_down,
+            attrs.streams_bufs,
             args.streams.tensor_spec(),
             args.norm_weight.tensor_spec(),
             args.w_down.tensor_spec(),
@@ -750,6 +815,19 @@ void gr_chunk_read(
     const std::uint32_t rows = s_shape.rank() >= 2 ? s_shape[-2] : 0U;
     const auto& wd_shape = w_down.logical_shape();
     const std::uint32_t n_down = wd_shape.rank() >= 2 ? wd_shape[-2] : 0U;
+    std::uint32_t streams_bufs = 2U;
+    const std::uint32_t expected_n_down = cfg.emit_inject ? detail::kGrChunkReadInjectN : detail::kGrChunkReadLowrank;
+    const bool valid_rows = rows > detail::kGrChunkReadTile && rows % detail::kGrChunkReadTile == 0U;
+    const bool valid_nw_dtype =
+        norm_weight.dtype() == ttnn::DataType::BFLOAT16 || norm_weight.dtype() == ttnn::DataType::FLOAT32;
+    if (auto* dev = streams.device(); dev != nullptr && valid_rows && n_down == expected_n_down && valid_nw_dtype) {
+        const DenseStreamDeviceInfo live_info = gr_chunk_read_device_info(*dev);
+        const auto ds = down_scales ? std::optional(down_scales->logical_shape()) : std::nullopt;
+        const auto us = up_scales ? std::optional(up_scales->logical_shape()) : std::nullopt;
+        streams_bufs = detail::plan_gr_chunk_read(
+                           rows, n_down, live_info, cfg, norm_weight.dtype(), w_down.dtype(), w_up.dtype(), ds, us)
+                           .streams_bufs;
+    }
     (void)ttnn::device_operation::launch<GrChunkReadDeviceOperation>(
         GrChunkReadDeviceOperation::operation_attributes_t{
             .eps = cfg.eps,
@@ -762,6 +840,7 @@ void gr_chunk_read(
             .up_weight_format = cfg.up_weight_format,
             .rows = rows,
             .n_down = n_down,
+            .streams_bufs = streams_bufs,
         },
         GrChunkReadDeviceOperation::tensor_args_t{
             .streams = streams,
