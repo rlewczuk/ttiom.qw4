@@ -611,6 +611,60 @@ def test_verdict_reordered_ci_contains_or_excludes_zero(tmp_path: Path):
     assert v_263k == "fail"
     assert any(not r["pass"] and r["depth"] == "263k" for r in rows_263k)
 
+    # Strict improvement at 8k and 263k (baseline degraded vs Teacher, run matches Teacher) -> pass
+    spans_base_degraded = {label: list(rows) for label, rows in t_spans.items()}
+    for depth in ("8k", "263k"):
+        spans_base_degraded[depth] = [
+            _make_row(r.pos, r.target, p0=0.85, p1=0.05, swap_top2=True) for r in t_spans[depth]
+        ]
+    base_degraded = _write_synthetic_bundle(
+        tmp_path / "base_degraded",
+        set_rows=t_set,
+        span_rows=spans_base_degraded,
+        teacher_set_tsv=t_set_tsv,
+        teacher_long_tsv=t_long_tsv,
+    )
+    run_improved = _write_synthetic_bundle(
+        tmp_path / "run_improved",
+        set_rows=t_set,
+        span_rows=t_spans,
+        teacher_set_tsv=t_set_tsv,
+        teacher_long_tsv=t_long_tsv,
+    )
+    res_imp = check_depth.evaluate(
+        {"reduced-long": run_improved}, {"reduced-long": base_degraded}, "reduced", "reordered"
+    )
+    v_imp, rows_imp = verdicts.evaluate_verdict("reordered", {"a": res_imp})
+    assert v_imp == "pass" and all(r["pass"] for r in rows_imp)
+    imp_by_key = {(r["depth"], r["rule"]): r for r in rows_imp}
+    for depth in ("8k", "263k"):
+        kl_row = imp_by_key[(depth, "reordered.a.kl_ci95_no_degradation")]
+        assert kl_row["value"][1] < 0.0
+        assert kl_row["bound"] == "<= 0 (no degradation)"
+        for metric in ("top1", "conf_top1"):
+            m_row = imp_by_key[(depth, f"reordered.a.{metric}_ci95_no_degradation")]
+            assert m_row["value"][0] > 0.0
+            assert m_row["bound"] == ">= 0 (no degradation)"
+
+    # Missing baseline -> fail with updated rule names and bound strings
+    res_nobase = check_depth.evaluate({"reduced-long": run_mid}, None, "reduced", "reordered")
+    v_nobase, rows_nobase = verdicts.evaluate_verdict("reordered", {"a": res_nobase})
+    assert v_nobase == "fail" and all(not r["pass"] for r in rows_nobase)
+    nobase_by_key = {(r["depth"], r["rule"]): r for r in rows_nobase}
+    assert set(nobase_by_key) == {
+        (depth, f"reordered.a.{metric}_ci95_no_degradation")
+        for depth in ("8k", "263k")
+        for metric in ("kl", "top1", "conf_top1")
+    }
+    for depth in ("8k", "263k"):
+        assert nobase_by_key[(depth, "reordered.a.kl_ci95_no_degradation")]["bound"] == (
+            "<= 0 (no degradation); missing baseline"
+        )
+        for metric in ("top1", "conf_top1"):
+            assert nobase_by_key[(depth, f"reordered.a.{metric}_ci95_no_degradation")]["bound"] == (
+                ">= 0 (no degradation); missing baseline"
+            )
+
 
 def test_verdict_numeric_all_budget_rules_pass_and_fail(tmp_path: Path):
     from ttiom.eval.longgate import check_depth

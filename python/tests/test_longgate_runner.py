@@ -242,6 +242,8 @@ def test_verdict_reordered_boundaries():
     def _make_reordered(
         *,
         ci_kl=(-0.01, 0.01),
+        ci_top1=(-0.001, 0.001),
+        ci_conf_top1=(0.0, 0.0),
         drift_256k=0.02,
         schema_256k=1.0,
         tool_delta_256k=-2.0,
@@ -257,8 +259,8 @@ def test_verdict_reordered_boundaries():
                 {},
                 reordered_data={
                     "paired_cis": {
-                        "8k": {"kl": ci_kl, "top1": (-0.001, 0.001), "conf_top1": (0.0, 0.0)},
-                        "263603": {"kl": (-0.02, 0.0), "top1": (-0.002, 0.002), "conf_top1": (-0.001, 0.001)},
+                        "8k": {"kl": ci_kl, "top1": ci_top1, "conf_top1": ci_conf_top1},
+                        "263603": {"kl": (-0.02, 0.0), "top1": (0.0, 0.002), "conf_top1": (-0.001, 0.001)},
                     }
                 },
             ),
@@ -332,11 +334,55 @@ def test_verdict_reordered_boundaries():
     assert not any("call_token_kl" in r["rule"] or r["rule"].startswith("probe.") for r in rows)
     assert not any(r["rule"] == "reordered.b.drift_kl" and r["depth"] == "128k" for r in rows)
     assert any(r["rule"] == "reordered.e.qsa_self_check" and r["depth"] == "256k" for r in rows)
+    rows_8k = {r["rule"]: r for r in rows if r["depth"] == "8k"}
+    assert rows_8k["reordered.a.kl_ci95_no_degradation"]["value"] == [-0.01, 0.01]
+    assert rows_8k["reordered.a.kl_ci95_no_degradation"]["bound"] == "<= 0 (no degradation)"
+    assert rows_8k["reordered.a.top1_ci95_no_degradation"]["value"] == [-0.001, 0.001]
+    assert rows_8k["reordered.a.top1_ci95_no_degradation"]["bound"] == ">= 0 (no degradation)"
+    assert rows_8k["reordered.a.conf_top1_ci95_no_degradation"]["value"] == [0.0, 0.0]
+    assert rows_8k["reordered.a.conf_top1_ci95_no_degradation"]["bound"] == ">= 0 (no degradation)"
 
-    # CI does not contain 0 -> fail
-    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(ci_kl=(0.001, 0.02)), baseline_meta)
-    assert v == "fail"
-    assert [r["rule"] for r in rows if not r["pass"]] == ["reordered.a.kl_ci95_contains_0"]
+    # Strict improvement in Check (a) -> pass (kl hi < 0, top1 / conf_top1 lo > 0)
+    v, rows = verdicts.evaluate_verdict(
+        "reordered",
+        _make_reordered(
+            ci_kl=(-0.002, -0.0001),
+            ci_top1=(0.0005, 0.002),
+            ci_conf_top1=(0.0005, 0.002),
+        ),
+        baseline_meta,
+    )
+    assert v == "pass" and all(r["pass"] for r in rows)
+    imp_8k = {r["rule"]: r for r in rows if r["depth"] == "8k"}
+    assert imp_8k["reordered.a.kl_ci95_no_degradation"]["value"] == [-0.002, -0.0001]
+    assert imp_8k["reordered.a.kl_ci95_no_degradation"]["bound"] == "<= 0 (no degradation)"
+    assert imp_8k["reordered.a.top1_ci95_no_degradation"]["value"] == [0.0005, 0.002]
+    assert imp_8k["reordered.a.top1_ci95_no_degradation"]["bound"] == ">= 0 (no degradation)"
+    assert imp_8k["reordered.a.conf_top1_ci95_no_degradation"]["value"] == [0.0005, 0.002]
+    assert imp_8k["reordered.a.conf_top1_ci95_no_degradation"]["bound"] == ">= 0 (no degradation)"
+
+    # Strict degradation in any Check (a) metric -> fail on that exact rule
+    degraded_cases = [
+        ({"ci_kl": (0.001, 0.02)}, "reordered.a.kl_ci95_no_degradation"),
+        ({"ci_top1": (-0.02, -0.001)}, "reordered.a.top1_ci95_no_degradation"),
+        ({"ci_conf_top1": (-0.02, -0.001)}, "reordered.a.conf_top1_ci95_no_degradation"),
+    ]
+    for kw, expected_rule in degraded_cases:
+        v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(**kw), baseline_meta)
+        assert v == "fail", kw
+        assert [r["rule"] for r in rows if not r["pass"]] == [expected_rule], kw
+
+    # NaN endpoint in any Check (a) metric -> fail closed
+    nan = float("nan")
+    for kw_name, expected_rule in (
+        ("ci_kl", "reordered.a.kl_ci95_no_degradation"),
+        ("ci_top1", "reordered.a.top1_ci95_no_degradation"),
+        ("ci_conf_top1", "reordered.a.conf_top1_ci95_no_degradation"),
+    ):
+        for pair_val in ((nan, nan), (nan, 0.0), (0.0, nan)):
+            v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(**{kw_name: pair_val}), baseline_meta)
+            assert v == "fail", (kw_name, pair_val)
+            assert [r["rule"] for r in rows if not r["pass"]] == [expected_rule], (kw_name, pair_val)
 
     # Drift > 2 * R -> fail
     v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(drift_256k=0.0201), baseline_meta)

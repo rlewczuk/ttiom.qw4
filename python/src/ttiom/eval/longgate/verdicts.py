@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Change Class verdict rules (exact, reordered, numeric) for ttiom-eval longgate."""
 
+import math
 from typing import Any
 
 from ttiom.eval.longgate import CheckResult
@@ -156,10 +157,15 @@ def _eval_reordered(
                     if metric not in metrics:
                         continue
                     lo, hi = metrics[metric]
-                    passed = float(lo) <= 0.0 <= float(hi)
-                    rows.append(
-                        _row(f"reordered.a.{metric}_ci95_contains_0", str(depth), [lo, hi], "contains 0", passed)
-                    )
+                    lo_f, hi_f = float(lo), float(hi)
+                    non_nan = not (math.isnan(lo_f) or math.isnan(hi_f))
+                    if metric == "kl":
+                        passed = non_nan and lo_f <= 0.0
+                        bound = "<= 0 (no degradation)"
+                    else:
+                        passed = non_nan and hi_f >= 0.0
+                        bound = ">= 0 (no degradation)"
+                    rows.append(_row(f"reordered.a.{metric}_ci95_no_degradation", str(depth), [lo, hi], bound, passed))
 
         elif cid == "b":
             rows.extend(_eval_drift_budget("reordered", res.numeric_data, r_by_depth_meta))

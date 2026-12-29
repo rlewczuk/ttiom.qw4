@@ -380,12 +380,17 @@ def evaluate(
     elif cls == "reordered":
         for label in REORDERED_SPAN_LABELS:
             for metric_name in ("kl", "top1", "conf_top1"):
+                bound = (
+                    "<= 0 (no degradation); missing baseline"
+                    if metric_name == "kl"
+                    else ">= 0 (no degradation); missing baseline"
+                )
                 budget.append(
                     {
-                        "rule": f"reordered.a.{metric_name}_ci95_contains_0",
+                        "rule": f"reordered.a.{metric_name}_ci95_no_degradation",
                         "depth": label,
                         "value": None,
-                        "bound": "contains 0 (missing baseline)",
+                        "bound": bound,
                         "pass": False,
                     }
                 )
