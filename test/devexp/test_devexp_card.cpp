@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include <tt-metalium/allocator.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
@@ -53,7 +54,7 @@ struct Bfp4SlotData {
     std::vector<std::vector<float>> ref_nk;  // per slot [N, K]
 };
 
-Bfp4SlotData make_bfp4_slots(int slots, int rows_n, int cols_k, std::uint64_t seed) {
+Bfp4SlotData make_bfp4_slots(int slots, int rows_n, int cols_k, std::uint64_t seed, std::uint8_t base_exp = 124U) {
     const int nt = rows_n / 32;
     const int kt = cols_k / 32;
     const std::size_t pages = static_cast<std::size_t>(nt) * kt;
@@ -73,7 +74,7 @@ Bfp4SlotData make_bfp4_slots(int slots, int rows_n, int cols_k, std::uint64_t se
                     const int k_face = (f / 2) * 16;
                     const int n_face = (f % 2) * 16;
                     for (int fr = 0; fr < 16; ++fr) {
-                        const auto e = static_cast<std::uint8_t>(124 + (splitmix64(rng) % 2));
+                        const auto e = static_cast<std::uint8_t>(base_exp + (splitmix64(rng) % 2));
                         tile[16 * f + fr] = e;
                         const float scale = std::ldexp(1.0F, static_cast<int>(e) - 129);
                         for (int p = 0; p < 8; ++p) {
@@ -101,6 +102,95 @@ Bfp4SlotData make_bfp4_slots(int slots, int rows_n, int cols_k, std::uint64_t se
         }
         std::memcpy(
             out.words.data() + static_cast<std::size_t>(s) * pages * ops::kBfp4PageWords, raw.data(), raw.size());
+    }
+    return out;
+}
+
+// Fast tiled Bfp4_b slots with decoded FP32 templates (slot s uses template s % n_tpl) for FP64 oracle checks.
+struct TiledBfp4Slots {
+    std::vector<std::uint32_t> words;        // [slots, pages, 144]
+    std::vector<std::vector<float>> ref_nk;  // [n_tpl][N * K]
+};
+
+TiledBfp4Slots make_bfp4_tiled_slots(
+    int slots, int rows_n, int cols_k, std::uint64_t seed, std::uint8_t base_exp = 120U, int n_tpl = 4) {
+    const int actual_tpl = std::min(slots, n_tpl);
+    Bfp4SlotData base = make_bfp4_slots(actual_tpl, rows_n, cols_k, seed, base_exp);
+    const std::size_t pages = static_cast<std::size_t>(rows_n / 32) * static_cast<std::size_t>(cols_k / 32);
+    const std::size_t slot_words = pages * ops::kBfp4PageWords;
+    TiledBfp4Slots out;
+    out.words.resize(static_cast<std::size_t>(slots) * slot_words, 0U);
+    out.ref_nk = std::move(base.ref_nk);
+    for (int s = 0; s < slots; ++s) {
+        const int t = s % actual_tpl;
+        std::memcpy(
+            out.words.data() + static_cast<std::size_t>(s) * slot_words,
+            base.words.data() + static_cast<std::size_t>(t) * slot_words,
+            slot_words * sizeof(std::uint32_t));
+    }
+    return out;
+}
+
+std::vector<float> ref_ffn_rows(
+    const std::vector<float>& x,
+    std::span<const int> sample_rows,
+    int dim,
+    int inter,
+    const std::vector<HotPick>& picks,
+    const TiledBfp4Slots& gate,
+    const TiledBfp4Slots& up,
+    const TiledBfp4Slots& down,
+    float swiglu_limit = 0.0F) {
+    std::vector<float> y(sample_rows.size() * static_cast<std::size_t>(dim), 0.0F);
+    const std::size_t n_tpl = gate.ref_nk.size();
+    std::vector<float> h(static_cast<std::size_t>(inter), 0.0F);
+    for (std::size_t si = 0; si < sample_rows.size(); ++si) {
+        const int row = sample_rows[si];
+        const float* xr = x.data() + static_cast<std::size_t>(row) * dim;
+        float* yr = y.data() + si * static_cast<std::size_t>(dim);
+        for (const HotPick& p : picks) {
+            if (p.row != row) {
+                continue;
+            }
+            const std::size_t tpl = static_cast<std::size_t>(p.slot) % n_tpl;
+            const auto& wg = gate.ref_nk[tpl];
+            const auto& wu = up.ref_nk[tpl];
+            const auto& wd = down.ref_nk[tpl];
+            for (int j = 0; j < inter; ++j) {
+                double g = 0.0;
+                double u = 0.0;
+                for (int i = 0; i < dim; ++i) {
+                    g += static_cast<double>(xr[i]) * static_cast<double>(wg[static_cast<std::size_t>(j) * dim + i]);
+                    u += static_cast<double>(xr[i]) * static_cast<double>(wu[static_cast<std::size_t>(j) * dim + i]);
+                }
+                if (swiglu_limit > 0.0F) {
+                    const double lim = static_cast<double>(swiglu_limit);
+                    g = std::min(g, lim);
+                    u = std::clamp(u, -lim, lim);
+                }
+                const double silu = g / (1.0 + std::exp(-g));
+                h[static_cast<std::size_t>(j)] = static_cast<float>(static_cast<double>(p.weight) * silu * u);
+            }
+            for (int o = 0; o < dim; ++o) {
+                double acc = 0.0;
+                for (int j = 0; j < inter; ++j) {
+                    acc += static_cast<double>(h[static_cast<std::size_t>(j)]) *
+                           static_cast<double>(wd[static_cast<std::size_t>(o) * inter + j]);
+                }
+                yr[o] += static_cast<float>(acc);
+            }
+        }
+    }
+    return y;
+}
+
+std::vector<float> gather_sample_rows(const std::vector<float>& full, std::span<const int> sample_rows, int dim) {
+    std::vector<float> out(sample_rows.size() * static_cast<std::size_t>(dim));
+    for (std::size_t si = 0; si < sample_rows.size(); ++si) {
+        std::memcpy(
+            out.data() + si * static_cast<std::size_t>(dim),
+            full.data() + static_cast<std::size_t>(sample_rows[si]) * dim,
+            static_cast<std::size_t>(dim) * sizeof(float));
     }
     return out;
 }
@@ -177,6 +267,30 @@ double rel_l2(std::span<const float> got, std::span<const float> ref) {
         den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
     }
     return den == 0.0 ? std::sqrt(num) : std::sqrt(num / den);
+}
+
+double cosine_sim(std::span<const float> a, std::span<const float> b) {
+    REQUIRE(a.size() == b.size());
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double va = static_cast<double>(a[i]);
+        const double vb = static_cast<double>(b[i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    return (na == 0.0 && nb == 0.0) ? 1.0 : dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+float max_abs_diff(std::span<const float> a, std::span<const float> b) {
+    REQUIRE(a.size() == b.size());
+    float m = 0.0F;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        m = std::max(m, std::fabs(a[i] - b[i]));
+    }
+    return m;
 }
 
 }  // namespace
@@ -463,7 +577,7 @@ TEST_SUITE("device") {
             CHECK(std::memcmp(got_f.data(), got_u.data(), got_f.size() * sizeof(float)) == 0);
         }
 
-        // Prefill R = 64 is bitwise identical between fused_experts=true and false.
+        // Prefill R = 64 dispatches to fused bfp4_prefill_ffn (Reordered parity vs unfused bfp4_slot_matmul).
         {
             std::vector<float> x_pre_vals(static_cast<std::size_t>(kPrefillRows) * kDim);
             for (std::size_t i = 0; i < x_pre_vals.size(); ++i) {
@@ -487,7 +601,19 @@ TEST_SUITE("device") {
             tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
             const std::vector<float> got_f = pre_f.to_vector<float>();
             const std::vector<float> got_u = pre_u.to_vector<float>();
-            CHECK(std::memcmp(got_f.data(), got_u.data(), got_f.size() * sizeof(float)) == 0);
+            const double cos = cosine_sim(got_f, got_u);
+            const float max_abs = max_abs_diff(got_f, got_u);
+            const double rl2 = rel_l2(got_f, got_u);
+            CAPTURE(cos);
+            CAPTURE(max_abs);
+            CAPTURE(rl2);
+            // Same ~4.4-5.0e-3 BF16-intermediate + fast-SILU floor vs FP32-Dst fused SwiGLU as R = 32 above.
+            CHECK(rl2 <= 6e-3);
+            CHECK(cos >= 0.99998);
+            const std::vector<float> ref = ref_ffn(x_pre_vals, kPrefillRows, kDim, kInter, picks, gate, up, down);
+            const double cos_f_ref = cosine_sim(got_f, ref);
+            CAPTURE(cos_f_ref);
+            CHECK(cos_f_ref >= 0.99999);
         }
 
         // Concurrent Shared Expert guards: scan variant (v == 0) and !fused_experts reject shared != nullptr.
@@ -915,6 +1041,375 @@ TEST_SUITE("device") {
                 const std::vector<float> got_v = out_l1_h.to_vector<float>();
                 CHECK(std::memcmp(ref_v.data(), got_v.data(), ref_v.size() * sizeof(float)) == 0);
             }
+        }
+    }
+
+    TEST_CASE("devexp card: fused bfp4_prefill_ffn Chunk Step R=2048,4096 parity, !every_plane, skewed, DRAM savings") {
+        ttnn::MeshDevice& dev = test::dense::device();
+        constexpr int kDim = 2048;
+        constexpr int kInter = 512;
+        constexpr int kSlots = 32;
+        constexpr int kSmallSlots = 12;
+        constexpr int kK = 8;
+
+        moe::MoeShape shape{};
+        shape.backbone_layers = 3;
+        shape.experts = kSlots;
+        shape.k = kK;
+        shape.dim = kDim;
+        shape.inter = kInter;
+        shape.swiglu_limit = 0.0F;
+
+        const auto hot = static_cast<moe::HotKernel>(&ops::bfp4_slot_matmul);
+        const int gu_pages = (kInter / 32) * (kDim / 32);
+        const int dn_pages = (kDim / 32) * (kInter / 32);
+
+        const TiledBfp4Slots gate_data = make_bfp4_tiled_slots(kSlots, kInter, kDim, 9001U, 120U);
+        const TiledBfp4Slots up_data = make_bfp4_tiled_slots(kSlots, kInter, kDim, 9002U, 120U);
+        const TiledBfp4Slots down_data = make_bfp4_tiled_slots(kSlots, kDim, kInter, 9003U, 120U);
+
+        SlotTensors slots_full;
+        slots_full.count = kSlots;
+        slots_full.gate = upload_slot_tensor(dev, gate_data.words, kSlots, gu_pages);
+        slots_full.up = upload_slot_tensor(dev, up_data.words, kSlots, gu_pages);
+        slots_full.down = upload_slot_tensor(dev, down_data.words, kSlots, dn_pages);
+
+        const std::size_t small_gu_words =
+            static_cast<std::size_t>(kSmallSlots) * static_cast<std::size_t>(gu_pages) * ops::kBfp4PageWords;
+        const std::size_t small_dn_words =
+            static_cast<std::size_t>(kSmallSlots) * static_cast<std::size_t>(dn_pages) * ops::kBfp4PageWords;
+        SlotTensors slots_small;
+        slots_small.count = kSmallSlots;
+        slots_small.gate = upload_slot_tensor(
+            dev,
+            std::vector<std::uint32_t>(gate_data.words.begin(), gate_data.words.begin() + small_gu_words),
+            kSmallSlots,
+            gu_pages);
+        slots_small.up = upload_slot_tensor(
+            dev,
+            std::vector<std::uint32_t>(up_data.words.begin(), up_data.words.begin() + small_gu_words),
+            kSmallSlots,
+            gu_pages);
+        slots_small.down = upload_slot_tensor(
+            dev,
+            std::vector<std::uint32_t>(down_data.words.begin(), down_data.words.begin() + small_dn_words),
+            kSmallSlots,
+            dn_pages);
+
+        SlotTensors slots_zero;
+        slots_zero.count = 0;
+
+        const std::array<std::uint16_t, 3> layer_slots{kSlots, kSmallSlots, 0};
+
+        const auto dram_used = [&]() {
+            return dev.allocator()->get_statistics(tt::tt_metal::BufferType::DRAM).total_allocated_bytes;
+        };
+        const auto make_poisoned_out = [&](int R) {
+            std::vector<float> poison(static_cast<std::size_t>(R) * kDim, -42.5F);
+            poison[0] = -0.0F;
+            return ttnn::Tensor::from_vector(
+                poison,
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1U, 1U, static_cast<std::uint32_t>(R), static_cast<std::uint32_t>(kDim)}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::FLOAT32,
+                        tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                        tt::tt_metal::MemoryConfig{})),
+                &dev);
+        };
+        const auto check_all_pos_zero = [](std::span<const float> vals) {
+            for (const float v : vals) {
+                if (std::bit_cast<std::uint32_t>(v) != 0U) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        // Check fused vs FP64 SwiGLU oracle on sampled rows: enforces cosine >= 0.99999 and max_abs <= 1e-2.
+        const auto check_fp64_oracle = [&](const std::vector<float>& x_vals,
+                                           const std::vector<HotPick>& picks,
+                                           const std::vector<float>& got_f,
+                                           const std::vector<float>& got_u,
+                                           std::span<const int> sample_rows,
+                                           float swiglu_limit = 0.0F) {
+            const std::vector<float> ref =
+                ref_ffn_rows(x_vals, sample_rows, kDim, kInter, picks, gate_data, up_data, down_data, swiglu_limit);
+            const std::vector<float> sub_f = gather_sample_rows(got_f, sample_rows, kDim);
+            const std::vector<float> sub_u = gather_sample_rows(got_u, sample_rows, kDim);
+            const double cos_f_ref = cosine_sim(sub_f, ref);
+            const float max_f_ref = max_abs_diff(sub_f, ref);
+            const double rl2_f_ref = rel_l2(sub_f, ref);
+            const double rl2_u_ref = rel_l2(sub_u, ref);
+            CAPTURE(cos_f_ref);
+            CAPTURE(max_f_ref);
+            CAPTURE(rl2_f_ref);
+            CAPTURE(rl2_u_ref);
+            CHECK(cos_f_ref >= 0.99999);
+            CHECK(max_f_ref <= 1e-2F);
+            CHECK(rl2_f_ref <= 0.015);
+        };
+
+        for (const int R : {2048, 4096}) {
+            CAPTURE(R);
+            const std::size_t before_f = dram_used();
+            HotExpertFfn fused(dev, shape, hot, R, /*fused_experts=*/true);
+            fused.allocate_scan(layer_slots, /*prefill_sets=*/1);
+            const std::size_t delta_f = dram_used() - before_f;
+
+            const std::size_t before_u = dram_used();
+            HotExpertFfn unfused(dev, shape, hot, R, /*fused_experts=*/false);
+            unfused.allocate_scan(layer_slots, /*prefill_sets=*/1);
+            const std::size_t delta_u = dram_used() - before_u;
+
+            // Fused prefill skips ~188+ MiB of unfused pre_* + yall buffers and uses compact CSR tables.
+            // allocator()->get_statistics(DRAM).total_allocated_bytes is per-bank (8 DRAM banks on p150a).
+            const std::uint32_t dram_banks = dev.allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+            CHECK(fused.prefill_table_bytes(256) < unfused.prefill_table_bytes(256));
+            CHECK(delta_f < delta_u);
+            if (R == 2048 && delta_f < delta_u) {
+                CHECK((delta_u - delta_f) * dram_banks >= 150ULL * 1024ULL * 1024ULL);
+            }
+
+            std::vector<float> x_vals(static_cast<std::size_t>(R) * kDim);
+            std::mt19937 rng(static_cast<unsigned>(7700 + R));
+            std::normal_distribution<float> dist(0.0F, 0.25F);
+            for (float& v : x_vals) {
+                v = std::round(dist(rng) * 16.0F) / 16.0F;
+            }
+            const ttnn::Tensor x = make_x_tile(dev, x_vals, R, kDim);
+
+            // 1. Normal full-plane picks with skewed slot counts:
+            //    slot 0 = empty (0), slot 1 = 17 (<32), slots 2..3 = R picks (>128, multi-pass/multi-wave),
+            //    slots 4..31 = distributed.
+            {
+                std::vector<HotPick> picks;
+                picks.reserve(static_cast<std::size_t>(R) * kK);
+                for (int r = 0; r < R; ++r) {
+                    std::array<std::int16_t, kK> chosen{};
+                    chosen[0] = 2;
+                    chosen[1] = 3;
+                    int idx = 2;
+                    if (r < 17) {
+                        chosen[static_cast<std::size_t>(idx++)] = 1;
+                    }
+                    int cand = 4 + ((r * 7) % (kSlots - 4));
+                    while (idx < kK) {
+                        const auto s = static_cast<std::int16_t>(cand);
+                        chosen[static_cast<std::size_t>(idx++)] = s;
+                        cand = 4 + ((cand - 4 + 3) % (kSlots - 4));
+                    }
+                    for (int j = 0; j < kK; ++j) {
+                        picks.push_back(HotPick{
+                            .row = r,
+                            .expert = chosen[static_cast<std::size_t>(j)],
+                            .slot = chosen[static_cast<std::size_t>(j)],
+                            .weight = 0.08F + 0.02F * static_cast<float>(j)});
+                    }
+                }
+
+                ttnn::Tensor out_f = make_poisoned_out(R);
+                ttnn::Tensor out_u = make_poisoned_out(R);
+                ttnn::Tensor out_u2 = make_poisoned_out(R);
+                CHECK(fused.write_picks(0, R, picks, 0) == 5);
+                fused.enqueue(0, slots_full, x, out_f, 0, 0);
+                CHECK(unfused.write_picks(0, R, picks, 0) == 4);
+                unfused.enqueue(0, slots_full, x, out_u, 0, 0);
+                unfused.enqueue(0, slots_full, x, out_u2, 0, 0);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+                const std::vector<float> got_f = out_f.to_vector<float>();
+                const std::vector<float> got_u = out_u.to_vector<float>();
+                const std::vector<float> got_u2 = out_u2.to_vector<float>();
+                // Unfused fallback is bitwise deterministic.
+                CHECK(std::memcmp(got_u.data(), got_u2.data(), got_u.size() * sizeof(float)) == 0);
+
+                const double cos = cosine_sim(got_f, got_u);
+                const float max_abs = max_abs_diff(got_f, got_u);
+                const double rl2 = rel_l2(got_f, got_u);
+                CAPTURE(cos);
+                CAPTURE(max_abs);
+                CAPTURE(rl2);
+                // Unfused rounds gate/up to BF16 and uses fast TTNN SILU (~4.6e-3 RMS floor -> cos ~0.999989).
+                CHECK(cos >= 0.99998);
+                CHECK(max_abs <= 1e-2F);
+                CHECK(rl2 <= 6e-3);
+                const std::array<int, 8> sample{0, 1, 16, 31, 32, R / 2, R - 2, R - 1};
+                check_fp64_oracle(x_vals, picks, got_f, got_u, sample);
+            }
+
+            // 2. Partial planes (!every_plane): rows 0..31 have 0 picks, remaining rows have 1..(k-1) picks.
+            {
+                std::vector<HotPick> partial;
+                for (int r = 32; r < R; ++r) {
+                    const int n_p = 1 + (r % (kK - 1));
+                    for (int j = 0; j < n_p; ++j) {
+                        const auto s = static_cast<std::int16_t>(1 + ((r * 5 + j * 3) % (kSlots - 1)));
+                        partial.push_back(HotPick{.row = r, .expert = s, .slot = s, .weight = 0.12F});
+                    }
+                }
+                ttnn::Tensor out_f = make_poisoned_out(R);
+                ttnn::Tensor out_u = make_poisoned_out(R);
+                CHECK(fused.write_picks(0, R, partial, 0) == 5);
+                fused.enqueue(0, slots_full, x, out_f, 0, 0);
+                CHECK(unfused.write_picks(0, R, partial, 0) == 4);
+                unfused.enqueue(0, slots_full, x, out_u, 0, 0);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+                const std::vector<float> got_f = out_f.to_vector<float>();
+                const std::vector<float> got_u = out_u.to_vector<float>();
+                CHECK(check_all_pos_zero(std::span<const float>(got_f.data(), 32U * kDim)));
+                const double cos = cosine_sim(got_f, got_u);
+                const float max_abs = max_abs_diff(got_f, got_u);
+                const double rl2 = rel_l2(got_f, got_u);
+                CAPTURE(cos);
+                CAPTURE(max_abs);
+                CAPTURE(rl2);
+                // Unfused rounds gate/up to BF16 and uses fast TTNN SILU (~4.6e-3 RMS floor -> cos ~0.999989).
+                CHECK(cos >= 0.99998);
+                CHECK(max_abs <= 1e-2F);
+                CHECK(rl2 <= 6e-3);
+                const std::array<int, 8> sample{32, 33, 63, 64, 500, R / 2, R - 2, R - 1};
+                check_fp64_oracle(x_vals, partial, got_f, got_u, sample);
+            }
+
+            // 3. Empty picks: 0 H2D writes and exact +0.0f over poisoned out.
+            {
+                ttnn::Tensor out_f = make_poisoned_out(R);
+                std::uint64_t bytes = 123U;
+                CHECK(fused.write_picks(0, R, {}, 0, &bytes) == 0);
+                CHECK(bytes == 0U);
+                fused.enqueue(0, slots_full, x, out_f, 0, 0);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                const std::vector<float> got_f = out_f.to_vector<float>();
+                CHECK(check_all_pos_zero(got_f));
+            }
+
+            // 4. Multi-layer differing slot counts (layer 1: t.slots=12 < largest=32, layer 2: t.slots=0).
+            {
+                std::vector<HotPick> sub_picks;
+                for (int r = 0; r < R; r += 2) {
+                    for (int j = 0; j < 4; ++j) {
+                        const auto s = static_cast<std::int16_t>((r + j * 3) % kSmallSlots);
+                        sub_picks.push_back(HotPick{.row = r, .expert = s, .slot = s, .weight = 0.20F});
+                    }
+                }
+                ttnn::Tensor out_f = make_poisoned_out(R);
+                ttnn::Tensor out_u = make_poisoned_out(R);
+                CHECK(fused.write_picks(1, R, sub_picks, 0) == 5);
+                fused.enqueue(1, slots_small, x, out_f, 0, 0);
+                CHECK(unfused.write_picks(1, R, sub_picks, 0) == 4);
+                unfused.enqueue(1, slots_small, x, out_u, 0, 0);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+                const std::vector<float> got_f = out_f.to_vector<float>();
+                const std::vector<float> got_u = out_u.to_vector<float>();
+                const double cos = cosine_sim(got_f, got_u);
+                const float max_abs = max_abs_diff(got_f, got_u);
+                CAPTURE(cos);
+                CAPTURE(max_abs);
+                // Unfused rounds gate/up to BF16 and uses fast TTNN SILU (~4.6e-3 RMS floor -> cos ~0.999989).
+                CHECK(cos >= 0.99998);
+                CHECK(max_abs <= 1e-2F);
+                const std::array<int, 8> sample{0, 2, 32, 64, 512, R / 2, R - 4, R - 2};
+                check_fp64_oracle(x_vals, sub_picks, got_f, got_u, sample);
+
+                // Layer 2 (0 slots): empty picks succeed and zero out.
+                ttnn::Tensor out_z = make_poisoned_out(R);
+                CHECK(fused.write_picks(2, R, {}, 0) == 0);
+                fused.enqueue(2, slots_zero, x, out_z, 0, 0);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(check_all_pos_zero(out_z.to_vector<float>()));
+            }
+
+            // 4b. Full-chunk -> partial-chunk (1,468 active rows, rows 1468..2047 empty) reuse on the same set 0:
+            //     verifies stale tail entries in csr_gather_rows/weights/planes are never read and inactive rows
+            //     are exact +0.0f.
+            if (R == 2048) {
+                constexpr int kActiveRows = 1468;
+                std::vector<HotPick> full_picks;
+                full_picks.reserve(static_cast<std::size_t>(R) * kK);
+                for (int r = 0; r < R; ++r) {
+                    for (int j = 0; j < kK; ++j) {
+                        const auto s = static_cast<std::int16_t>((r * 3 + j * 4) % kSlots);
+                        full_picks.push_back(HotPick{.row = r, .expert = s, .slot = s, .weight = 0.125F});
+                    }
+                }
+                ttnn::Tensor out_full = make_poisoned_out(R);
+                CHECK(fused.write_picks(0, R, full_picks, 0) == 5);
+                fused.enqueue(0, slots_full, x, out_full, 0, 0);
+
+                std::vector<HotPick> tail_picks;
+                tail_picks.reserve(static_cast<std::size_t>(kActiveRows) * kK);
+                for (int r = 0; r < kActiveRows; ++r) {
+                    for (int j = 0; j < kK; ++j) {
+                        const auto s = static_cast<std::int16_t>((r * 5 + j * 3) % kSlots);
+                        tail_picks.push_back(HotPick{.row = r, .expert = s, .slot = s, .weight = 0.125F});
+                    }
+                }
+                ttnn::Tensor out_f = make_poisoned_out(R);
+                ttnn::Tensor out_u = make_poisoned_out(R);
+                CHECK(fused.write_picks(0, R, tail_picks, 0) == 5);
+                fused.enqueue(0, slots_full, x, out_f, 0, 0);
+                CHECK(unfused.write_picks(0, R, tail_picks, 0) == 4);
+                unfused.enqueue(0, slots_full, x, out_u, 0, 0);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+                const std::vector<float> got_f = out_f.to_vector<float>();
+                const std::vector<float> got_u = out_u.to_vector<float>();
+                CHECK(check_all_pos_zero(std::span<const float>(
+                    got_f.data() + static_cast<std::size_t>(kActiveRows) * kDim,
+                    static_cast<std::size_t>(R - kActiveRows) * kDim)));
+                const double cos = cosine_sim(got_f, got_u);
+                const float max_abs = max_abs_diff(got_f, got_u);
+                CAPTURE(cos);
+                CAPTURE(max_abs);
+                CHECK(cos >= 0.99998);
+                CHECK(max_abs <= 1e-2F);
+                const std::array<int, 8> sample{0, 1, 31, 32, 700, 1466, 1467, 1468};
+                check_fp64_oracle(x_vals, tail_picks, got_f, got_u, sample);
+            }
+        }
+
+        // 5. Clamped SwiGLU (swiglu_limit > 0) at R = 2048.
+        {
+            moe::MoeShape clamped = shape;
+            clamped.swiglu_limit = 0.5F;
+            HotExpertFfn fused_c(dev, clamped, hot, 2048, /*fused_experts=*/true);
+            HotExpertFfn unfused_c(dev, clamped, hot, 2048, /*fused_experts=*/false);
+            fused_c.allocate_scan(layer_slots, /*prefill_sets=*/1);
+            unfused_c.allocate_scan(layer_slots, /*prefill_sets=*/1);
+
+            std::vector<float> x_vals(2048U * kDim);
+            std::mt19937 rng(8801U);
+            std::normal_distribution<float> dist(0.0F, 0.25F);
+            for (float& v : x_vals) {
+                v = std::round(dist(rng) * 16.0F) / 16.0F;
+            }
+            const ttnn::Tensor x = make_x_tile(dev, x_vals, 2048, kDim);
+            std::vector<HotPick> picks;
+            for (int r = 0; r < 2048; ++r) {
+                for (int j = 0; j < 4; ++j) {
+                    const auto s = static_cast<std::int16_t>((r * 3 + j * 5) % kSlots);
+                    picks.push_back(HotPick{.row = r, .expert = s, .slot = s, .weight = 0.25F});
+                }
+            }
+            ttnn::Tensor out_f = make_poisoned_out(2048);
+            ttnn::Tensor out_u = make_poisoned_out(2048);
+            fused_c.run(0, slots_full, x, picks, out_f);
+            unfused_c.run(0, slots_full, x, picks, out_u);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            const std::vector<float> got_f = out_f.to_vector<float>();
+            const std::vector<float> got_u = out_u.to_vector<float>();
+            const double cos = cosine_sim(got_f, got_u);
+            const float max_abs = max_abs_diff(got_f, got_u);
+            CAPTURE(cos);
+            CAPTURE(max_abs);
+            // Unfused rounds gate/up to BF16 and uses fast TTNN SILU (~4.6e-3 RMS floor -> cos ~0.999989).
+            CHECK(cos >= 0.99998);
+            CHECK(max_abs <= 1e-2F);
+            const std::array<int, 8> sample{0, 1, 31, 32, 512, 1024, 2046, 2047};
+            check_fp64_oracle(x_vals, picks, got_f, got_u, sample, clamped.swiglu_limit);
         }
     }
 }

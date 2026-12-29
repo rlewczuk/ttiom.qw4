@@ -173,6 +173,14 @@ struct PackResult {
     std::size_t weight_rows = 0;  // total aligned rows spanning weight_tiles
 };
 
+struct CsrTargets {
+    std::span<std::uint32_t> slot_counts;    // [slots]
+    std::span<std::uint32_t> slot_offsets;   // [slots + 1]
+    std::span<std::uint32_t> gather_rows;    // >= picks.size()
+    std::span<float> gather_weights;         // >= picks.size()
+    std::span<std::uint32_t> target_planes;  // >= picks.size()
+};
+
 // prefill_passes() for a layer loop: the same passes, by counting sorts over scratch and into pass storage that it
 // keeps, so a call allocates nothing once its storage has grown to the largest call's. It runs on the prefill's
 // critical path, between A_L's readback and B_L's enqueue, where the device idles. The passes stay valid until the
@@ -184,12 +192,17 @@ public:
     // skipping per-pass vector copies. Throws std::invalid_argument on bad picks and std::logic_error if the passes
     // exceed dst's capacity, before writing into dst.
     PackResult pack(int slots, int R, int k, std::span<const HotPick> picks, const PackTargets& dst);
+    // Packs CSR per-slot binned routing tables (matching OP-ROUTE-PREFILL: ascending row per slot, ascending slot
+    // rank per row) directly into dst, returning picks.size(). Throws std::invalid_argument on bad/duplicate/>k
+    // picks and std::logic_error if dst is undersized, before mutating dst.
+    std::size_t pack_csr(int slots, int R, int k, std::span<const HotPick> picks, const CsrTargets& dst);
 
 private:
     struct Piece {
         std::uint16_t slot;
         std::uint32_t first, count;  // in by_slot_
     };
+    void sort_picks(int slots, int R, int k, std::span<const HotPick> picks);
     void prepare_buckets(int slots, int R, int k, std::span<const HotPick> picks);
 
     std::vector<std::uint32_t> row_start_, slot_start_;  // counting sorts' offsets: R + 1, slots + 1

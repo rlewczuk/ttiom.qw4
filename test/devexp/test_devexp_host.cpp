@@ -1326,4 +1326,165 @@ TEST_SUITE("host") {
         CHECK(reachable_variants(5, 64) == V{1, 2, 3, 4});
         CHECK(reachable_variants(5, 65) == V{0, 1, 2, 3, 4});
     }
+
+    TEST_CASE("PrefillPlanner::pack_csr produces CSR slot tables matching OP-ROUTE-PREFILL invariants") {
+        using ttiom::HotPick;
+        ttiom::devexp::PrefillPlanner planner;
+
+        // 1. Hand-worked example: 4 slots, R=64, k=4, empty slot 1, partial rows (!every_plane), unsorted picks.
+        {
+            const int slots = 4, R = 64, k = 4;
+            const std::vector<HotPick> picks{
+                {5, 70, 2, 0.5F},
+                {1, 70, 2, 0.25F},
+                {1, 9, 0, 0.75F},
+                {1, 80, 3, 0.125F},
+                {0, 80, 3, 0.625F},
+            };
+            std::vector<std::uint32_t> slot_counts(slots, 99U);
+            std::vector<std::uint32_t> slot_offsets(slots + 1, 99U);
+            std::vector<std::uint32_t> gather_rows(k * R, 99U);
+            std::vector<float> gather_weights(k * R, -1.0F);
+            std::vector<std::uint32_t> target_planes(k * R, 99U);
+
+            const ttiom::devexp::CsrTargets dst{
+                .slot_counts = slot_counts,
+                .slot_offsets = slot_offsets,
+                .gather_rows = gather_rows,
+                .gather_weights = gather_weights,
+                .target_planes = target_planes,
+            };
+            const std::size_t n = planner.pack_csr(slots, R, k, picks, dst);
+            REQUIRE(n == picks.size());
+            CHECK(slot_counts == std::vector<std::uint32_t>{1, 0, 2, 2});
+            CHECK(slot_offsets == std::vector<std::uint32_t>{0, 1, 1, 3, 5});
+
+            // Slot 0: row 1 (rank 0 -> 0*64 + 1 = 1)
+            CHECK(gather_rows[0] == 1U);
+            CHECK(gather_weights[0] == 0.75F);
+            CHECK(target_planes[0] == 1U);
+            // Slot 2: row 1 (rank 1 -> 1*64 + 1 = 65), row 5 (rank 0 -> 0*64 + 5 = 5)
+            CHECK(gather_rows[1] == 1U);
+            CHECK(gather_weights[1] == 0.25F);
+            CHECK(target_planes[1] == 65U);
+            CHECK(gather_rows[2] == 5U);
+            CHECK(gather_weights[2] == 0.5F);
+            CHECK(target_planes[2] == 5U);
+            // Slot 3: row 0 (rank 0 -> 0), row 1 (rank 2 -> 2*64 + 1 = 129)
+            CHECK(gather_rows[3] == 0U);
+            CHECK(gather_weights[3] == 0.625F);
+            CHECK(target_planes[3] == 0U);
+            CHECK(gather_rows[4] == 1U);
+            CHECK(gather_weights[4] == 0.125F);
+            CHECK(target_planes[4] == 129U);
+        }
+
+        // 2. Full k*R, partial (!every_plane), skewed (0, <32, >128 picks/slot), and empty picks reusing planner.
+        const auto check_csr = [&](int slots, int R, int k, const std::vector<HotPick>& picks) {
+            std::vector<std::uint32_t> slot_counts(static_cast<std::size_t>(slots), 0xDEADU);
+            std::vector<std::uint32_t> slot_offsets(static_cast<std::size_t>(slots) + 1, 0xDEADU);
+            std::vector<std::uint32_t> gather_rows(static_cast<std::size_t>(k) * R, 0xDEADU);
+            std::vector<float> gather_weights(static_cast<std::size_t>(k) * R, -99.0F);
+            std::vector<std::uint32_t> target_planes(static_cast<std::size_t>(k) * R, 0xDEADU);
+
+            const ttiom::devexp::CsrTargets dst{
+                .slot_counts = slot_counts,
+                .slot_offsets = slot_offsets,
+                .gather_rows = gather_rows,
+                .gather_weights = gather_weights,
+                .target_planes = target_planes,
+            };
+            const std::size_t n = planner.pack_csr(slots, R, k, picks, dst);
+            REQUIRE(n == picks.size());
+            CHECK(slot_offsets[0] == 0U);
+            for (int s = 0; s < slots; ++s) {
+                CHECK(
+                    slot_offsets[static_cast<std::size_t>(s) + 1] ==
+                    slot_offsets[static_cast<std::size_t>(s)] + slot_counts[static_cast<std::size_t>(s)]);
+            }
+            CHECK(slot_offsets[static_cast<std::size_t>(slots)] == static_cast<std::uint32_t>(picks.size()));
+
+            // Build independent reference map: per row -> sorted (slot, weight).
+            std::map<int, std::vector<std::pair<int, float>>> by_row;
+            for (const HotPick& p : picks) {
+                by_row[p.row].emplace_back(p.slot, p.weight);
+            }
+            for (auto& [r, vec] : by_row) {
+                std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            }
+
+            std::size_t seen = 0;
+            for (int s = 0; s < slots; ++s) {
+                const std::uint32_t off = slot_offsets[static_cast<std::size_t>(s)];
+                const std::uint32_t cnt = slot_counts[static_cast<std::size_t>(s)];
+                for (std::uint32_t i = 0; i < cnt; ++i) {
+                    const std::uint32_t idx = off + i;
+                    const std::uint32_t row = gather_rows[idx];
+                    if (i > 0) {
+                        CHECK(gather_rows[idx - 1] < row);  // strictly ascending row per slot
+                    }
+                    const auto& row_vec = by_row.at(static_cast<int>(row));
+                    const auto it =
+                        std::find_if(row_vec.begin(), row_vec.end(), [&](const auto& pair) { return pair.first == s; });
+                    REQUIRE(it != row_vec.end());
+                    const auto rank = static_cast<std::uint32_t>(it - row_vec.begin());
+                    CHECK(
+                        std::bit_cast<std::uint32_t>(gather_weights[idx]) == std::bit_cast<std::uint32_t>(it->second));
+                    CHECK(target_planes[idx] == rank * static_cast<std::uint32_t>(R) + row);
+                    ++seen;
+                }
+            }
+            CHECK(seen == picks.size());
+        };
+
+        for (const char* routing : {"uniform", "skewed", "one pick"}) {
+            CAPTURE(routing);
+            std::vector<HotPick> picks = model_routing(256, 8, 2048, routing);
+            check_csr(256, 2048, 8, picks);
+            // Partial planes (!every_plane) and shuffled order.
+            std::mt19937 rng(20261229);
+            std::bernoulli_distribution drop(0.35);
+            std::vector<HotPick> partial;
+            for (const HotPick& p : picks) {
+                if (!drop(rng)) {
+                    partial.push_back(p);
+                }
+            }
+            std::shuffle(partial.begin(), partial.end(), rng);
+            check_csr(256, 2048, 8, partial);
+        }
+        // Empty picks (both slots > 0 and slots == 0).
+        check_csr(256, 2048, 8, {});
+        check_csr(0, 2048, 8, {});
+
+        // 3. Invalid, duplicate, > k picks, and undersized dst throw without mutating dst.
+        std::vector<std::uint32_t> sc(8, 11U), so(9, 22U), gr(16, 33U), tp(16, 44U);
+        std::vector<float> gw(16, 5.5F);
+        const ttiom::devexp::CsrTargets dst{
+            .slot_counts = sc, .slot_offsets = so, .gather_rows = gr, .gather_weights = gw, .target_planes = tp};
+        const std::vector<std::vector<HotPick>> bad{
+            {{128, 1, 1, 0.5F}},
+            {{-1, 1, 1, 0.5F}},
+            {{0, 1, 8, 0.5F}},
+            {{0, 1, -1, 0.5F}},
+            {{0, 1, 1, std::nanf("")}},
+            {{0, 1, 1, 0.5F}, {2, 1, 1, 0.5F}, {0, 1, 1, 0.25F}},
+            {{0, 0, 0, 0.1F}, {0, 1, 1, 0.1F}, {0, 2, 2, 0.1F}},  // > k = 2
+        };
+        for (const auto& picks : bad) {
+            CHECK_THROWS_AS((void)planner.pack_csr(8, 128, 2, picks, dst), std::invalid_argument);
+        }
+        // Undersized dst throws std::logic_error before mutating.
+        std::vector<std::uint32_t> sc_small(4, 11U);
+        const ttiom::devexp::CsrTargets small_dst{
+            .slot_counts = sc_small, .slot_offsets = so, .gather_rows = gr, .gather_weights = gw, .target_planes = tp};
+        CHECK_THROWS_AS(
+            (void)planner.pack_csr(8, 128, 2, std::vector<HotPick>{{0, 0, 0, 1.0F}}, small_dst), std::logic_error);
+        CHECK(sc == std::vector<std::uint32_t>(8, 11U));
+        CHECK(sc_small == std::vector<std::uint32_t>(4, 11U));
+        CHECK(so == std::vector<std::uint32_t>(9, 22U));
+        CHECK(gr == std::vector<std::uint32_t>(16, 33U));
+        CHECK(gw == std::vector<float>(16, 5.5F));
+        CHECK(tp == std::vector<std::uint32_t>(16, 44U));
+    }
 }

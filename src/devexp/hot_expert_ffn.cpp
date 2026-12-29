@@ -28,6 +28,7 @@
 #include "devexp/testing.hpp"
 #include "ttiom/ops/bfp4_expert_down.hpp"
 #include "ttiom/ops/bfp4_expert_gate_up.hpp"
+#include "ttiom/ops/bfp4_prefill_ffn.hpp"
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/expert_down.hpp"
 #include "ttiom/ops/expert_gate_up.hpp"
@@ -227,18 +228,28 @@ struct HotExpertFfn::State {
     std::vector<std::uint32_t> gather_host, target_host;
     std::vector<std::uint16_t> index_host;
     std::vector<float> weight_host;
-    devexp::PrefillPlanner planner;         // write_prefill's passes, its storage kept across layers
+    // Fused bfp4_prefill_ffn CSR host staging (when use_fused_prefill()).
+    int largest_slots = 0;
+    std::vector<std::uint32_t> csr_counts_host, csr_offsets_host, csr_rows_host, csr_planes_host;
+    std::vector<float> csr_weights_host;
+    devexp::PrefillPlanner planner;         // write_prefill's passes/CSR, its storage kept across layers
     std::vector<PassViews> scratch_passes;  // reused across write_prefill calls to avoid per-layer vector allocation
     std::map<std::pair<std::uint32_t, std::uint32_t>, ShapeViews> shape_views;  // views_at's, by [n', Mg]
     // One set of device tables per Prefill Sweep chunk (docs/architecture.md § 4.4), each holding one layer's picks
-    // and its kept passes.
+    // and its kept passes (or CSR tables when use_fused_prefill()).
     struct PrefillSet {
         ttnn::Tensor gather_table, target_table, index_table, weight_table;
+        ttnn::Tensor csr_slot_counts, csr_slot_offsets, csr_gather_rows, csr_gather_weights, csr_target_planes;
         int prefill_layer = -1;
+        std::size_t prefill_picks = 0;
         std::vector<PassViews> prefill;
         bool every_plane = false;  // every row has k picks: the passes write every row of yall
     };
     std::vector<PrefillSet> sets;
+
+    bool use_fused_prefill() const {
+        return max_rows > static_cast<int>(kTile) && fused_experts && bfp4_native_hot(hot);
+    }
 
     State(ttnn::MeshDevice& d, const moe::MoeShape& s, moe::HotKernel k, int rows, bool fused) :
         device(d),
@@ -249,7 +260,7 @@ struct HotExpertFfn::State {
         max_rows(rows),
         fused_experts(fused),
         banks(d.allocator()->get_num_banks(mt::BufferType::DRAM)) {
-        if (max_rows > static_cast<int>(kTile)) {
+        if (max_rows > static_cast<int>(kTile) && !use_fused_prefill()) {
             const auto T = static_cast<std::uint32_t>(2 * max_rows);
             pre_x = zeros(tile_spec(DataType::BFLOAT16, {1, 1, T, dim}));
             pre_gate = zeros(tile_spec(DataType::BFLOAT16, {1, 1, T, inter}));
@@ -291,6 +302,12 @@ struct HotExpertFfn::State {
             std::vector<T>(n, T{0}), row_major_spec(dtype, {1, static_cast<std::uint32_t>(n)}), &device);
     }
 
+    template <class T>
+    ttnn::Tensor csr_table(DataType dtype, std::size_t n) {
+        return ttnn::Tensor::from_vector(
+            std::vector<T>(n, T{0}), row_major_spec(dtype, {1, 1, 1, static_cast<std::uint32_t>(n)}), &device);
+    }
+
     Geometry geometry(int largest) const {
         Geometry g{};
         g.table_rows = devexp::max_prefill_rows(largest, max_rows, shape.k);
@@ -308,12 +325,28 @@ struct HotExpertFfn::State {
         if (max_rows <= static_cast<int>(kTile) || largest <= 0) {
             return 0;
         }
-        const Geometry g = geometry(largest);
         const std::uint32_t banks = device.allocator()->get_num_banks(mt::BufferType::DRAM);
         const std::uint64_t alignment = device.allocator()->get_alignment(mt::BufferType::DRAM);
         const auto taken = [&](std::uint64_t size, std::uint64_t page) {
             return (bank_bytes(size, page, banks) + alignment - 1) / alignment * alignment * banks;
         };
+        if (use_fused_prefill()) {
+            const std::uint64_t total_picks =
+                static_cast<std::uint64_t>(shape.k) * static_cast<std::uint64_t>(max_rows);
+            const std::uint64_t one_page[] = {
+                static_cast<std::uint64_t>(largest) * 4,
+                (static_cast<std::uint64_t>(largest) + 1) * 4,
+                total_picks * 4,
+                total_picks * 4,
+                total_picks * 4,
+            };
+            std::uint64_t bytes = 0;
+            for (const std::uint64_t b : one_page) {
+                bytes += taken(b, b);
+            }
+            return bytes;
+        }
+        const Geometry g = geometry(largest);
         const std::uint64_t one_page[] = {g.table_rows * 4, g.table_rows * 4, g.pass_cap * g.index_stride * 2};
         std::uint64_t bytes = taken(g.weight_rows / kTile * kTile * kTile * 4, std::uint64_t{kTile} * kTile * 4);
         for (const std::uint64_t b : one_page) {
@@ -323,6 +356,25 @@ struct HotExpertFfn::State {
     }
 
     void allocate_prefill_tables(int largest, int count) {
+        largest_slots = largest;
+        if (use_fused_prefill()) {
+            const auto s_u = static_cast<std::size_t>(largest);
+            const std::size_t total_picks = static_cast<std::size_t>(shape.k) * static_cast<std::size_t>(max_rows);
+            csr_counts_host.assign(s_u, 0U);
+            csr_offsets_host.assign(s_u + 1, 0U);
+            csr_rows_host.assign(total_picks, 0U);
+            csr_weights_host.assign(total_picks, 0.0F);
+            csr_planes_host.assign(total_picks, 0U);
+            for (int i = 0; i < count; ++i) {
+                PrefillSet& t = sets.emplace_back();
+                t.csr_slot_counts = csr_table<std::uint32_t>(DataType::UINT32, s_u);
+                t.csr_slot_offsets = csr_table<std::uint32_t>(DataType::UINT32, s_u + 1);
+                t.csr_gather_rows = csr_table<std::uint32_t>(DataType::UINT32, total_picks);
+                t.csr_gather_weights = csr_table<float>(DataType::FLOAT32, total_picks);
+                t.csr_target_planes = csr_table<std::uint32_t>(DataType::UINT32, total_picks);
+            }
+            return;
+        }
         geo = geometry(largest);
         gather_host.assign(geo.table_rows, 0);
         target_host.assign(geo.table_rows, ops::skip_row);
@@ -372,6 +424,61 @@ struct HotExpertFfn::State {
     int write_prefill(int layer, std::span<const HotPick> picks, int set, std::uint64_t* bytes) {
         const LayerTables& t = tables(layer);
         PrefillSet& tables_of_set = prefill_set(set);
+        if (use_fused_prefill()) {
+            if (t.slots == 0) {
+                devexp::check_picks(0, max_rows, picks);
+                if (bytes != nullptr) {
+                    *bytes = 0;
+                }
+                tables_of_set.prefill_picks = 0;
+                tables_of_set.prefill_layer = layer;
+                return 0;
+            }
+            const devexp::CsrTargets dst{
+                .slot_counts = csr_counts_host,
+                .slot_offsets = csr_offsets_host,
+                .gather_rows = csr_rows_host,
+                .gather_weights = csr_weights_host,
+                .target_planes = csr_planes_host,
+            };
+            const std::size_t n = planner.pack_csr(t.slots, max_rows, shape.k, picks, dst);
+            std::uint64_t written_bytes = 0;
+            if (n > 0) {
+                auto& queue = device.mesh_command_queue(0);
+                const auto s_u = static_cast<std::uint32_t>(t.slots);
+                const auto n_u = static_cast<std::uint32_t>(n);
+                const auto prefix = [&](const ttnn::Tensor& table, DataType dtype, std::uint32_t count) {
+                    return in_page(table, row_major_spec(dtype, {1, 1, 1, count}), 0);
+                };
+                ttnn::Tensor sc_used = (t.slots < largest_slots)
+                                           ? prefix(tables_of_set.csr_slot_counts, DataType::UINT32, s_u)
+                                           : tables_of_set.csr_slot_counts;
+                ttnn::Tensor so_used = (t.slots < largest_slots)
+                                           ? prefix(tables_of_set.csr_slot_offsets, DataType::UINT32, s_u + 1U)
+                                           : tables_of_set.csr_slot_offsets;
+                const std::size_t total_picks = static_cast<std::size_t>(shape.k) * static_cast<std::size_t>(max_rows);
+                ttnn::Tensor gr_used = (n < total_picks) ? prefix(tables_of_set.csr_gather_rows, DataType::UINT32, n_u)
+                                                         : tables_of_set.csr_gather_rows;
+                ttnn::Tensor gw_used = (n < total_picks)
+                                           ? prefix(tables_of_set.csr_gather_weights, DataType::FLOAT32, n_u)
+                                           : tables_of_set.csr_gather_weights;
+                ttnn::Tensor tp_used = (n < total_picks)
+                                           ? prefix(tables_of_set.csr_target_planes, DataType::UINT32, n_u)
+                                           : tables_of_set.csr_target_planes;
+                ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(csr_counts_host.data()), sc_used);
+                ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(csr_offsets_host.data()), so_used);
+                ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(csr_rows_host.data()), gr_used);
+                ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(csr_weights_host.data()), gw_used);
+                ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(csr_planes_host.data()), tp_used);
+                written_bytes = (static_cast<std::uint64_t>(s_u) + (s_u + 1U) + (3ULL * n_u)) * 4ULL;
+            }
+            if (bytes != nullptr) {
+                *bytes = written_bytes;
+            }
+            tables_of_set.prefill_picks = n;
+            tables_of_set.prefill_layer = layer;
+            return n == 0 ? 0 : 5;
+        }
         const devexp::PackTargets dst{
             .gather = gather_host,
             .target = target_host,
@@ -483,6 +590,42 @@ struct HotExpertFfn::State {
         if (tables_of_set.prefill_layer != layer) {
             throw std::logic_error(
                 std::string(kWho) + ": the prefill tables hold another layer's picks: write_picks() first");
+        }
+        if (use_fused_prefill()) {
+            if (tables_of_set.prefill_picks == 0) {
+                ttnn::zeros_like(out, std::nullopt, std::nullopt, std::nullopt, std::nullopt, out);
+                return;
+            }
+            const ttnn::Tensor x_rm = ttnn::untilize(x);
+            const auto s_u = static_cast<std::uint32_t>(t.slots);
+            const ttnn::Tensor sc_view =
+                (t.slots < largest_slots)
+                    ? in_page(tables_of_set.csr_slot_counts, row_major_spec(DataType::UINT32, {1, 1, 1, s_u}), 0)
+                    : tables_of_set.csr_slot_counts;
+            const ttnn::Tensor so_view =
+                (t.slots < largest_slots)
+                    ? in_page(tables_of_set.csr_slot_offsets, row_major_spec(DataType::UINT32, {1, 1, 1, s_u + 1U}), 0)
+                    : tables_of_set.csr_slot_offsets;
+            const ops::Bfp4PrefillFfnTables csr_tables{
+                .slot_counts = sc_view,
+                .slot_offsets = so_view,
+                .gather_rows = tables_of_set.csr_gather_rows,
+                .gather_weights = tables_of_set.csr_gather_weights,
+                .target_planes = tables_of_set.csr_target_planes,
+            };
+            ops::bfp4_prefill_ffn(
+                x_rm,
+                slots.gate,
+                slots.up,
+                slots.down,
+                csr_tables,
+                out,
+                ops::Bfp4PrefillFfnConfig{
+                    .swiglu_limit = shape.swiglu_limit,
+                    .fidelity = mt::MathFidelity::LoFi,
+                    .k = static_cast<std::uint32_t>(shape.k),
+                });
+            return;
         }
         if (tables_of_set.prefill.empty()) {
             ttnn::zeros_like(out, std::nullopt, std::nullopt, std::nullopt, std::nullopt, out);

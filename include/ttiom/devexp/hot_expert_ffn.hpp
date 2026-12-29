@@ -87,7 +87,7 @@ public:
     // its prefill groups are also kept on the host for the next enqueue() of the layer from that set; at R = 32 only
     // set 0 exists. A set outside the allocated ones is std::out_of_range. Returns the number of host → device writes
     // it made (at R = 32 one per table of the chosen variant, mask and weights or slot indices and weights, whose
-    // bytes differ from that variant's last write, 0 to 2; 4 or 0 at max_rows; 0 for a layer without slots).
+    // bytes differ from that variant's last write, 0 to 2; 4, 5, or 0 at max_rows; 0 for a layer without slots).
     int write_picks(int layer, int R, std::span<const HotPick> picks, int set = 0, std::uint64_t* bytes = nullptr);
     // The 32-row shape's variants of the layer (docs/architecture.md § 5.4), after allocate_scan(): 1 + the number of
     // compact buckets G ∈ {8, 16, 32, 64, 128} with slots > G when dim / 32 pages are whole DRAM bank rows (0, the

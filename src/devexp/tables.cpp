@@ -301,7 +301,7 @@ std::vector<PrefillPass> prefill_passes(int slots, int R, int k, std::span<const
     return {passes.begin(), passes.end()};
 }
 
-void PrefillPlanner::prepare_buckets(int slots, int R, int k, std::span<const HotPick> picks) {
+void PrefillPlanner::sort_picks(int slots, int R, int k, std::span<const HotPick> picks) {
     const std::size_t n = picks.size();
     // By row: a counting sort (stable, so each row's picks in input order), then each row's <= k picks by slot.
     row_start_.assign(static_cast<std::size_t>(R) + 1, 0);
@@ -351,6 +351,10 @@ void PrefillPlanner::prepare_buckets(int slots, int R, int k, std::span<const Ho
     for (const std::uint32_t i : by_row_) {
         by_slot_[next_[static_cast<std::size_t>(picks[i].slot)]++] = i;
     }
+}
+
+void PrefillPlanner::prepare_buckets(int slots, int R, int k, std::span<const HotPick> picks) {
+    sort_picks(slots, R, k, picks);
     // The pieces, bucketed by Mg (kBuckets[b]), each bucket in ascending slot order.
     constexpr std::array<int, 3> kBuckets{128, 64, 32};
     for (std::vector<Piece>& b : buckets_) {
@@ -523,6 +527,30 @@ PackResult PrefillPlanner::pack(int slots, int R, int k, std::span<const HotPick
         }
     }
     return PackResult{.passes = packed_, .gather_rows = gather_at, .weight_rows = weight_at};
+}
+
+std::size_t PrefillPlanner::pack_csr(int slots, int R, int k, std::span<const HotPick> picks, const CsrTargets& dst) {
+    sort_picks(slots, R, k, picks);
+    const auto s_u = static_cast<std::size_t>(slots);
+    const std::size_t n = picks.size();
+    if (dst.slot_counts.size() < s_u || dst.slot_offsets.size() < s_u + 1 || dst.gather_rows.size() < n ||
+        dst.gather_weights.size() < n || dst.target_planes.size() < n) {
+        throw std::logic_error("HotExpertFfn: the prefill CSR picks exceed their tables");
+    }
+    for (std::size_t s = 0; s < s_u; ++s) {
+        dst.slot_counts[s] = slot_start_[s + 1] - slot_start_[s];
+        dst.slot_offsets[s] = slot_start_[s];
+    }
+    dst.slot_offsets[s_u] = slot_start_[s_u];
+    const auto r_u = static_cast<std::uint32_t>(R);
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint32_t pick = by_slot_[i];
+        const HotPick& hp = picks[pick];
+        dst.gather_rows[i] = static_cast<std::uint32_t>(hp.row);
+        dst.gather_weights[i] = hp.weight;
+        dst.target_planes[i] = (rank_[pick] * r_u) + static_cast<std::uint32_t>(hp.row);
+    }
+    return n;
 }
 
 std::size_t max_prefill_rows(int slots, int R, int k) {
