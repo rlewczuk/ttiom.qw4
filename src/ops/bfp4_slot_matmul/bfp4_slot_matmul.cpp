@@ -86,7 +86,7 @@ Plan plan_of(SlotMode mode, const Tensor& x, const Tensor& w, const Tensor& sele
     p.select_len = select.logical_shape()[3];
     p.x_shared = x.logical_shape()[1] == 1;
     p.mt = x.logical_shape()[2] / kTile;
-    p.group_parallel = !p.x_shared && p.mt == 1;
+    p.group_parallel = !p.x_shared;
     p.kt = x.logical_shape()[3] / kTile;
     p.nt = out.logical_shape()[3] / kTile;
     p.kb = detail::bfp8_block_k(p.kt, p.mt);

@@ -27,7 +27,7 @@ constexpr uint32_t num_cores = get_compile_time_arg_val(14);
 constexpr uint32_t sem_ready = get_compile_time_arg_val(15);
 constexpr uint32_t sem_valid = get_compile_time_arg_val(16);
 constexpr uint32_t sem_one = get_compile_time_arg_val(17);
-constexpr uint32_t group_parallel = get_compile_time_arg_val(18);  // 1 when !x_shared && mt == 1
+constexpr uint32_t group_parallel = get_compile_time_arg_val(18);  // 1 when !x_shared
 constexpr uint32_t max_part_cols = get_compile_time_arg_val(19);
 constexpr auto w_args = TensorAccessorArgs<20>();
 constexpr auto x_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();

@@ -961,7 +961,7 @@ TEST_SUITE("device") {
                 CHECK(all_pos_zero(read_out_f32(out_pad)));
             }
 
-            // Per-group Mg in {32, 64, 128} (gate at Mg = 128 exercises cyclic nb = 2 > 1).
+            // Per-group Mg in {32, 64, 128} (gate at Mg = 128 exercises group_parallel nb = 2 > 1).
             for (const std::uint32_t mg : {32U, 64U, 128U}) {
                 CAPTURE(mg);
                 if (m.k == kGate.k && mg == 128U) {
@@ -1239,6 +1239,140 @@ TEST_SUITE("device") {
                 CHECK(cache.num_entries() == entries);
             }
             ttnn::operations::trace::release_trace(mesh, id);
+        }
+    }
+
+    TEST_CASE("device: grouped Mg 64/128 group_parallel bitwise parity, all-pad, and G=256 L1 validation") {
+        // 16 groups: 13 active + 3 kBfp4Pad -> units * nt > 110 cores on both kGate (208) and kDown (832).
+        const std::vector<std::uint16_t> sel16 = {0, 1, kBfp4Pad, 2, 3, 1, 0, kBfp4Pad, 3, 2, 0, 1, 2, kBfp4Pad, 3, 1};
+        const auto G16 = static_cast<std::uint32_t>(sel16.size());
+        const ttnn::Tensor sel16_t = index_tensor(sel16);
+        const ttnn::Tensor sel_all_slots_t = index_tensor({0, 1, 2, 3});
+        const ttnn::Tensor all_pad4_t = index_tensor({kBfp4Pad, kBfp4Pad, kBfp4Pad, kBfp4Pad});
+        constexpr std::uint32_t kPool = 4;
+
+        for (const MatShape& m : {kGate, kDown}) {
+            CAPTURE(m.name);
+            const ttnn::Tensor w_t = slot_tensor_of(m);
+
+            // Build kPool distinct 32-row BF16 tiles so every (g, m) tile has a distinct input neighbor.
+            std::array<std::vector<float>, kPool> x_pool;
+            std::array<ttnn::Tensor, kPool> x_pool_t;
+            for (std::uint32_t p = 0; p < kPool; ++p) {
+                x_pool[p] = bf16_rows(32, m.k, 211U + (p * 37U) + m.n);
+                x_pool_t[p] = tile_tensor(x_pool[p], DataType::BFLOAT16, {1, 1, 32, m.k});
+            }
+
+            for (const DataType out_dt : {DataType::BFLOAT16, DataType::FLOAT32}) {
+                CAPTURE(out_dt == DataType::FLOAT32);
+
+                // Bitwise oracle via x_shared = true (group_parallel = false) for all kSlots slots per pool tile.
+                std::array<std::vector<float>, kPool> ref_pool;
+                const ttnn::Tensor ref_out_t = filled(out_dt, {1, kSlots, 32, m.n});
+                for (std::uint32_t p = 0; p < kPool; ++p) {
+                    bfp4_slot_matmul(SlotMode::grouped, x_pool_t[p], w_t, sel_all_slots_t, ref_out_t);
+                    ref_pool[p] = read_out_f32(ref_out_t);
+                }
+
+                const std::size_t tile_row_elems = std::size_t{32} * m.n;
+                const std::size_t tile_row_bytes = tile_row_elems * sizeof(float);
+
+                for (const std::uint32_t mg : {64U, 128U}) {
+                    CAPTURE(mg);
+                    const std::uint32_t mt = mg / 32U;
+                    const std::uint32_t kt = m.k / 32U;
+                    const std::uint32_t nb = kt / ttiom::ops::detail::bfp8_block_k(kt, mt);
+                    if (m.k == kGate.k && mg == 128U) {
+                        CHECK(nb == 2U);
+                    } else {
+                        CHECK(nb == 1U);
+                    }
+
+                    std::vector<float> x_vals(std::size_t{G16} * mg * m.k);
+                    for (std::uint32_t g = 0; g < G16; ++g) {
+                        for (std::uint32_t r = 0; r < mt; ++r) {
+                            const auto& src = x_pool[(g + r) % kPool];
+                            std::copy(
+                                src.begin(),
+                                src.end(),
+                                x_vals.begin() + static_cast<std::ptrdiff_t>(((std::size_t{g} * mt) + r) * 32 * m.k));
+                        }
+                    }
+                    const ttnn::Tensor x_t = tile_tensor(x_vals, DataType::BFLOAT16, {1, G16, mg, m.k});
+                    const ttnn::Tensor out_t = filled(out_dt, {1, G16, mg, m.n});
+                    bfp4_slot_matmul(SlotMode::grouped, x_t, w_t, sel16_t, out_t);
+                    const auto got = read_out_f32(out_t);
+                    for (std::uint32_t g = 0; g < G16; ++g) {
+                        if (sel16[g] == kBfp4Pad) {
+                            const auto gslice =
+                                std::span<const float>(got.data() + (std::size_t{g} * mg * m.n), std::size_t{mg} * m.n);
+                            CHECK(all_pos_zero(gslice));
+                            continue;
+                        }
+                        for (std::uint32_t r = 0; r < mt; ++r) {
+                            const float* got_p = got.data() + (((std::size_t{g} * mt) + r) * tile_row_elems);
+                            const float* ref_p =
+                                ref_pool[(g + r) % kPool].data() + (std::size_t{sel16[g]} * tile_row_elems);
+                            CHECK(std::memcmp(got_p, ref_p, tile_row_bytes) == 0);
+                        }
+                    }
+
+                    // All-padding (units == 0) at Mg = 64 and Mg = 128 produces +0.0f.
+                    const ttnn::Tensor x_pad_t = filled(DataType::BFLOAT16, {1, 4, mg, m.k}, 1.0f);
+                    const ttnn::Tensor out_pad_t = filled(out_dt, {1, 4, mg, m.n});
+                    bfp4_slot_matmul(SlotMode::grouped, x_pad_t, w_t, all_pad4_t, out_pad_t);
+                    CHECK(all_pos_zero(read_out_f32(out_pad_t)));
+                }
+
+                // Exercise span > max_part_cols (= 8) clamping at nb = 2, mt = 4 (kGate, Mg = 128, G = 64:
+                // 60 active * 16 nt = 960 items across 110 cores -> 8..9 items/core).
+                if (m.k == kGate.k && out_dt == DataType::BFLOAT16) {
+                    constexpr std::uint32_t G64 = 64;
+                    std::vector<std::uint16_t> sel64(G64);
+                    for (std::uint32_t g = 0; g < G64; ++g) {
+                        sel64[g] = (g % 16 == 15) ? kBfp4Pad : static_cast<std::uint16_t>(g % kSlots);
+                    }
+                    std::vector<float> x64(std::size_t{G64} * 128 * m.k);
+                    for (std::uint32_t g = 0; g < G64; ++g) {
+                        for (std::uint32_t r = 0; r < 4; ++r) {
+                            const auto& src = x_pool[(g + r) % kPool];
+                            std::copy(
+                                src.begin(),
+                                src.end(),
+                                x64.begin() + static_cast<std::ptrdiff_t>(((std::size_t{g} * 4) + r) * 32 * m.k));
+                        }
+                    }
+                    const ttnn::Tensor x64_t = tile_tensor(x64, DataType::BFLOAT16, {1, G64, 128, m.k});
+                    const ttnn::Tensor out64_t = filled(out_dt, {1, G64, 128, m.n});
+                    bfp4_slot_matmul(SlotMode::grouped, x64_t, w_t, index_tensor(sel64), out64_t);
+                    const auto got64 = read_out_f32(out64_t);
+                    for (std::uint32_t g = 0; g < G64; ++g) {
+                        if (sel64[g] == kBfp4Pad) {
+                            const auto gslice = std::span<const float>(
+                                got64.data() + (std::size_t{g} * 128 * m.n), std::size_t{128} * m.n);
+                            CHECK(all_pos_zero(gslice));
+                            continue;
+                        }
+                        for (std::uint32_t r = 0; r < 4; ++r) {
+                            const float* got_p = got64.data() + (((std::size_t{g} * 4) + r) * tile_row_elems);
+                            const float* ref_p =
+                                ref_pool[(g + r) % kPool].data() + (std::size_t{sel64[g]} * tile_row_elems);
+                            CHECK(std::memcmp(got_p, ref_p, tile_row_bytes) == 0);
+                        }
+                    }
+                }
+            }
+
+            // G = 256 L1 CB validation smoke for Mg in {32, 64, 128} (all-pad select so runtime stays < 1 s).
+            const ttnn::Tensor all_pad256_t = index_tensor(std::vector<std::uint16_t>(256, kBfp4Pad));
+            for (const std::uint32_t mg : {32U, 64U, 128U}) {
+                CAPTURE(mg);
+                const ttnn::Tensor x256_t = ttnn::create_device_tensor(
+                    dram_spec(DataType::BFLOAT16, Layout::TILE, {1, 256, mg, m.k}), &device());
+                const ttnn::Tensor out256_t = ttnn::create_device_tensor(
+                    dram_spec(DataType::BFLOAT16, Layout::TILE, {1, 256, mg, m.n}), &device());
+                CHECK_NOTHROW(bfp4_slot_matmul(SlotMode::grouped, x256_t, w_t, all_pad256_t, out256_t));
+            }
         }
     }
 
